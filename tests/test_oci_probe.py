@@ -97,6 +97,25 @@ class MaskTests(unittest.TestCase):
         self.assertEqual(probe.mask("name"), "name")
 
 
+MAIN_TF = """
+resource "oci_core_vcn" "main" { cidr_block = "10.0.0.0/16" }
+resource "oci_core_instance" "arm" {
+  display_name = "ai-media-arm"
+  shape        = "VM.Standard.A1.Flex"
+  metadata = { ssh_authorized_keys = var.ssh_public_key }
+}
+"""
+
+
+def stack_zip(text=MAIN_TF):
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("main.tf", text)
+    return buffer.getvalue()
+
+
 def fake_probe(**overrides):
     p = object.__new__(probe.Probe)
     p.oci = Mock()
@@ -128,14 +147,25 @@ def fake_probe(**overrides):
     s.list_volumes.return_value = page()
     s.list_boot_volume_backups.return_value = page()
     s.list_volume_backups.return_value = page()
-    n.list_vcns.return_value = page(NS(id="v"))
+    n.list_vcns.return_value = page(NS(id="ocid1.vcn.oc1.ap-osaka-1.vcn123456", display_name="vcn",
+                                       compartment_id=TENANCY, cidr_block="10.0.0.0/16"))
+    n.list_subnets.return_value = page(NS(
+        id="ocid1.subnet.oc1.ap-osaka-1.sub123456", display_name="public", cidr_block="10.0.0.0/24",
+        lifecycle_state="AVAILABLE", prohibit_public_ip_on_vnic=False, security_list_ids=["sl"],
+        route_table_id="rt"))
+    n.get_route_table.return_value.data = NS(route_rules=[NS(
+        destination="0.0.0.0/0", network_entity_id="ocid1.internetgateway.oc1.ap-osaka-1.igw")])
     n.list_public_ips.return_value = page()
     n.get_subnet.return_value.data = NS(display_name="public", cidr_block="10.0.0.0/24",
                                         prohibit_public_ip_on_vnic=False, security_list_ids=["sl"])
     n.get_security_list.return_value.data = NS(ingress_security_rules=[NS(
         source="0.0.0.0/0", protocol="6", tcp_options=NS(destination_port_range=NS(min=22, max=22)))])
-    p.rm.get_stack.return_value.data = NS(display_name=retry.STACK, lifecycle_state="ACTIVE",
-                                          compartment_id="ocid1.compartment.oc1..cmp123456")
+    p.rm.get_stack.return_value.data = NS(
+        id="ocid1.ormstack.oc1..s", display_name=retry.STACK, lifecycle_state="ACTIVE",
+        compartment_id="ocid1.compartment.oc1..cmp123456",
+        variables={"ssh_public_key": "ssh-ed25519 AAAAfixture", "region": "ap-osaka-1",
+                   "db_password": "sensitive-marker"})
+    p.rm.get_stack_tf_config.return_value = NS(data=stack_zip())
     p.rm.list_jobs.return_value = page(NS(display_name="oci-retry-1", lifecycle_state="SUCCEEDED",
                                           time_created=NOW))
     p.usage.request_summarized_usages.return_value.data = NS(items=[
@@ -159,6 +189,39 @@ class ProbeRunTests(unittest.TestCase):
         self.assertIn("SSH 22 전체 공개(0.0.0.0/0) · 예", text)
         self.assertIn("…123456", text)
         self.assertNotRegex(text, r"ocid1\.[a-z]+\.oc1\.[^ ]*[a-z0-9]{6}")
+
+    def test_subnet_inventory_finds_the_micro_candidate(self):
+        text = fake_probe().run().text()
+        self.assertIn("vcn / public (…123456) · 10.0.0.0/24 · 공인 IP 허용 · 인터넷 경로 있음", text)
+        self.assertIn("Micro 배치 가능한 공개 Subnet 있음 · 예", self.verdict(text))
+
+    def test_private_subnet_is_not_a_candidate(self):
+        p = fake_probe()
+        p.network.get_route_table.return_value.data = NS(route_rules=[])
+        verdict = self.verdict(p.run().text())
+        self.assertIn("Micro 배치 가능한 공개 Subnet 있음 · 아니오", verdict)
+
+    def test_target_draft_prints_names_and_hashes_only(self):
+        import hashlib
+
+        text = fake_probe().run().text()
+        self.assertIn("Stack 변수 이름 · db_password, region, ssh_public_key", text)
+        self.assertNotIn("sensitive-marker", text)
+        self.assertNotIn("AAAAfixture", text)
+        self.assertIn(hashlib.sha256(b"ssh-ed25519 AAAAfixture").hexdigest(), text)
+        self.assertIn(f"config_sha256 · {retry.archived_digest(stack_zip())}", text)
+        self.assertIn("oci_core_instance.arm · display_name ai-media-arm · shape VM.Standard.A1.Flex",
+                      text)
+        self.assertIn("리소스 oci_core_vcn · main", text)
+        self.assertNotIn("검토 필요 구문", text)
+
+    def test_risky_terraform_is_flagged(self):
+        p = fake_probe()
+        p.rm.get_stack_tf_config.return_value = NS(data=stack_zip(
+            MAIN_TF + 'resource "null_resource" "x" { provisioner "local-exec" { command = "x" } }'))
+        text = p.run().text()
+        self.assertIn("검토 필요 구문 · provisioner", text)
+        self.assertIn("검토 필요 구문 · local-exec", text)
 
     def test_existing_usage_is_reflected(self):
         p = fake_probe()

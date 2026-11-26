@@ -289,6 +289,49 @@ class Probe:
         self.facts["storage_after"] = planned
         self.facts["backups"] = backups
 
+    def ssh_open(self, subnet):
+        """Whether any security list of the subnet admits TCP 22 from anywhere."""
+        for list_id in subnet.security_list_ids or []:
+            rules = self.step("Security List", lambda: self.network.get_security_list(
+                list_id).data.ingress_security_rules)
+            for rule in rules or []:
+                ports = getattr(rule.tcp_options, "destination_port_range", None) \
+                    if rule.protocol == "6" and rule.tcp_options else None
+                if rule.source == "0.0.0.0/0" and (rule.protocol == "all" or (
+                        rule.protocol == "6" and (ports is None or ports.min <= 22 <= ports.max))):
+                    return True
+        return False
+
+    def internet_route(self, subnet):
+        table = self.step("Route Table", lambda: self.network.get_route_table(
+            subnet.route_table_id).data)
+        return any(str(rule.network_entity_id).startswith("ocid1.internetgateway.")
+                   and rule.destination == "0.0.0.0/0" for rule in (table.route_rules if table else []))
+
+    def subnets(self, vcns):
+        r = self.report
+        r.section("Subnet(Micro 배치 후보: 공인 IP 허용 + 인터넷 경로)")
+        before = r.failures
+        candidates = 0
+        for vcn in vcns:
+            found = self.step("Subnet 목록", lambda: list(pages(
+                self.network.list_subnets, vcn.compartment_id, vcn_id=vcn.id))) or []
+            for subnet in found:
+                if subnet.lifecycle_state != "AVAILABLE":
+                    continue
+                public = subnet.prohibit_public_ip_on_vnic is False
+                internet = self.internet_route(subnet)
+                ssh = self.ssh_open(subnet)
+                candidates += public and internet
+                r.row(f"{vcn.display_name} / {subnet.display_name} ({mask(subnet.id)})",
+                      f"{subnet.cidr_block} · 공인 IP {'허용' if public else '금지'} · "
+                      f"인터넷 경로 {'있음' if internet else '없음'} · "
+                      f"SSH 22 전체 공개 {'예' if ssh else '아니오'}")
+        if not vcns:
+            r.row("Subnet", "VCN 없음")
+        if r.failures == before:
+            self.facts["public_subnets"] = candidates
+
     def networking(self):
         r = self.report
         r.section("네트워크")
@@ -302,8 +345,11 @@ class Probe:
                 self.network.list_public_ips, "REGION", compartment,
                 lifetime="RESERVED"))) or [])
         if r.failures == before:
-            r.row("VCN 수", f"{len(vcns)} (Free Tier 최대 {FREE_VCNS})")
+            r.row("VCN 수", f"{len(vcns)} (Free Tier 계정 최대 {FREE_VCNS})")
             r.row("예약 공인 IP 수", reserved)
+            for vcn in vcns:
+                r.row(f"VCN {vcn.display_name} ({mask(vcn.id)})", vcn.cidr_block)
+        self.subnets(vcns)
         try:
             target = json.loads(self.env.get("OCI_TARGET") or "{}")
         except ValueError:
@@ -318,16 +364,7 @@ class Probe:
         r.row("대상 Subnet", f"{subnet.display_name} · {subnet.cidr_block} · "
                             f"공인 IP {'금지' if subnet.prohibit_public_ip_on_vnic else '허용'}")
         self.facts["public_subnet"] = subnet.prohibit_public_ip_on_vnic is False
-        open_ssh = False
-        for list_id in subnet.security_list_ids or []:
-            rules = self.step("Security List", lambda: self.network.get_security_list(
-                list_id).data.ingress_security_rules)
-            for rule in rules or []:
-                ports = getattr(rule.tcp_options, "destination_port_range", None) \
-                    if rule.protocol == "6" and rule.tcp_options else None
-                if rule.source == "0.0.0.0/0" and (rule.protocol == "all" or (
-                        rule.protocol == "6" and (ports is None or ports.min <= 22 <= ports.max))):
-                    open_ssh = True
+        open_ssh = self.ssh_open(subnet)
         r.row("SSH 22 전체 공개(0.0.0.0/0)", "예" if open_ssh else "아니오")
 
     def stack(self):
@@ -351,6 +388,60 @@ class Probe:
                 r.row(f"'{prefix}' Job", f"{len(mine)}건" + (
                     f" · 최근 {core.time_pair(latest)}" if latest else ""))
             self.facts["active_jobs"] = len(active)
+            for job in jobs[:5]:
+                created = getattr(job, "time_created", None)
+                r.row(f"최근 Job · {core.time_pair(created) if created else '?'}",
+                      f"{getattr(job, 'operation', '?')} · {job.lifecycle_state}")
+        if stack is not None:
+            self.step("OCI_TARGET 초안", lambda: self.target_draft(stack))
+
+    def target_draft(self, stack):
+        """OCI_TARGET inputs from the Stack. Prints resource names and hashes, never values."""
+        import hashlib
+        import io
+        import zipfile
+
+        r = self.report
+        r.section("OCI_TARGET 초안 재료(값 대신 이름·해시만)")
+        variables = stack.variables or {}
+        r.row("Stack 변수 이름", ", ".join(sorted(variables)) or "없음")
+        for name, value in sorted(variables.items()):
+            text = str(value or "").strip()
+            if text.startswith(("ssh-", "ecdsa-")):
+                r.row(f"SSH 공개 키 변수 {name} · ssh_sha256",
+                      hashlib.sha256(text.encode()).hexdigest())
+        blob = self.step("Stack 구성 ZIP", lambda: core.read_payload(
+            self.rm.get_stack_tf_config(stack.id)))
+        if blob is None:
+            return
+        digest = self.step("구성 해시", lambda: core.archived_digest(blob))
+        if digest:
+            r.row("config_sha256", digest)
+        try:
+            with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+                sources = {name: archive.read(name).decode("utf-8", "replace")
+                           for name in archive.namelist() if name.endswith(".tf")}
+        except (zipfile.BadZipFile, OSError, ValueError):
+            r.row("구성 파일", "해석 불가")
+            return
+        r.row("Terraform 파일", ", ".join(sorted(sources)) or "없음")
+        kinds = {}
+        for text in sources.values():
+            for kind, name in re.findall(r'resource\s+"([\w-]+)"\s+"([\w-]+)"', text):
+                kinds.setdefault(kind, []).append(name)
+        for kind in sorted(kinds):
+            r.row(f"리소스 {kind}", ", ".join(sorted(kinds[kind])))
+        for text in sources.values():
+            for match in re.finditer(r'resource\s+"oci_core_instance"\s+"([\w-]+)"\s*\{', text):
+                body = text[match.end():match.end() + 4000]
+                shown = re.search(r'display_name\s*=\s*"([^"$]{1,128})"', body)
+                shape = re.search(r'shape\s*=\s*"([^"$]{1,64})"', body)
+                r.row(f"oci_core_instance.{match.group(1)}",
+                      f"display_name {shown.group(1) if shown else '변수/식'} · "
+                      f"shape {shape.group(1) if shape else '변수/식'}")
+        for flag in ("provisioner", "remote-exec", "local-exec", "tls_private_key", "module "):
+            if any(flag in text for text in sources.values()):
+                r.row("검토 필요 구문", flag.strip())
 
     def billing(self):
         r = self.report
@@ -392,6 +483,8 @@ class Probe:
             ("GitHub 자동 재시도 꺼짐(동시 Apply 방지)", f.get("github_off")),
             ("홈 리전이 오사카", f.get("home_osaka")),
             ("E2.1.Micro Shape 제공", f.get(MICRO_SHAPE)),
+            ("Micro 배치 가능한 공개 Subnet 있음",
+             f["public_subnets"] > 0 if "public_subnets" in f else None),
             ("E2.1.Micro 한도 여유", micro_limit[1] >= 1 if micro_limit else None),
             ("Ubuntu 24.04 Minimal x86_64 이미지", f.get("micro_image")),
             ("무료 스토리지 200 GB 안(Micro+ARM 추가 후)",
