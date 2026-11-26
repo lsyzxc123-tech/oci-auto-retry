@@ -85,8 +85,9 @@ def fake(**changes):
     d.now, d.config, d.tenancy, d.options = NOW, {"tenancy": TENANCY}, TENANCY, {}
     d.stack_id, d.lines, d.stops, d.facts = STACK, [], [], {}
     for name in ("identity", "compute", "storage", "network", "limits", "rm", "usage",
-                 "orgs", "osp"):
+                 "orgs", "osp", "invoices"):
         setattr(d, name, Mock())
+    d.invoices.list_invoices.return_value = collection()
     d.osp.list_subscriptions.return_value = collection(NS(
         plan_type="PAYG", upgrade_state="UPGRADED", account_type="PERSONAL"))
     set_orgs(d, "PAYG", [NS(status="EXPIRED", time_expired=NOW - timedelta(days=10))])
@@ -124,6 +125,12 @@ def fake(**changes):
         for part in parts:
             obj = getattr(obj, part)
         setattr(obj, last, value)
+    return d
+
+
+def fake_run():
+    d = fake()
+    d.dry_run()
     return d
 
 
@@ -237,6 +244,18 @@ class StopTests(unittest.TestCase):
         d.usage.request_summarized_usages.return_value.data = NS(items=[
             NS(computed_amount=1.5, sku_name="Block Volume", unit="GB", computed_quantity=1)])
         self.assert_stops(d, "비용이 0이 아닙니다")
+
+    def test_issued_invoices_are_read_directly(self):
+        d = fake()
+        d.invoices.list_invoices.return_value = collection(
+            NS(invoice_amount=3.5, invoice_amount_due=0), NS(invoice_amount=1.0, invoice_amount_due=1.0))
+        self.assert_stops(d, "미납 청구서")
+        self.assertIn("발행된 청구서 · 2건 · 청구 합계 4.50 · 미납 1.00", text(d))
+        d = fake()
+        d.invoices.list_invoices.side_effect = TimeoutError()
+        self.assertEqual(d.dry_run()[0], 0)  # reported as not confirmed, never as zero
+        self.assertIn("발행된 청구서 · 조회 실패 TimeoutError · 청구서로는 확인하지 못함", text(d))
+        self.assertIn("발행된 청구서 · 0건 · 청구 합계 0.00 · 미납 0.00", text(fake_run()))
 
     def test_billing_unreadable(self):
         d = fake()

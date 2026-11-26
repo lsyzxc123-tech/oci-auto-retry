@@ -12,6 +12,8 @@ resume    Step B continued on the existing Micro. The plan names that instance; 
           is not in the allowlist at all. Adds at most one SOFTRESET of the same Micro, only when
           the console shows cloud-init blocked without host keys.
 inspect   Read-only state of the Micro's console history and boot.
+revoke-key  Removes the one-time key from the Micro's metadata after a run that was killed
+          before its cleanup. That metadata update is the only write.
 console-cleanup  Deletes Step B-2's own console histories (ownership proven) and reads the
           console once (that capture is deleted too).
 
@@ -61,12 +63,29 @@ USER_DATA_LIMIT = 32000
 # it with values measured in the same run; other months need their own approval.
 APPROVED_USAGE_MONTH = "2026-11"
 STALE_KEY_PREFIX = "oci-retry-onetime-"
+# The one-time key's absolute lifetime. It must outlast the 90 minute job limit; the server's
+# keysync refuses anything further away than its own MAX_TTL (4 hours).
+KEY_TTL_S = 100 * 60
+KEYSYNC_FILE = "deploy/oci-retry-keysync"
+KEYSYNC_PATH = "/usr/local/sbin/oci-retry-keysync"
+
+
+def key_expiry(now):
+    return (now + timedelta(seconds=KEY_TTL_S)).replace(microsecond=0)
+
+
+def key_comment(run_id, now):
+    """Comment carrying the absolute UTC expiry that the server's keysync enforces."""
+    run = re.sub(r"[^A-Za-z0-9_]", "", str(run_id))[:24] or "local"
+    return f"{STALE_KEY_PREFIX}{run}-until-{key_expiry(now).strftime('%Y%m%dT%H%M%SZ')}"
 # Console captures per run, waits in seconds before each. Every capture is deleted after it is
 # read, so at most one of ours is stored at a time (OCI keeps at most 10 per instance).
 LAUNCH_CONSOLE = {"name": "oci-retry-hostkeys", "first_after_launch_s": 600,
                   "waits_s": [0, 240, 240, 300, 300, 300, 300, 300], "max_stored_before": 8,
                   "delete_after_read": True}
-RESUME_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 120, 240, 240, 300],
+# After a SOFTRESET OCI waits up to 15 minutes for the OS before it power-cycles. The waits
+# after the first capture add up to 21 minutes on top of the 3 minute post-reset pause.
+RESUME_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 120, 240, 300, 300, 300],
                   "max_stored_before": 8, "delete_after_read": True}
 # Step B-2 left cloud-init blocked in runcmd (oci-retry-hostkeys.service is ordered after
 # cloud-final.service but was started synchronously from inside it), so the host keys are never
@@ -229,7 +248,7 @@ def policy_statements(stack_id):
 INSTALL_FILES = APP_FILES + UNIT_FILES + ("deploy/install.sh", "deploy/env.example")
 # Everything that decides what Step B does: shipped code and configuration, the deployment code
 # itself, cloud-init and the workflow. Their digests are part of the approved plan hash.
-CODE_FILES = INSTALL_FILES + ("deploy/cloud-init.yaml", "scripts/oci_deploy.py",
+CODE_FILES = INSTALL_FILES + ("deploy/cloud-init.yaml", KEYSYNC_FILE, "scripts/oci_deploy.py",
                               "scripts/console_history.py",
                               "scripts/deploy_remote.py", "scripts/oci_probe.py",
                               ".github/workflows/oci-deploy.yml")
@@ -349,6 +368,7 @@ class Deploy:
         self.usage = oci.usage_api.UsageapiClient(config, **o)
         self.orgs = oci.tenant_manager_control_plane.SubscriptionClient(config, **o)
         self.osp = oci.osp_gateway.SubscriptionServiceClient(config, **o)
+        self.invoices = oci.osp_gateway.InvoiceServiceClient(config, **o)
         self.stack_id = env.get("OCI_STACK_ID", "")
         self.lines, self.stops, self.facts = [], [], {}
 
@@ -473,10 +493,14 @@ class Deploy:
             return
         total = sum(float(item.computed_amount or 0) for item in costs)
         paid = sorted({item.sku_name for item in costs if float(item.computed_amount or 0) > 0})
-        self.row("청구 예정 금액", f"{total:.2f}")
+        currency = sorted({str(item.currency).strip() for item in costs
+                           if str(getattr(item, "currency", "") or "").strip()})
+        self.row("청구 예정 금액", f"{total:.2f} {'/'.join(currency)}".strip()
+                 + f" · Usage API 비용 항목 {len(costs)}건을 직접 합산")
         self.row("금액이 발생한 SKU", ", ".join(paid) or "없음")
         if total != 0 or paid:
             self.stop("이번 달 비용이 0이 아닙니다")
+        self.issued_invoices()
         hours = {"cpu": 0.0, "gb": 0.0}
         for item in usage:
             if "Ampere A1" not in str(item.sku_name):
@@ -487,6 +511,21 @@ class Deploy:
         self.facts["a1_hours"] = {key: math.ceil(value) for key, value in hours.items()}
         self.row("A1 사용(월별 승인 값)", f"OCPU {self.facts['a1_hours']['cpu']}시간 · "
                                        f"GB {self.facts['a1_hours']['gb']}시간")
+
+    def issued_invoices(self):
+        """Invoices actually issued to the account (OSP Gateway). Any amount due is a stop."""
+        try:
+            invoices = list(pages(self.invoices.list_invoices, core.REGION, self.tenancy))
+        except ReadOnlyViolation:
+            raise
+        except Exception as error:
+            self.row("발행된 청구서", f"조회 실패 {error_detail(error)} · 청구서로는 확인하지 못함")
+            return
+        due = sum(float(getattr(i, "invoice_amount_due", 0) or 0) for i in invoices)
+        amount = sum(float(getattr(i, "invoice_amount", 0) or 0) for i in invoices)
+        self.row("발행된 청구서", f"{len(invoices)}건 · 청구 합계 {amount:.2f} · 미납 {due:.2f}")
+        if due > 0:
+            self.stop("미납 청구서가 있습니다")
 
     def domains(self):
         domains = list(pages(self.identity.list_availability_domains, self.tenancy))
@@ -712,6 +751,8 @@ class Deploy:
             "micro_config": {"target": f["target"], "release": release_id(),
                              "env": {"OCI_STACK_ID": self.stack_id},
                              "approve_month": APPROVED_USAGE_MONTH},
+            "one_time_key": {"ttl_s": KEY_TTL_S, "server_expiry": KEYSYNC_PATH,
+                             "installed_first": True},
             "code": code_digests(),
         }
         if micro:
@@ -1041,6 +1082,48 @@ def console_cleanup(deploy, oci, sleep=time.sleep):
     return 1 if d.stops or left else 0
 
 
+# ---------------------------------------------------------------------- manual key recovery
+
+def revoke_key(deploy, oci):
+    """Remove oci-retry-ssh-keys from our Micro's metadata. The only write is that update.
+
+    For a run killed before it could clean up (SIGKILL, lost runner): the Micro's keysync
+    then removes the key from its file within 5 minutes."""
+    d = deploy
+    d.inventory()
+    micro = d.facts.get("existing_micro") or []
+    d.section("복구 메타데이터 키 회수")
+    if len(micro) != 1:
+        d.stop(f"{MICRO_NAME}를 1대로 확인할 수 없습니다")
+        return 1
+    instance = d.read("인스턴스", lambda: d.compute.get_instance(micro[0].id).data)
+    if instance is None:
+        return 1
+    metadata = dict(instance.metadata or {})
+    d.row("현재", f"{KEY_METADATA} {len(key_comments(metadata.get(KEY_METADATA)))}개 · "
+                + (", ".join(key_comments(metadata.get(KEY_METADATA))) or "없음"))
+    if KEY_METADATA not in metadata:
+        d.row("결과", "지울 키 없음 · 변경 없음")
+        return 0
+
+    def removal_only(kwargs):
+        body = body_dict(oci, kwargs.get("body"))
+        return ((kwargs.get("path_params") or {}).get("instanceId") == instance.id
+                and set(body) == {"metadata"}
+                and set(body["metadata"]) <= {"ssh_authorized_keys", "user_data"})
+    write_guard(oci, {"update_instance": removal_only})
+    metadata.pop(KEY_METADATA)
+    done = d.read("메타데이터 갱신", lambda: d.compute.update_instance(
+        instance.id, oci.core.models.UpdateInstanceDetails(metadata=metadata)).data)
+    write_guard(oci, {})
+    after = d.read("재확인", lambda: d.compute.get_instance(instance.id).data)
+    if done is None or after is None or KEY_METADATA in (after.metadata or {}):
+        d.stop("메타데이터 키가 남아 있습니다")
+        return 1
+    d.row("결과", "제거 확인 · Micro의 keysync가 5분 안에 키 파일에서도 삭제")
+    return 0
+
+
 # ---------------------------------------------------------------------- Step B
 
 def write_guard(oci, allowed):
@@ -1353,6 +1436,38 @@ class Deployment:
         self.log("소프트 재부팅", f"RUNNING 복귀 · {recover['after_reboot_wait_s']}초 대기 후 캡처")
         self.sleep(recover["after_reboot_wait_s"])
 
+    def harden(self, remote):
+        """First thing after SSH connects: the expiry-aware keysync, installed and proven.
+
+        From here on the server itself drops this run's key at its absolute expiry and never
+        takes it from the metadata again, whatever happens to the runner."""
+        data = (ROOT / KEYSYNC_FILE).read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != self.r["code"][KEYSYNC_FILE]:
+            raise Stop("keysync 파일이 승인 해시의 코드와 다릅니다")
+        remote.check(f"sudo -n install -m 0755 -o root -g root /dev/stdin {KEYSYNC_PATH}", stdin=data)
+        _, out = remote.check(f"sha256sum {KEYSYNC_PATH}")
+        if out.decode(errors="replace").split()[:1] != [digest]:
+            raise Stop("설치된 keysync의 해시가 승인한 코드와 다릅니다")
+        _, out = remote.check(f"sudo -n {KEYSYNC_PATH} --selftest")
+        if b"KEYSYNC_SELFTEST_OK" not in out:
+            raise Stop("서버의 keysync 만료 자체 시험이 실패했습니다")
+        remote.check("sudo -n systemctl start oci-retry-keysync.service")
+        _, out = remote.check("systemctl is-enabled oci-retry-keysync.timer")
+        if out.strip() != b"enabled":
+            raise Stop("keysync 타이머가 켜져 있지 않습니다(재부팅 후 만료 정책 유지 불가)")
+        stamp = self.key.comment.rsplit("-until-", 1)[-1].replace("T", "")
+        files = "~/.ssh/authorized_keys /etc/ssh/oci-retry-keys/ubuntu"
+        _, out = remote.check(f"cat {files} 2>/dev/null | grep -c '^expiry-time=\"{stamp}\" .* "
+                              f"{self.key.comment}$' || true")
+        _, bare = remote.check(f"cat {files} 2>/dev/null | grep ' {STALE_KEY_PREFIX}' | "
+                               "grep -vc '^expiry-time=' || true")
+        if out.strip() != b"1" or bare.strip() != b"0":
+            raise Stop("일회용 키에 만료 시각이 적용되지 않았습니다")
+        self.log("서버 자체 만료", f"keysync 설치(sha256 일치)·자체 시험 통과·타이머 enabled · "
+                              f"이번 키 만료 {stamp[:8]} {stamp[8:10]}:{stamp[10:12]}:{stamp[12:14]} UTC"
+                              "(sshd expiry-time) · 만료 없는 일회용 키 0개")
+
     def access_check(self, remote):
         """The new key works only through the keysync file; the stale B-2 key is removed."""
         _, out = remote.check("stat -c '%U:%G %a' /etc/ssh/oci-retry-keys /etc/ssh/oci-retry-keys/ubuntu")
@@ -1367,14 +1482,11 @@ class Deployment:
         _, out = remote.check("sudo -n sshd -T | grep -iE '^(authorizedkeysfile|passwordauthentication|"
                               "permitrootlogin) '")
         self.show("sshd 유효 설정", out)
-        code, out = remote.run(f"grep -c ' {STALE_KEY_PREFIX}' ~/.ssh/authorized_keys")
-        stale = int(out.strip() or 0) if out.strip().isdigit() else 0
-        remote.check(f"sed -i '/ {STALE_KEY_PREFIX}[A-Za-z0-9_-]*$/d' ~/.ssh/authorized_keys")
-        code, out = remote.run(f"grep -c ' {STALE_KEY_PREFIX}' ~/.ssh/authorized_keys")
+        _, out = remote.run(f"grep -c ' {STALE_KEY_PREFIX}' ~/.ssh/authorized_keys")
         if out.strip() != b"0":
             raise Stop("~/.ssh/authorized_keys에 일회용 키가 남아 있습니다")
         self.log("접속 키", f"keysync 파일(root:root 644)에 이번 키 1개 · 지문 {mine} · "
-                         f"이전 일회용 키 {stale}개 제거")
+                         "~/.ssh/authorized_keys의 일회용 키 0개(B-2 키는 keysync가 제거)")
 
     def boot_state(self, remote):
         """cloud-init result, dpkg state and the security-update path on the Micro."""
@@ -1555,6 +1667,8 @@ class Deployment:
             self.remote.wait_ready()
             self.connected = True
             self.log("SSH", "검증된 호스트 키로 접속")
+            self.stage("4-1 서버 자체 키 만료 설치·검증(다른 설치보다 먼저)")
+            self.harden(self.remote)
             if self.resume:
                 self.access_check(self.remote)
             self.stage("5 부팅 상태·보안 업데이트")
@@ -1596,7 +1710,8 @@ def run_apply(oci, env, now, approved, header, mode="apply", remote=Remote, slee
         return 1, deploy.lines
     if mode == "resume":
         ids.add(requests["instance"]["id"])
-    key = OneTimeKey(f"{STALE_KEY_PREFIX}{env.get('GITHUB_RUN_ID', 'local')}")
+    key = OneTimeKey(key_comment(env.get("GITHUB_RUN_ID", "local"), now))
+    deploy.row("일회용 키 만료 시각", f"{core.time_pair(key_expiry(now))} · 서버가 이 시각 이후 거부·삭제")
     try:
         write_guard(oci, step_b_allowlist(oci, requests, key.public, ids, deletable))
         deployment = Deployment(deploy, requests, digest, key, remote=remote, sleep=sleep,
@@ -1632,7 +1747,7 @@ def main(argv=None, env=None):
     mode = request["mode"]
     now = core.utcnow()
     header = f"## AMD Micro 배포 · {mode} · {core.time_pair(now)}\n"
-    if mode not in ("dry-run", "apply", "resume", "inspect", "console-cleanup"):
+    if mode not in ("dry-run", "apply", "resume", "inspect", "console-cleanup", "revoke-key"):
         print(header + f"- 거부 · 알 수 없는 모드 {mode}")
         return 2
     approved = request.get("plan_sha256", "")
@@ -1661,6 +1776,12 @@ def main(argv=None, env=None):
             deploy.billing()
             code = 1 if code or deploy.stops else 0
             lines = ["- 모드 · 읽기 전용 점검(쓰기 요청은 보내기 전에 차단)"] + deploy.lines
+        elif mode == "revoke-key":
+            write_guard(oci, {})
+            config, signer = core.auth_config(oci, env)
+            deploy = Deploy(oci, config, signer, env, now)
+            code = 1 if revoke_key(deploy, oci) or deploy.stops else 0
+            lines = ["- 모드 · 복구 메타데이터 키 회수(그 메타데이터 갱신 1건만 허용)"] + deploy.lines
         elif mode == "console-cleanup":
             write_guard(oci, {})
             config, signer = core.auth_config(oci, env)

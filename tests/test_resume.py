@@ -32,6 +32,7 @@ def resume_run(contents=(CONSOLE,), micro=None, age=timedelta(hours=1), stored=0
     for n in range(stored):
         d.console.stored[f"ocid1.consolehistory.oc1..old{n}"] = b""
     micro = micro or FakeMicro(check_failures=0, resume=True)
+    micro.source = instance
     dep = deploy.Deployment(d, requests, digest, FakeKey(), remote=micro,
                             sleep=lambda seconds: None, clock=lambda: NOW)
     return d, requests, dep, micro, instance
@@ -87,8 +88,8 @@ class ResumeFlowTests(unittest.TestCase):
         install = next(i for i, c in enumerate(micro.commands) if "install.sh" in c)
         self.assertLess(stat, install)  # access verified before anything is installed
 
-    def test_key_file_with_other_keys_or_loose_mode_stops(self):
-        for micro in (FakeMicro(resume=True, key_lines=2),
+    def test_disabled_keysync_timer_or_loose_key_file_mode_stops(self):
+        for micro in (FakeMicro(resume=True, keysync_timer="disabled"),
                       FakeMicro(resume=True, key_mode="ubuntu:ubuntu 755\nubuntu:ubuntu 666\n")):
             with self.subTest():
                 d, requests, dep, micro, instance = resume_run(micro=micro)

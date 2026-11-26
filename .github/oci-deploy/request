@@ -1,2 +1,2 @@
 mode=dry-run
-approved=2026-11-26 pre-resume verification: read-only dry-run to compare with approved hash 3ed8af2e
+approved=2026-11-26 key-expiry hardening: read-only dry-run for the new resume plan hash and direct cost read

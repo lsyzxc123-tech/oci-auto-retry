@@ -9,6 +9,8 @@ name: OCI Micro deploy
 #   are blocked before they are sent.
 #   mode=inspect: read-only console/boot state. mode=console-cleanup: Step B-2's own console
 #   histories only.
+#   mode=revoke-key: removes the one-time SSH key from the Micro's metadata after a run that
+#   was killed before its own cleanup; that metadata update is the only write.
 # No schedule: nothing runs unless a request is committed.
 on:
   push:

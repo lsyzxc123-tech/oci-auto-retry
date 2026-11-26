@@ -224,6 +224,18 @@ sudo oci-retryctl status                          # 상태 요약
   - 신규 배포(apply): `ssh_authorized_keys`로 전달합니다. 끝나면 `~/.ssh/authorized_keys`에서 지우고, 같은 키로 재접속이 거부되는지 확인합니다.
   - 재개(resume): 메타데이터 키 `oci-retry-ssh-keys`로만 전달합니다. 접속 직후 `/etc/ssh/oci-retry-keys/ubuntu`가 root:root 644이고 이번 키 1개만 담고 있는지 지문으로 확인합니다. 이전 실행의 일회용 키(`oci-retry-onetime-*`)는 `~/.ssh/authorized_keys`에서 지웁니다.
   - 정리(정상·실패·취소 공통): 메타데이터 키를 OCI API로 지우고 결과를 다시 읽어 확인합니다. SSH로 접속했던 경우에는 두 키 파일에서도 지운 뒤 재접속 거부를 확인합니다. 접속 전에 멈췄다면 Micro의 keysync가 5분 안에 파일에서 지웁니다.
+- **일회용 키의 서버 자체 만료**: 일회용 키의 주석에는 절대 만료 시각(UTC)이 들어 있습니다. 형식은 `oci-retry-onetime-<실행>-until-<YYYYMMDDTHHMMSSZ>`이고, 수명은 발급 후 100분입니다.
+  - Micro의 `oci-retry-keysync`가 이 키를 sshd의 `expiry-time` 옵션과 함께 키 파일에 씁니다. 만료 시각이 지나면 sshd가 그 키를 거부합니다.
+  - keysync는 5분마다(부팅 1분 뒤 포함) 만료된 일회용 키를 두 키 파일에서 지웁니다. 메타데이터에 같은 키가 남아 있어도 다시 등록하지 않습니다. 메타데이터를 읽지 못해도 만료된 키는 지웁니다.
+  - 만료 시각이 없거나, 형식이 틀리거나, 4시간보다 먼 일회용 키는 등록하지 않습니다.
+  - 상태는 키 파일과 스크립트뿐이라 재부팅해도 유지됩니다.
+  - 신규 인스턴스는 cloud-init이 같은 스크립트를 설치합니다. 기존 Micro는 배포가 SSH 접속 직후, 다른 설치보다 먼저 스크립트를 교체하고 자체 시험(`--selftest`)과 해시로 검증합니다.
+- **남는 위험과 수동 복구**: Step B-2가 만든 기존 Micro는 첫 접속으로 keysync가 교체되기 전까지 만료 규칙이 없는 이전 keysync를 씁니다. 그 전에 러너가 강제 종료되면(SIGKILL, 러너 회수) 공개 키가 메타데이터와 키 파일에 남고 스스로 만료되지 않습니다. 개인 키는 러너와 함께 사라지지만, 아래 절차로 지워야 합니다.
+  1. `.github/oci-deploy/request`를 `mode=revoke-key`로 커밋합니다. 이 실행은 Micro 메타데이터에서 `oci-retry-ssh-keys`만 지우고 다시 읽어 확인합니다. 다른 쓰기는 차단됩니다.
+  2. Micro의 keysync가 5분 안에 키 파일에서도 지웁니다.
+  3. `mode=inspect`로 `복구 키(oci-retry-ssh-keys) · 0개`를 확인합니다.
+  GitHub를 쓸 수 없으면 OCI Cloud Shell에서 같은 메타데이터 갱신을 할 수 있습니다. 이때 `ssh_authorized_keys`와 `user_data`는 기존 값 그대로 보내야 합니다.
+  배포가 한 번 성공해 keysync가 교체된 뒤에는 이 위험이 없습니다.
 - **재개(resume)와 조건부 재부팅**: 기존 Micro가 있으면 계획은 resume이 되고, 허용 목록에 `LaunchInstance`가 아예 없습니다. 아래 조건이 모두 맞을 때만 같은 Micro를 `SOFTRESET`으로 최대 1회 재부팅합니다.
   - 콘솔에 cloud-init final 단계가 시작되었으나 끝나지 않았다.
   - 호스트 키가 없다.

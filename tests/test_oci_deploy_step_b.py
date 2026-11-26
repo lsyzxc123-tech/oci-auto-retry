@@ -2,6 +2,7 @@
 interruption and resume. No OCI request and no SSH connection leaves this process.
 """
 
+import contextlib
 import hashlib
 import io
 import json
@@ -35,10 +36,19 @@ CONSOLE = ("[  12.0] cloud-init[812]: boot noise\n" + remote.BEGIN + "\n"
            f"ssh-ed25519 {HOST_ED}\necdsa-sha2-nistp256 {HOST_EC}\n" + remote.END + "\n").encode()
 
 
+KEY_DIR = tempfile.mkdtemp(prefix="oci-retry-test-key-")
+subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "x", "-f", f"{KEY_DIR}/id"],
+               check=True, capture_output=True)
+KEY_BLOB = Path(f"{KEY_DIR}/id.pub").read_text().split()[1]
+B2_STALE = "ssh-ed25519 " + "S" * 68 + " oci-retry-onetime-45804031040"
+
+
 class FakeKey:
-    def __init__(self):
-        self.public = "ssh-ed25519 " + "K" * 68 + " oci-retry-onetime-1"
-        self.comment = "oci-retry-onetime-1"
+    """A real ed25519 public key with the comment a run at NOW would give it."""
+
+    def __init__(self, now=None):
+        self.comment = deploy.key_comment("1", now or NOW)
+        self.public = f"ssh-ed25519 {KEY_BLOB} {self.comment}"
         self.pinned = None
         self.known_hosts = Path("/nonexistent/known_hosts")
         self.path = Path("/nonexistent/id")
@@ -53,27 +63,85 @@ class FakeKey:
         self.closed = True
 
 
+OLD_KEYSYNC = "old"  # the Micro as Step B-2 left it: keysync without any expiry rule
+
+
 class FakeMicro:
-    """Answers remote commands like a fresh Micro would. Records everything."""
+    """Answers remote commands like the Micro would. The two authorized-key files are real
+    files, the uploaded keysync is the real script, and key commands run in a real shell."""
 
     def __init__(self, fail=None, check_failures=1, timer="disabled", imds="차단됨 또는 응답 없음",
-                 cloud_init=0, resume=False, key_lines=1, key_mode="root:root 755\nroot:root 644\n"):
+                 cloud_init=0, resume=False, key_lines=1, key_mode="root:root 755\nroot:root 644\n",
+                 keysync_timer="enabled"):
         self.commands, self.files, self.fail = [], {}, set(fail or ())
         self.check_failures, self.timer, self.imds, self.cloud_init = check_failures, timer, imds, cloud_init
         self.resume, self.key_lines, self.key_mode = resume, key_lines, key_mode
-        self.revoked = False
-        self.stale = 1  # Step B-2's one-time key in ~/.ssh/authorized_keys
+        self.keysync_timer = keysync_timer
         self.src = {}
+        self.root = Path(tempfile.mkdtemp(prefix="oci-retry-fake-micro-"))
+        self.home, self.dest = self.root / "authorized_keys", self.root / "keys" / "ubuntu"
+        self.keysync = OLD_KEYSYNC
+        self.source = None  # the instance whose metadata the Micro reads
+        self.now = NOW
+        self.online = True
 
     def __call__(self, host, key, sleep=None):
         self.host, self.key = host, key
+        self.dest.parent.mkdir(exist_ok=True)
+        if self.resume:
+            self.home.write_text(B2_STALE + "\n")
+            self.run_keysync()  # the 5 minute timer has already picked up the metadata key
+            if self.key_lines > 1:
+                with self.dest.open("a") as handle:
+                    handle.write("ssh-ed25519 " + "O" * 68 + " someone-else\n")
+        else:
+            self.home.write_text(key.public + "\n")  # ssh_authorized_keys at launch
+            self.dest.write_text("")
         return self
+
+    # ---------------------------------------------------------------- state
+
+    def metadata(self):
+        return dict(getattr(self.source, "metadata", None) or {})
+
+    def key_text(self):
+        return "".join(p.read_text() for p in (self.home, self.dest) if p.exists())
+
+    @property
+    def revoked(self):
+        return KEY_BLOB not in self.key_text()
+
+    @property
+    def stale(self):
+        return self.home.read_text().count("oci-retry-onetime-45804031040")
+
+    def run_keysync(self, now=None):
+        """What the keysync timer does on the Micro, with whichever script is installed."""
+        value = self.metadata().get(deploy.KEY_METADATA, "")
+        if self.keysync == OLD_KEYSYNC:
+            self.dest.write_text("".join(line + "\n" for line in value.splitlines() if line))
+            return
+        namespace = {"__name__": "keysync"}
+        exec(self.keysync, namespace)
+        opener = lambda request, timeout: contextlib.nullcontext(  # noqa: E731
+            io.BytesIO(json.dumps(self.metadata()).encode()))
+        with contextlib.redirect_stdout(io.StringIO()):
+            namespace["main"](dest=str(self.dest), opener=opener, home=str(self.home),
+                              now=now or self.now)
+
+    def shell(self, command):
+        local = command.replace("~/.ssh/authorized_keys", str(self.home)).replace(
+            "/etc/ssh/oci-retry-keys/ubuntu", str(self.dest)).replace("sudo -n ", "")
+        done = subprocess.run(["bash", "-c", local], capture_output=True)
+        return done.returncode, done.stdout + done.stderr
 
     def wait_ready(self, limit=900, interval=15):
         self.commands.append("wait_ready")
 
     def run(self, command, stdin=None, timeout=600):
         self.commands.append(command)
+        if not self.online:
+            return 255, b""
         if command == "true":
             return (255, b"") if self.revoked else (0, b"")
         for word in self.fail:
@@ -83,21 +151,29 @@ class FakeMicro:
             return self.cloud_init, b"status: done\n"
         if command.startswith("stat -c"):
             return 0, self.key_mode.encode()
-        if command.startswith("ssh-keygen -lf"):
-            mine = ch.fingerprint(self.key.public.split()[1])
-            return 0, "".join(f"256 {mine} oci-retry-onetime-1 (ED25519)\n"
-                              for _ in range(self.key_lines)).encode()
+        if deploy.KEYSYNC_PATH in command:
+            if "install -m" in command:
+                self.keysync = stdin.decode()
+                return 0, b""
+            if command.startswith("sha256sum"):
+                digest = hashlib.sha256(self.keysync.encode()).hexdigest()
+                return 0, f"{digest}  {deploy.KEYSYNC_PATH}\n".encode()
+            script = self.root / "keysync"
+            script.write_text(self.keysync)
+            done = subprocess.run([sys.executable, "-I", str(script), "--selftest"],
+                                  capture_output=True)
+            return done.returncode, done.stdout + done.stderr
+        if "is-enabled oci-retry-keysync.timer" in command:
+            return 0, f"{self.keysync_timer}\n".encode()
+        if command == "sudo -n systemctl start oci-retry-keysync.service":
+            self.run_keysync()
+            return 0, b""
+        if command.split()[0] in ("cat", "grep", "sed", "ssh-keygen"):
+            return self.shell(command)
         if command.startswith("dpkg --audit"):
             return 0, b""
         if command.startswith("apt-get -s"):
             return 0, b"3\n"
-        if command.startswith("cat ~/.ssh/authorized_keys"):
-            return 0, b"0\n" if self.revoked else b"1\n"
-        if command.startswith("grep -c"):
-            return (0 if self.stale else 1), f"{self.stale}\n".encode()
-        if command == "sudo -n systemctl start oci-retry-keysync.service":
-            self.revoked = self.revoked or self.resume
-            return 0, b""
         if "tar -xzf" in command:
             with tarfile.open(fileobj=io.BytesIO(stdin), mode="r:gz") as archive:
                 for member in archive.getmembers():
@@ -123,10 +199,6 @@ class FakeMicro:
             return 0, f"## 다른 로컬 사용자의 인스턴스 메타데이터 접근(nobody)\n{self.imds}\n##\n".encode()
         if "oci-retryctl validate" in command:
             return 0, b"CONFIG_OK\n"
-        if command.startswith("sed -i"):
-            self.stale = 0
-            self.revoked = self.revoked or not self.resume
-            return 0, b""
         return 0, b"ok\n"
 
     def check(self, command, stdin=None, timeout=600, ok=(0,)):
@@ -216,6 +288,7 @@ def prepared(existing=False):
 
 class StepBRunTests(unittest.TestCase):
     def deployment(self, d, requests, digest, micro, key=None):
+        micro.source = d.compute.get_instance.return_value.data
         return deploy.Deployment(d, requests, digest, key or FakeKey(), remote=micro,
                                  sleep=lambda seconds: None, clock=lambda: NOW)
 
@@ -234,7 +307,14 @@ class StepBRunTests(unittest.TestCase):
                                                ("ecdsa-sha2-nistp256", HOST_EC)]))
         self.assertEqual(micro.commands[0], "wait_ready")
         order = [c for c in micro.commands if c.split()[0] in ("cloud-init", "sudo", "rm")]
-        self.assertTrue(order[0].startswith("cloud-init status --wait"))
+        # the expiry-aware keysync is installed and proven before anything else
+        self.assertTrue(order[0].startswith(f"sudo -n install -m 0755 -o root -g root /dev/stdin "
+                                            f"{deploy.KEYSYNC_PATH}"))
+        self.assertIn("--selftest", order[1])
+        first = next(i for i, c in enumerate(order) if c.startswith("cloud-init status --wait"))
+        self.assertLess(order.index("sudo -n systemctl start oci-retry-keysync.service"), first)
+        self.assertEqual(micro.keysync, (ROOT / deploy.KEYSYNC_FILE).read_text())
+        self.assertIn("서버 자체 만료 · keysync 설치(sha256 일치)·자체 시험 통과", dry.text(d))
         self.assertIn("deploy/install.sh", next(c for c in order if "install.sh" in c))
         # code on the Micro is exactly the approved code
         for name in deploy.INSTALL_FILES:
@@ -269,7 +349,7 @@ class StepBRunTests(unittest.TestCase):
         d.compute.launch_instance.assert_not_called()
         d.compute.instance_action.assert_not_called()  # keys were on the console: no reboot
         self.assertEqual(micro.stale, 0)  # Step B-2's key removed from ~/.ssh/authorized_keys
-        self.assertIn("이전 일회용 키 1개 제거", dry.text(d))
+        self.assertIn("만료 없는 일회용 키 0개", dry.text(d))
         self.assertNotIn(deploy.KEY_METADATA, instance.metadata)
         sent = [c.args[1].metadata for c in d.compute.update_instance.call_args_list]
         self.assertEqual(sent[0][deploy.KEY_METADATA], dep.key.public)
