@@ -29,7 +29,7 @@ import oci_deploy as deploy  # noqa: E402
 import oci_probe as probe  # noqa: E402
 import oci_retry as retry  # noqa: E402
 import test_oci_deploy as dry  # noqa: E402
-from test_oci_deploy_step_b import (B2_STALE, CONSOLE, KEY_BLOB, KEY_DIR, MICRO, NOW,  # noqa: E402
+from test_oci_deploy_step_b import (B2_STALE, KEY_BLOB, KEY_DIR, MICRO, NOW,  # noqa: E402
                                     FakeKey, FakeMicro, oci_fakes)
 from test_resume import resume_run  # noqa: E402
 
@@ -206,7 +206,7 @@ class RunnerLossTests(unittest.TestCase):
         """NOT a pass for expiry: the Micro as Step B-2 left it runs the old keysync until the
         first connection replaces it, so a key sent before that never expires by itself."""
         d, micro, instance = self.killed_after("3 ")
-        micro(IP := "203.0.113.50", FakeKey())  # what the old keysync timer then does
+        micro("203.0.113.50", FakeKey())  # what the old keysync timer then does
         micro.run_keysync(now=AFTER + timedelta(days=30))
         self.assertFalse(micro.revoked)  # residual risk: the public key stays registered
         self.assertIn(deploy.KEY_METADATA, instance.metadata)
