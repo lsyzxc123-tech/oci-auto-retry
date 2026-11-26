@@ -15,7 +15,8 @@ from datetime import datetime, timedelta, timezone
 from urllib.error import URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from cost_guard import oci_headroom, reserve
+from cost_guard import (approvals, month_key, oci_headroom, reminder_due, reserve,
+                        select_approval, settle)
 
 REGION = "ap-osaka-1"
 STACK = "ai-media-group"
@@ -561,14 +562,14 @@ class Retry:
         raise Halt("UNKNOWN_ERROR")
 
 
-def notify(env, result):
+def notify(env, text):
     token = env.get("TELEGRAM_BOT_TOKEN")
     chat = env.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
         return
     if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
         return
-    payload = json.dumps({"chat_id": chat, "text": f"OCI auto retry: {result}"}).encode()
+    payload = json.dumps({"chat_id": chat, "text": f"OCI auto retry: {text}"}).encode()
     try:
         request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
                           headers={"Content-Type": "application/json"})
@@ -598,10 +599,26 @@ REASONS = {
 }
 
 
-def summary(env, state, result, remaining, now):
-    next_run = now.replace(minute=17, second=0, microsecond=0)
-    if next_run <= now:
-        next_run += timedelta(hours=1)
+SLOTS = (17,)
+FAST_SLOTS = (17, 37, 57)
+
+
+def next_slot(now, fast):
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    for offset in (0, 1):
+        for minute in FAST_SLOTS if fast else SLOTS:
+            slot = hour + timedelta(hours=offset, minutes=minute)
+            if slot > now:
+                return slot
+
+
+def approval_expiry(now):
+    first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    return (first + timedelta(days=32)).replace(day=1)
+
+
+def summary(env, state, result, remaining, now, upcoming=None, stop=False):
+    next_run = next_slot(now, env.get("OCI_RETRY_FAST") != "false")
     server = state.get("server")
     stopped = (state.get("halt") or (state.get("paused") and "수동 중단")
                or (result == "COST_LIMIT_REACHED" and "월별 비용 게이트"))
@@ -615,6 +632,11 @@ def summary(env, state, result, remaining, now):
              f"- 저장소 예산 잔여 추정 · {remaining}분" if remaining is not None
              else "- 저장소 예산 잔여 추정 · 미산정",
              f"- 중단 · {stopped or '아니오'}"]
+    if stop:
+        lines.append("- 예약 · 자동 비활성화 요청 (재개하려면 원인 해결 후 Workflow를 다시 활성화)")
+    if upcoming:
+        lines.append(f"- 다음 달 승인 · {upcoming} 미등록 · 현재 승인 만료 "
+                     f"{time_pair(approval_expiry(now))}")
     if server:
         lines += [f"- 서버 · {server['name']} · {server['region']} · {server['state']}",
                   f"- 사양 · {server['ocpus']} OCPU / {server['ram_gb']} GB / {server['boot_gb']} GB",
@@ -638,11 +660,19 @@ def main(env=None):
     store = None
     terminal_now = False
     reserved = False
+    persisted = False
+    upcoming = None
     started = time.monotonic()
     try:
         store = GitHubState(env)
         state = store.data
-        approval = json.loads(env.get("MONTHLY_APPROVAL") or "{}")
+        persisted = True
+        try:
+            choices = approvals(json.loads(env.get("MONTHLY_APPROVAL") or "{}"))
+        except ValueError:
+            choices = []
+        approval = select_approval(choices, now)
+        upcoming = reminder_due(choices, now)
         allowed, remaining = reserve(state, approval, now)
         if state.get("halt"):
             result = "STOPPED"
@@ -669,22 +699,42 @@ def main(env=None):
         else:
             result = api_status(error)
             terminal_now = True
+    if store and terminal_now and result != "STOPPED":
+        state["halt"] = result
+    # Further scheduled runs cannot do useful work until an operator acts, so the workflow
+    # disables its own schedule. Only decisions read from or recorded in state qualify.
+    stop = bool(store and (state.get("halt") or state.get("paused")
+                           or result in {"STOPPED", "COST_LIMIT_REACHED"}))
+    remind = bool(store and upcoming and not stop and result != "STOPPED"
+                  and state.get("approval_reminder") != now.strftime("%Y-%m-%d"))
     if store and result != "STOPPED":
-        if terminal_now:
-            state["halt"] = result
         state["last"] = result
+        if remind:
+            state["approval_reminder"] = now.strftime("%Y-%m-%d")
         if reserved:
             usage = state["usage"]
             usage["script_seconds"] = usage.get("script_seconds", 0) + round(time.monotonic() - started)
+            settle(state, env.get("JOB_STARTED_AT"), int(time.time()), stop)
         try:
             store.save()
         except Exception:
             # An old write-ahead record remains authoritative if this update was lost.
             result = "UNKNOWN_ERROR"
             terminal_now = True
-    summary(env, state, result, remaining, now)
+            persisted = False
+    stop = stop and persisted
+    summary(env, state, result, remaining, now, upcoming, stop)
+    if stop and env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            out.write("stop=true\n")
     if terminal_now:
-        notify(env, result)
+        notify(env, result + (" · 예약 자동 비활성화" if stop else ""))
+    elif stop and result == "COST_LIMIT_REACHED":
+        notify(env, f"{result} · 예약 자동 비활성화 · {month_key(now)} 승인 또는 분 예산 확인 후 "
+                    "Workflow를 다시 활성화하세요")
+    elif remind:
+        notify(env, f"{upcoming} OCI_MONTHLY_APPROVAL 등록 필요 · 현재 승인 만료 "
+                    f"{time_pair(approval_expiry(now))}")
     return int(terminal_now and result != "SUCCESS")
 
 

@@ -2,7 +2,9 @@ name: OCI ARM retry
 
 on:
   schedule:
+    # Base slot. The extra slots below run only while OCI_RETRY_FAST is not 'false'.
     - cron: '17 * * * *'
+    - cron: '37,57 * * * *'
   workflow_dispatch:
 
 permissions: {}
@@ -13,12 +15,20 @@ concurrency:
 
 jobs:
   retry:
-    if: ${{ vars.OCI_RETRY_ENABLED == 'true' && github.ref == 'refs/heads/main' }}
+    # A skipped job is not billed, so the fast slots cost nothing when turned off.
+    if: >-
+      ${{ vars.OCI_RETRY_ENABLED == 'true' && github.ref == 'refs/heads/main'
+      && (github.event_name != 'schedule' || github.event.schedule == '17 * * * *'
+      || vars.OCI_RETRY_FAST != 'false') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
       contents: write
+    outputs:
+      stop: ${{ steps.retry.outputs.stop }}
     steps:
+      - name: Record job start for the minute ledger
+        run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
@@ -30,6 +40,7 @@ jobs:
       - name: Install pinned OCI SDK
         run: python -m pip install --disable-pip-version-check --quiet -r requirements.txt
       - name: Check OCI and record the result
+        id: retry
         if: ${{ !runner.debug }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,6 +51,7 @@ jobs:
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
           OCI_TARGET: ${{ vars.OCI_TARGET }}
+          OCI_RETRY_FAST: ${{ vars.OCI_RETRY_FAST }}
           MONTHLY_APPROVAL: ${{ vars.OCI_MONTHLY_APPROVAL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -48,3 +60,18 @@ jobs:
             exit 1
           fi
           python -B scripts/oci_retry.py
+
+  # Once the server is confirmed, or a recorded stop needs an operator, stop the schedule so
+  # further runs do not spend Actions minutes. Only this job holds actions: write.
+  stop-schedule:
+    needs: retry
+    if: ${{ always() && needs.retry.outputs.stop == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    permissions:
+      actions: write
+    steps:
+      - name: Disable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/oci-auto-retry.yml/disable"

@@ -401,13 +401,119 @@ class EntryPointTests(unittest.TestCase):
         self.assertNotIn("sensitive-marker", self.output.getvalue())
 
 
+class ScheduleAndReminderTests(unittest.TestCase):
+    run_main = EntryPointTests.run_main
+
+    def setUp(self):
+        EntryPointTests.setUp(self)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.outputs = Path(self.tmp.name) / "outputs"
+        self.env["GITHUB_OUTPUT"] = str(self.outputs)
+
+    def stop_requested(self):
+        requested = self.outputs.exists() and "stop=true" in self.outputs.read_text()
+        self.outputs.unlink(missing_ok=True)
+        return requested
+
+    def at(self, moment):
+        self.env["MONTHLY_APPROVAL"] = json.dumps({
+            "month": moment.strftime("%Y-%m"), "github_minutes": 1800, "github_stop_usage": True})
+        return patch.object(retry, "utcnow", return_value=moment)
+
+    def test_success_and_recorded_stops_disable_schedule(self):
+        self.run_main("SUCCESS")
+        self.assertTrue(self.stop_requested())
+        self.run_main("SUCCESS")  # STOPPED: re-request in case the previous disable failed.
+        self.assertTrue(self.stop_requested())
+
+    def test_fatal_error_disables_schedule(self):
+        self.run_main(retry.Halt("PLAN_VALIDATION_FAILED"))
+        self.assertTrue(self.stop_requested())
+
+    def test_retryable_results_keep_schedule(self):
+        for outcome in ("JOB_IN_PROGRESS", "CAPACITY_UNAVAILABLE", "INSTANCE_PROVISIONING"):
+            self.run_main(outcome)
+            self.assertFalse(self.stop_requested(), outcome)
+        self.store.data["pending"] = {"id": "job"}
+        self.run_main(TimeoutError())
+        self.assertFalse(self.stop_requested())
+
+    def test_unread_state_never_disables_schedule(self):
+        with patch.object(retry, "GitHubState", side_effect=TimeoutError()), \
+                contextlib.redirect_stdout(self.output):
+            retry.main(self.env)
+        self.assertFalse(self.stop_requested())
+
+    def test_lost_final_save_does_not_disable_schedule(self):
+        self.store.save.side_effect = [None, TimeoutError()]
+        self.run_main("SUCCESS")
+        self.assertFalse(self.stop_requested())
+
+    def test_cost_gate_disables_schedule_and_alerts(self):
+        self.env.pop("MONTHLY_APPROVAL")
+        self.env.update(TELEGRAM_BOT_TOKEN="123:fixture", TELEGRAM_CHAT_ID="fixture")
+        with patch.object(retry, "open_request") as send:
+            self.assertEqual(self.run_main("SUCCESS"), (0, 0))
+        self.assertTrue(self.stop_requested())
+        self.assertIn("COST_LIMIT_REACHED", json.loads(send.call_args[0][0].data)["text"])
+
+    def test_measured_run_releases_reservation(self):
+        self.env["JOB_STARTED_AT"] = str(int(time.time()) - 20)
+        self.run_main("JOB_IN_PROGRESS")
+        self.assertEqual(self.store.data["usage"]["minutes"], 1)
+
+    def test_month_end_reminder_once_per_day(self):
+        self.env.update(TELEGRAM_BOT_TOKEN="123:fixture", TELEGRAM_CHAT_ID="fixture")
+        moment = retry.datetime(2026, 11, 29, 3, tzinfo=retry.timezone.utc)
+        with self.at(moment), patch.object(retry, "open_request") as send:
+            self.run_main("JOB_IN_PROGRESS")
+            self.run_main("JOB_IN_PROGRESS")
+        self.assertEqual(send.call_count, 1)
+        text = json.loads(send.call_args[0][0].data)["text"]
+        self.assertIn("2026-12 OCI_MONTHLY_APPROVAL", text)
+        self.assertIn("2026-12-01 00:00:00 UTC / 2026-12-01 09:00:00 KST", text)
+        self.assertEqual(self.store.data["approval_reminder"], "2026-11-29")
+        with self.at(moment + retry.timedelta(days=1)), patch.object(retry, "open_request") as send:
+            self.run_main("JOB_IN_PROGRESS")
+        self.assertEqual(send.call_count, 1)
+
+    def test_no_reminder_when_next_month_is_approved_or_mid_month(self):
+        self.env.update(TELEGRAM_BOT_TOKEN="123:fixture", TELEGRAM_CHAT_ID="fixture")
+        moment = retry.datetime(2026, 11, 29, tzinfo=retry.timezone.utc)
+        with self.at(moment), patch.object(retry, "open_request") as send:
+            current = json.loads(self.env["MONTHLY_APPROVAL"])
+            self.env["MONTHLY_APPROVAL"] = json.dumps([current, dict(current, month="2026-12")])
+            self.run_main("JOB_IN_PROGRESS")
+        with self.at(moment.replace(day=27)), patch.object(retry, "open_request") as send2:
+            self.run_main("JOB_IN_PROGRESS")
+        send.assert_not_called()
+        send2.assert_not_called()
+
+    def test_reminder_is_shown_in_summary_without_telegram(self):
+        summary = Path(self.tmp.name) / "summary"
+        self.env["GITHUB_STEP_SUMMARY"] = str(summary)
+        with self.at(retry.datetime(2026, 11, 30, tzinfo=retry.timezone.utc)):
+            self.run_main("JOB_IN_PROGRESS")
+        self.assertIn("다음 달 승인 · 2026-12 미등록", summary.read_text())
+
+    def test_next_slot(self):
+        moment = retry.datetime(2026, 11, 26, 10, 37, tzinfo=retry.timezone.utc)
+        self.assertEqual(retry.next_slot(moment, True).minute, 57)
+        self.assertEqual(retry.next_slot(moment, False).hour, 11)
+        late = moment.replace(minute=58)
+        self.assertEqual((retry.next_slot(late, True).hour, retry.next_slot(late, True).minute),
+                         (11, 17))
+
+
 class WorkflowTests(unittest.TestCase):
     def test_cron_concurrency_permissions_and_default_gate(self):
         import yaml
 
         path = Path(__file__).resolve().parents[1] / ".github/workflows/oci-auto-retry.yml"
         workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
-        self.assertEqual(workflow["on"]["schedule"], [{"cron": "17 * * * *"}])
+        self.assertEqual(workflow["on"]["schedule"],
+                         [{"cron": "17 * * * *"}, {"cron": "37,57 * * * *"}])
         self.assertIn("workflow_dispatch", workflow["on"])
         self.assertEqual(workflow["concurrency"], {
             "group": "oci-auto-retry-production", "cancel-in-progress": "false"})
@@ -417,3 +523,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(job_config["permissions"], {"contents": "write"})
         self.assertEqual(job_config["timeout-minutes"], "2")
         self.assertEqual(workflow["permissions"], {})
+        self.assertIn("github.event.schedule == '17 * * * *'", job_config["if"])
+        self.assertIn("vars.OCI_RETRY_FAST != 'false'", job_config["if"])
+        self.assertEqual(job_config["outputs"], {"stop": "${{ steps.retry.outputs.stop }}"})
+        stop = workflow["jobs"]["stop-schedule"]
+        self.assertEqual(stop["needs"], "retry")
+        self.assertIn("needs.retry.outputs.stop == 'true'", stop["if"])
+        self.assertEqual(stop["permissions"], {"actions": "write"})
+        self.assertEqual(stop["timeout-minutes"], "1")
+        self.assertIn("/actions/workflows/oci-auto-retry.yml/disable", stop["steps"][0]["run"])
+        self.assertIn("JOB_STARTED_AT", job_config["steps"][0]["run"])
