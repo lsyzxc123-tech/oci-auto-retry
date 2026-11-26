@@ -1,3 +1,4 @@
 mode=dry-run
-plan=deactivate
-approved=2026-11-27 KST read-only dry-run for the deactivate plan hash
+plan=approve
+approve_month=2026-12
+approved=2026-11-27 KST read-only dry-run for the approve plan hash (nothing is recorded)
