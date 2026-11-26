@@ -294,6 +294,57 @@ class ProviderAddressTests(unittest.TestCase):
                         retry.validate_plan(plan, TARGET)
 
 
+class ComputedFieldTests(unittest.TestCase):
+    """Unknown computed fields pass only when the Plan's configuration leaves them unset."""
+
+    def plan(self, unknown, extra=None, vnic_extra=None):
+        import test_oci_deploy as shapes
+
+        plan = shapes.with_configuration(base.plan(), extra, vnic_extra)
+        plan["resource_changes"][0]["change"]["after_unknown"] = unknown
+        return plan
+
+    def blocked(self, plan):
+        with self.assertRaisesRegex(retry.Halt, "PLAN_VALIDATION_FAILED"):
+            retry.validate_plan(plan, TARGET)
+
+    def test_unset_computed_fields_may_be_unknown(self):
+        import test_oci_deploy as shapes
+
+        retry.validate_plan(self.plan(shapes.REAL_UNKNOWN), TARGET)
+
+    def test_a_set_but_unknown_field_is_blocked(self):
+        reference = {"references": ["oci_core_capacity_reservation.x.id"]}
+        self.blocked(self.plan({"capacity_reservation_id": True},
+                               {"capacity_reservation_id": reference}))
+        self.blocked(self.plan({"create_vnic_details": [{"vlan_id": True}]},
+                               vnic_extra={"vlan_id": {"references": ["oci_core_vlan.x.id"]}}))
+        self.blocked(self.plan({"source_details": [{"kms_key_id": True}]},
+                               {"source_details": [{"kms_key_id": reference}]}))
+
+    def test_required_fields_must_be_known_even_if_unset(self):
+        for unknown in ({"display_name": True}, {"metadata": True},
+                        {"shape_config": [{"ocpus": True}]},
+                        {"source_details": [{"boot_volume_size_in_gbs": True}]},
+                        {"create_vnic_details": [{"subnet_id": True}]}):
+            with self.subTest(unknown=unknown):
+                self.blocked(self.plan(unknown))
+
+    def test_missing_configuration_fails_closed(self):
+        plan = self.plan({"capacity_reservation_id": True})
+        del plan["configuration"]
+        self.blocked(plan)
+        plan = self.plan({"capacity_reservation_id": True})
+        plan["configuration"]["root_module"]["resources"][0]["address"] = "oci_core_instance.other"
+        self.blocked(plan)
+
+    def test_indexed_address_matches_its_configuration(self):
+        plan = self.plan({"capacity_reservation_id": True})
+        target = dict(TARGET, address=TARGET["address"] + "[0]")
+        plan["resource_changes"][0]["address"] = target["address"]
+        retry.validate_plan(plan, target)
+
+
 class FreeTierTests(unittest.TestCase):
     """The Micro's own boot volume counts against the 200 GB Always Free block storage."""
 

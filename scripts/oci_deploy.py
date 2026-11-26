@@ -125,25 +125,31 @@ def plan_diagnosis(plan, target):
                         and isinstance(v[0], dict) and any(v[0].values()))
         check("검사 대상 필드가 미정(unknown) 아님", True,
               f"미정 필드 {', '.join(flagged) or '없음'} · 미정 하위 {', '.join(nested) or '없음'}")
-        # The exact nested conditions validate_plan applies to after_unknown.
-        for block, fields in (("shape_config", ("ocpus", "memory_in_gbs")),
-                              ("source_details", ("source_type", "source_id", "boot_volume_size_in_gbs",
-                                                  "boot_volume_vpus_per_gb", "kms_key_id")),
-                              ("create_vnic_details", ("assign_public_ip", "subnet_id", "vlan_id"))):
+        # The exact after_unknown conditions validate_plan applies.
+        expressions = core.config_expressions(plan, rc.get("address"))
+        guarded = any(unknown.get(f) for f in core.COMPUTED_FIELDS) or any(
+            unknown.get(block) for block, _, _ in core.KNOWN_NESTED)
+        if guarded:
+            check("미정 필드 판단용 Plan configuration 있음", expressions is not None)
+        for field in core.KNOWN_FIELDS:
+            if unknown.get(field):
+                check(f"{field} 값 확정", False, "미정")
+        computed = [f for f in core.COMPUTED_FIELDS if unknown.get(f)]
+        set_unknown = [f for f in computed if not core.unset_in_config(expressions, f)]
+        check("계산 필드는 설정하지 않은 경우만 미정", not set_unknown,
+              f"미정 {len(computed)}개 중 설정됨: {', '.join(set_unknown) or '없음'}")
+        for block, known, computed_nested in core.KNOWN_NESTED:
             values = unknown.get(block)
             if not values:
-                check(f"{block} 미정 검사 필드 없음", True, "블록 미정 없음")
                 continue
             shaped = isinstance(values, list) and len(values) == 1 and isinstance(values[0], dict)
-            hits = sorted(f for f in fields if shaped and values[0].get(f))
-            check(f"{block} 미정 검사 필드 없음", shaped and not hits,
-                  ("미정: " + ", ".join(hits)) if hits else ("형식 오류" if not shaped else "없음"))
-        for field in ("display_name", "shape", "compartment_id", "availability_domain", "metadata",
-                      "extended_metadata", "capacity_reservation_id", "dedicated_vm_host_id",
-                      "compute_cluster_id", "instance_configuration_id", "launch_volume_attachments",
-                      "licensing_configs", "cluster_placement_group_id"):
-            if unknown.get(field):
-                check(f"{field} 미정 아님", False)
+            known_hits = sorted(f for f in known if shaped and values[0].get(f))
+            set_hits = sorted(f for f in computed_nested if shaped and values[0].get(f)
+                              and not core.unset_in_config(expressions, f, block))
+            check(f"{block} 미정 조건", shaped and not known_hits and not set_hits,
+                  "형식 오류" if not shaped else
+                  f"필수 미정: {', '.join(known_hits) or '없음'} · 설정된 계산 필드 미정: "
+                  f"{', '.join(set_hits) or '없음'}")
     prior = list(core.rows(((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {}))
     kinds = {row.get("type") for row in prior if row.get("mode") == "managed"}
     missing = sorted(core.NETWORK_TYPES - kinds)

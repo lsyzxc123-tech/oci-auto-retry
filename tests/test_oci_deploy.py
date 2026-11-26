@@ -643,6 +643,37 @@ if __name__ == "__main__":
     unittest.main()
 
 
+# The unknown ("known after apply") fields observed in the Stack's real saved Plan.
+REAL_UNKNOWN = dict(dict.fromkeys(
+    ("extended_metadata", "capacity_reservation_id", "dedicated_vm_host_id", "compute_cluster_id",
+     "instance_configuration_id", "launch_volume_attachments", "licensing_configs", "boot_volume_id",
+     "id", "public_ip", "private_ip", "state", "time_created"), True),
+    create_vnic_details=[{"vlan_id": True, "private_ip": True, "vnic_id": True}],
+    source_details=[{"boot_volume_id": True}], shape_config=[{"gpus": True}])
+
+
+def with_configuration(plan, extra=None, vnic_extra=None):
+    """Add the configuration section Terraform writes: only attributes the .tf sets."""
+    vnic = {"subnet_id": {"references": ["oci_core_subnet.generated.id"]},
+            "assign_public_ip": {"constant_value": True}}
+    vnic.update(vnic_extra or {})
+    expressions = {"display_name": {"constant_value": "arm"}, "shape": {"constant_value": retry.SHAPE},
+                   "compartment_id": {"references": ["var.compartment_ocid"]},
+                   "availability_domain": {"constant_value": AD},
+                   "metadata": {"constant_value": {"ssh_authorized_keys": base.KEY}},
+                   "shape_config": [{"ocpus": {"constant_value": 2},
+                                     "memory_in_gbs": {"constant_value": 12}}],
+                   "source_details": [{"source_type": {"constant_value": "image"},
+                                       "source_id": {"constant_value": base.TARGET["image"]},
+                                       "boot_volume_size_in_gbs": {"constant_value": "100"}}],
+                   "create_vnic_details": [vnic]}
+    expressions.update(extra or {})
+    plan["configuration"] = {"root_module": {"resources": [{
+        "address": base.TARGET["address"], "mode": "managed", "type": "oci_core_instance",
+        "name": "arm", "expressions": expressions}]}}
+    return plan
+
+
 class DiagnosisTests(unittest.TestCase):
     def details(self, plan):
         d = fake()
@@ -671,12 +702,19 @@ class DiagnosisTests(unittest.TestCase):
         plan["resource_changes"][0]["change"]["after_unknown"] = {
             "source_details": [{"kms_key_id": True, "boot_volume_id": True}],
             "create_vnic_details": [{"vlan_id": True, "private_ip": True}]}
-        failed = self.details(plan)
-        self.assertTrue(any("source_details 미정 검사 필드 없음 · 실패 · 미정: kms_key_id" in l
-                            for l in failed), failed)
-        self.assertTrue(any("create_vnic_details 미정 검사 필드 없음 · 실패 · 미정: vlan_id" in l
-                            for l in failed), failed)
-        self.assertEqual(len(failed), 2, failed)
+        failed = self.details(plan)  # no configuration section: unknowns cannot be explained
+        self.assertTrue(any("Plan configuration 있음 · 실패" in l for l in failed), failed)
+        self.assertTrue(any("설정된 계산 필드 미정: kms_key_id" in l for l in failed), failed)
+        self.assertTrue(any("설정된 계산 필드 미정: vlan_id" in l for l in failed), failed)
+        self.assertEqual(len(failed), 3, failed)
+
+    def test_real_stack_shape_passes_when_computed_fields_are_unset(self):
+        """Mirrors the Stack's saved Plan: computed fields unknown, none set in configuration."""
+        plan = with_configuration(base.plan())
+        plan["resource_changes"][0]["change"]["after_unknown"] = REAL_UNKNOWN
+        d = fake()
+        d.rm.get_job_tf_plan.return_value = NS(data=json.dumps(plan).encode())
+        self.assertEqual(d.dry_run()[0], 0, text(d))
 
     def test_reports_other_changes_by_type_and_action(self):
         plan = base.plan()
