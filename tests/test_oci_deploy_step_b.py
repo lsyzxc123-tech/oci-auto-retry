@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import console_history as ch  # noqa: E402
+import deploy_diagnose as dx  # noqa: E402
 import deploy_remote as remote  # noqa: E402
 import oci_deploy as deploy  # noqa: E402
 import oci_retry as retry  # noqa: E402
@@ -66,17 +67,66 @@ class FakeKey:
 OLD_KEYSYNC = "old"  # the Micro as Step B-2 left it: keysync without any expiry rule
 
 
+JOB_FAILED = ("Job for oci-retry-check.service failed because the control process exited with "
+              "error code.\nSee \"systemctl status oci-retry-check.service\" for details.\n")
+# check_mode -> (exit code, output, unit state afterwards)
+FAILED_CHECKS = {
+    "iam": (1, "- 실패 · Stack·홈 리전·AD·구획·인스턴스 조회 · PERMISSION_ERROR · "
+               "PERMISSION(HTTP 404 NotAuthorizedOrNotFound)\nCHECK_FAILED\n" + JOB_FAILED,
+            {"Result": "exit-code", "ExecMainStatus": "1", "ActiveState": "failed"}),
+    "network": (1, "- 실패 · DNS · auth.ap-osaka-1.oraclecloud.com · NETWORK_TIMEOUT(TimeoutError)\n"
+                   "CHECK_FAILED\n" + JOB_FAILED,
+                {"Result": "exit-code", "ExecMainStatus": "1", "ActiveState": "failed"}),
+    "config": (1, "- 실패 · 설정 · target.json·OCI_STACK_ID · CONFIG_INVALID\nCHECK_FAILED\n" + JOB_FAILED,
+               {"Result": "exit-code", "ExecMainStatus": "1", "ActiveState": "failed"}),
+    "mode": (1, "- 실패 · 활성화 이후 GitHub Job · MODE_CONFLICT\nCHECK_FAILED\n" + JOB_FAILED,
+             {"Result": "exit-code", "ExecMainStatus": "1", "ActiveState": "failed"}),
+    "silent": (1, "", {"Result": "success", "ExecMainStatus": "0", "ActiveState": "inactive"}),
+    "exec": (1, JOB_FAILED, {"Result": "exit-code", "ExecMainStatus": "203", "ActiveState": "failed"}),
+    "namespace": (1, JOB_FAILED, {"Result": "exit-code", "ExecMainStatus": "226", "ActiveState": "failed"}),
+    "python": (1, "Traceback (most recent call last):\n  File \"/opt/oci-retry/current/scripts/"
+                  "micro_retry.py\", line 25, in <module>\nModuleNotFoundError: No module named 'oci'\n"
+                  + JOB_FAILED,
+               {"Result": "exit-code", "ExecMainStatus": "1", "ActiveState": "failed"}),
+    "files": (1, "UNKNOWN_ERROR · PermissionError\n" + JOB_FAILED,
+              {"Result": "exit-code", "ExecMainStatus": "1", "ActiveState": "failed"}),
+    "oom": (1, JOB_FAILED, {"Result": "oom-kill", "ExecMainStatus": "9", "ActiveState": "failed"}),
+    "timeout": (1, JOB_FAILED, {"Result": "timeout", "ExecMainStatus": "15", "ActiveState": "failed"}),
+}
+DIAGNOSTIC_COMMANDS = {command for _, command, _ in dx.DIAGNOSTICS}
+# Everything a careless diagnostic could leak, to prove the log never shows it.
+DIAGNOSTIC_TEXT = (
+    "Active: inactive (dead)\nResult=success\nExecMainStatus=0\nInvocationID=\n"
+    f"instance {MICRO} at 10.0.0.25 and 161.33.44.55\n"
+    "TELEGRAM_BOT_TOKEN=123456789:AAHsecretsecretsecretsecretsecret12\n"
+    "Environment=OCI_API_KEY=supersecretvalue TELEGRAM_CHAT_ID=987654321\n"
+    "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789\n"
+    "token eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJvY2lkMSJ9.c2lnbmF0dXJlc2lnbmF0dXJl\n"
+    "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n"
+    "-----BEGIN CERTIFICATE-----\nMIIDcertificatebody\n-----END CERTIFICATE-----\n"
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl host\n"
+    "session c2Vzc2lvbi10b2tlbi1zZXNzaW9uLXRva2VuLXNlc3Npb24tdG9rZW4tc2Vzc2lvbi10b2tlbi1zZXNz\n"
+    "release 01ff9a37258c sha256 e9b29aed383c3ace0d5c04cbe9cab6ebfaf0a8ff6470ca4fd69bf075c49c7645\n"
+    "path /opt/oci-retry/venv/lib/python3.12/site-packages/oci/auth/signers/instance_principals.py\n")
+
+
 class FakeMicro:
     """Answers remote commands like the Micro would. The two authorized-key files are real
     files, the uploaded keysync is the real script, and key commands run in a real shell."""
 
     def __init__(self, fail=None, check_failures=1, timer="disabled", imds="차단됨 또는 응답 없음",
                  cloud_init=0, resume=False, key_lines=1, key_mode="root:root 755\nroot:root 644\n",
-                 keysync_timer="enabled"):
+                 keysync_timer="enabled", check_mode="iam"):
         self.commands, self.files, self.fail = [], {}, set(fail or ())
         self.check_failures, self.timer, self.imds, self.cloud_init = check_failures, timer, imds, cloud_init
         self.resume, self.key_lines, self.key_mode = resume, key_lines, key_mode
         self.keysync_timer = keysync_timer
+        # What a failing check looks like: "iam" (permission not propagated yet), "network",
+        # "silent" (exit 1, nothing printed), "exec", "namespace", "python", "oom", "config".
+        self.check_mode = check_mode
+        self.unit_state = {"Result": "success", "ExecMainCode": "0", "ExecMainStatus": "0",
+                           "ActiveState": "inactive", "InvocationID": ""}
+        self.diagnostic_text = DIAGNOSTIC_TEXT
         self.src = {}
         self.root = Path(tempfile.mkdtemp(prefix="oci-retry-fake-micro-"))
         self.home, self.dest = self.root / "authorized_keys", self.root / "keys" / "ubuntu"
@@ -199,11 +249,26 @@ class FakeMicro:
             return (0 if self.timer == "enabled" else 1), f"{self.timer}\n".encode()
         if "test -e /etc/oci-retry/activation.json" in command:
             return 1, b""
+        if command in DIAGNOSTIC_COMMANDS:
+            return 0, self.diagnostic_text.encode()
+        if command == dx.RESULT_COMMAND:
+            return 0, "".join(f"{k}={v}\n" for k, v in self.unit_state.items()).encode()
         if "oci-retryctl check" in command:
             if self.check_failures:
                 self.check_failures -= 1
-                return 1, b"- \xec\x8b\xa4\xed\x8c\xa8 \xc2\xb7 PERMISSION_ERROR\nCHECK_FAILED\n"
-            return 0, f"- 정보 · 자동화 서버 OCID · {MICRO}\nCHECK_PASSED\n".encode()
+                code, text, state = FAILED_CHECKS[self.check_mode]
+                self.unit_state = dict(self.unit_state, **state)
+                return code, text.encode()
+            self.unit_state = dict(self.unit_state, Result="success", ExecMainStatus="0",
+                                   ActiveState="inactive", InvocationID="")
+            return 0, (f"- 정보 · 자동화 서버 OCID · {MICRO}\nCHECK_PASSED\n"
+                       "UNIT_RESULT · oci-retry-check.service · exit 0\n").encode()
+        if "oci-retryctl status" in command:
+            active = self.timer == "enabled"
+            return 0, (f"운영 · {'재시도 중' if active else '비활성'}\n"
+                       f"재시도 타이머 · {'active' if active else 'inactive'} · 활성화 기록 "
+                       f"{'2026-11-26 12:00:00 UTC / 2026-11-26 21:00:00 KST' if active else '없음'}\n"
+                       "승인 · 2026-11 등록\n").encode()
         if "oci-retryctl security" in command:
             return 0, f"## 다른 로컬 사용자의 인스턴스 메타데이터 접근(nobody)\n{self.imds}\n##\n".encode()
         if "oci-retryctl validate" in command:
@@ -342,8 +407,12 @@ class StepBRunTests(unittest.TestCase):
         report = dry.text(d)
         self.assertIn("2 서버 키 파일의 일회용 키 · 확인(마지막 SSH 세션 안에서 0개 확인)", report)
         self.assertIn("4 같은 키로 새 접속 · 거부 확인(sshd가 키를 거부)", report)
-        self.assertIn("check 시도 1 · exit 1", report)
-        self.assertIn("check 시도 2 · exit 0", report)
+        self.assertIn("check 실행 1/3 · exit 1", report)
+        self.assertIn("IAM_PROPAGATION", report)
+        self.assertIn("90초 뒤 2번째 실행", report)
+        self.assertIn("check 실행 2/3 · exit 0", report)
+        for line in ("- check · PASS", "- security · PASS", "- status · PASS"):
+            self.assertIn(line, report)
         # the console capture was read and deleted again
         self.assertEqual(d.compute.capture_console_history.call_count, 1)
         self.assertEqual(d.console.deleted, set(d.console.stored))
@@ -407,11 +476,10 @@ class StepBRunTests(unittest.TestCase):
     def test_cloud_init_error_timer_enabled_and_failed_check_stop(self):
         for micro, message in ((FakeMicro(cloud_init=1), "exit 1"),
                                (FakeMicro(timer="enabled"), "재시도 타이머가 켜져"),
-                               (FakeMicro(check_failures=99), "읽기 전용 점검")):
+                               (FakeMicro(check_failures=99), "필수 검증을 모두 통과하지 못했습니다")):
             with self.subTest(message=message):
                 d, requests, digest, _ = prepared()
                 dep = self.deployment(d, requests, digest, micro)
-                dep.CHECK_LIMIT = 0
                 with self.assertRaisesRegex(Exception, message):
                     dep.run(NOW)
                 self.assertTrue(micro.revoked)
@@ -419,9 +487,10 @@ class StepBRunTests(unittest.TestCase):
     def test_unblocked_metadata_is_reported_as_a_failure(self):
         d, requests, digest, _ = prepared()
         dep = self.deployment(d, requests, digest, FakeMicro(imds="가능 · 노출"))
-        with patch.object(deploy.Deploy, "billing", lambda self: None):
-            self.assertEqual(dep.run(NOW), 1)
-        self.assertIn("메타데이터 접근이 차단되지 않았습니다", dry.text(d))
+        with self.assertRaisesRegex(deploy.Stop, "security FAIL"):
+            dep.run(NOW)
+        self.assertIn("- security · FAIL", dry.text(d))
+        self.assertIn("- status · PASS", dry.text(d))  # still ran
 
     def test_approval_is_only_recorded_for_the_approved_month(self):
         d, requests, digest, _ = prepared()

@@ -1,0 +1,198 @@
+"""Runner-side diagnosis of the Micro's read-only check: what to collect, how to mask it, and
+how one check attempt is classified (retry a little, or stop at once).
+
+Nothing here changes the server. Every command is a read; the service account is only used
+to test what it can read and import.
+"""
+
+import re
+
+CHECK_UNIT = "oci-retry-check.service"
+PY = "/opt/oci-retry/venv/bin/python"
+APP = "/opt/oci-retry/current/scripts/micro_retry.py"
+
+# ---------------------------------------------------------------------- masking
+
+PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\Z)", re.S)
+OCID = re.compile(r"ocid1\.[a-z0-9]+\.[a-z0-9]*\.[a-z0-9-]*\.[a-z0-9]+")
+IPV4 = re.compile(r"\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b")
+JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+BOT_TOKEN = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}")
+KEY_BLOB = re.compile(r"\bAAAA[A-Za-z0-9+/]{40,}={0,3}")
+SECRET_NAME = r"[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE|API_?KEY|CHAT_ID|FINGERPRINT|" \
+              r"CREDENTIAL|AUTHORIZATION)[A-Za-z0-9_]*"
+ASSIGNMENT = re.compile(rf"\b({SECRET_NAME})(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)", re.I)
+BEARER = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
+# Any other long opaque string. Hex digests and file paths stay readable.
+OPAQUE = re.compile(r"(?<![\w/.+=-])[A-Za-z0-9+/_-]{60,}={0,2}")
+
+
+def _opaque(match):
+    text = match.group(0)
+    if re.fullmatch(r"[0-9a-f]+", text) or text.startswith("/"):
+        return text
+    return f"<가림 {len(text)}자>"
+
+
+def scrub(value, limit=4000):
+    """Server output made safe to log: certificates and keys, tokens, OCIDs, IPs and the
+    values of secret-looking variables are removed. The last `limit` characters are kept."""
+    text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
+    text = PEM.sub("<PEM 블록 가림>", text)
+    text = JWT.sub("<토큰 가림>", text)
+    text = BOT_TOKEN.sub("<토큰 가림>", text)
+    text = BEARER.sub(lambda m: f"{m.group(1)} <가림>", text)
+    text = ASSIGNMENT.sub(lambda m: f"{m.group(1)}{m.group(2)}<가림>", text)
+    text = KEY_BLOB.sub("<키 가림>", text)
+    text = OCID.sub(lambda m: "…" + m.group(0)[-6:], text)
+    text = IPV4.sub(r"\1.x.x", text)
+    text = OPAQUE.sub(_opaque, text)
+    return text[-limit:].strip()
+
+
+# ---------------------------------------------------------------------- what to collect
+
+SHOW_RESULT = ("LoadState", "ActiveState", "SubState", "Result", "ExecMainCode", "ExecMainStatus",
+               "ExecMainStartTimestamp", "ExecMainExitTimestamp", "InvocationID", "NRestarts",
+               "UnitFileState", "CollectMode")
+SHOW_SANDBOX = ("User", "Group", "Type", "TimeoutStartUSec", "MemoryMax", "MemoryHigh", "TasksMax",
+                "Nice", "NoNewPrivileges", "ProtectSystem", "ProtectHome", "PrivateTmp",
+                "PrivateDevices", "ProtectProc", "ProtectKernelTunables", "ProtectKernelModules",
+                "ProtectControlGroups", "RestrictAddressFamilies", "RestrictNamespaces",
+                "SystemCallFilter", "SystemCallErrorNumber", "CapabilityBoundingSet",
+                "ReadWritePaths", "ReadOnlyPaths", "EnvironmentFiles", "UMask", "LimitCORE")
+SERVICE_FILES = (PY, APP, "/opt/oci-retry/current/scripts/oci_retry.py", "/etc/oci-retry/target.json",
+                 "/etc/oci-retry/approval.json", "/var/lib/oci-retry/state.json")
+
+
+def show_command(properties, unit=CHECK_UNIT):
+    return f"sudo -n systemctl show {unit} " + " ".join(f"-p {name}" for name in properties)
+
+
+RESULT_COMMAND = show_command(("Result", "ExecMainCode", "ExecMainStatus", "ActiveState",
+                               "InvocationID"))
+
+# (label, command, timeout seconds). All read-only. `; true` keeps informational exit codes
+# (systemctl status returns 3 for an inactive unit) from looking like failures.
+DIAGNOSTICS = (
+    ("systemctl status", f"sudo -n systemctl status {CHECK_UNIT} --no-pager --full -n 20; true", 30),
+    ("systemctl show(결과)", show_command(SHOW_RESULT), 30),
+    ("journalctl(서비스 실행 로그·stdout·stderr)",
+     f"sudo -n journalctl -u {CHECK_UNIT} --no-pager -o short-iso --utc -n 80; true", 30),
+    ("적용된 unit 설정", f"sudo -n systemctl cat {CHECK_UNIT} --no-pager; true", 30),
+    ("systemd 보안 격리 설정", show_command(SHOW_SANDBOX), 30),
+    ("Python 실행 파일·가상환경",
+     f"ls -ld /opt/oci-retry/venv /opt/oci-retry/current {PY}; "
+     f"readlink -f {PY} /opt/oci-retry/venv /opt/oci-retry/current; "
+     f"test -x {PY} && echo PYTHON_EXECUTABLE=yes || echo PYTHON_EXECUTABLE=no; "
+     f"{PY} -I -c 'import sys; print(\"python\", sys.version.split()[0], sys.prefix)'; true", 30),
+    ("서비스 계정의 파일 접근",
+     "id oci-retry; sudo -n runuser -u oci-retry -- sh -c '"
+     + "for f in " + " ".join(SERVICE_FILES) + "; do "
+     + "if [ -r \"$f\" ]; then echo \"READABLE $f\"; else echo \"NOT_READABLE $f\"; fi; done; "
+     + "if [ -r /etc/oci-retry/env ]; then echo \"READABLE /etc/oci-retry/env(unexpected)\"; "
+     + "else echo \"ROOT_ONLY /etc/oci-retry/env(expected)\"; fi'; "
+     + "sudo -n stat -c '%a %U:%G %n' /etc/oci-retry /etc/oci-retry/env /etc/oci-retry/target.json "
+       "/var/lib/oci-retry /var/lib/oci-retry/state.json /opt/oci-retry/current/scripts; true", 30),
+    ("서비스 계정의 모듈 불러오기",
+     f"sudo -n runuser -u oci-retry -- {PY} -I -B -c '"
+     "import sys; sys.path.insert(0, \"/opt/oci-retry/current/scripts\"); "
+     "import oci, micro_retry; print(\"IMPORT_OK oci\", oci.__version__)'; "
+     "echo IMPORT_EXIT=$?", 90),
+    ("환경 파일의 변수 이름(값은 읽지 않음)",
+     "sudo -n awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {print $1 \"=\" ($2 == \"\" ? \"<empty>\" : \"<set>\")}' "
+     "/etc/oci-retry/env; true", 30),
+    ("메모리", "free -m; true", 30),
+    ("커널 OOM 기록",
+     "sudo -n journalctl -k --no-pager -o short-iso --utc "
+     "-g 'out of memory|oom-kill|oom_reaper|killed process' -n 20 2>/dev/null "
+     "|| echo 'OOM 기록 없음'", 30),
+)
+
+
+def parse_show(output):
+    """key=value lines of `systemctl show` as a dict."""
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
+    return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+# ---------------------------------------------------------------------- classification
+
+# kind -> (retryable, what it means)
+KINDS = {
+    "PASS": (False, "통과"),
+    "IAM_PROPAGATION": (True, "IAM 전파 지연으로 볼 수 있는 권한 거부(HTTP 403/404)"),
+    "NETWORK": (True, "일시적인 네트워크·OCI 서버 오류"),
+    "EXEC_PATH": (False, "실행 경로 오류"),
+    "FILE_PERMISSION": (False, "파일·권한 오류"),
+    "PYTHON_INIT": (False, "Python 초기화 오류"),
+    "SERVICE_FAILURE": (False, "systemd 서비스 실행 오류"),
+    "OUT_OF_MEMORY": (False, "메모리 부족"),
+    "CHECK_FAILED": (False, "점검 항목 실패(재시도로 나아지지 않음)"),
+    "UNKNOWN": (False, "원인 불명"),
+}
+MAX_CHECK_RUNS = 3
+# Seconds to wait before run 2 and run 3. IAM changes take minutes to reach every service.
+RETRY_WAITS = {"IAM_PROPAGATION": (90, 180), "NETWORK": (30, 60)}
+
+IAM_MARKS = ("PERMISSION(HTTP", "PERMISSION_ERROR")
+NETWORK_MARKS = ("NETWORK_TIMEOUT", "NETWORK_ERROR", "OCI_SERVER(", "RATE_LIMIT(")
+PYTHON_MARKS = ("Traceback (most recent call last)", "ModuleNotFoundError", "ImportError",
+                "SyntaxError", "UNKNOWN_ERROR", "No module named")
+FILE_MARKS = ("PermissionError", "Permission denied", "FileNotFoundError",
+              "No such file or directory", "CONFIG_INVALID", "STATE_MISSING", "STATE_UNREADABLE",
+              "STATE_CORRUPT", "설치되지 않았습니다", "Failed to load environment files")
+SERVICE_RESULTS = {"timeout", "signal", "core-dump", "watchdog", "start-limit-hit", "resources",
+                   "protocol", "exec-condition"}
+
+
+def failed_items(text):
+    return [line for line in text.splitlines() if line.startswith("- 실패 · ")]
+
+
+def item_kind(line):
+    if any(mark in line for mark in NETWORK_MARKS):
+        return "NETWORK"
+    if any(mark in line for mark in IAM_MARKS):
+        return "IAM_PROPAGATION"
+    if "OUT_OF_MEMORY" in line or "메모리 부족" in line:
+        return "OUT_OF_MEMORY"
+    if any(mark in line for mark in FILE_MARKS):
+        return "FILE_PERMISSION"
+    return "CHECK_FAILED"
+
+
+def classify_check(code, output, unit=None):
+    """Kind of one check attempt from its exit code, its output and the unit's last result.
+
+    Retried: only an attempt whose every failed item is an IAM-propagation or network item.
+    Anything about how the program is started or what it can read stops at once, and so does
+    whatever cannot be explained."""
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
+    unit = unit or {}
+    if code == 0 and "CHECK_PASSED" in text:
+        return "PASS"
+    if code == 255:
+        return "NETWORK"  # SSH itself failed between the runner and the Micro
+    status, result = unit.get("ExecMainStatus", ""), unit.get("Result", "")
+    if "CHECK_FAILED" in text:
+        kinds = {item_kind(line) for line in failed_items(text)} or {"CHECK_FAILED"}
+        for stop in ("OUT_OF_MEMORY", "FILE_PERMISSION", "CHECK_FAILED"):
+            if stop in kinds:
+                return stop
+        return "IAM_PROPAGATION" if "IAM_PROPAGATION" in kinds else "NETWORK"
+    if result == "oom-kill" or "oom-kill" in text:
+        return "OUT_OF_MEMORY"
+    if status == "203" or "command not found" in text:
+        return "EXEC_PATH"
+    if status.isdigit() and 200 <= int(status) <= 243:
+        return "SERVICE_FAILURE"  # systemd could not set the service up (namespace, user, …)
+    if result in SERVICE_RESULTS:
+        return "SERVICE_FAILURE"
+    if any(mark in text for mark in FILE_MARKS):
+        return "FILE_PERMISSION"
+    if any(mark in text for mark in PYTHON_MARKS):
+        return "PYTHON_INIT"
+    if "Job for " in text and " failed" in text and result not in ("", "success"):
+        return "SERVICE_FAILURE"
+    return "UNKNOWN"

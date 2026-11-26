@@ -17,11 +17,27 @@ stack_id() { sed -n 's/^OCI_STACK_ID=//p' "$ETC/env" | tail -n 1; }
 # Runs the Python helper as the service account with a minimal environment, so files it
 # writes keep the service ownership and no root environment leaks into it.
 as_service() { runuser -u "$SVC" -- env -i PATH="$SAFE_PATH" OCI_STACK_ID="$(stack_id)" "$PY" -I -B "$APP" "$@"; }
-show_unit_output() {
-  local id
-  id="$(systemctl show -p InvocationID --value "$1")"
-  [[ -n "$id" ]] && journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id"
+# Starts a oneshot unit and prints what that run logged. Returns the unit's own result.
+#
+# The journal position is taken before the start. A unit that finishes successfully and is
+# referenced by nothing is unloaded at once, so its InvocationID cannot be asked for afterwards;
+# doing that made a passing check print nothing and exit 1 (an empty id failed the function and
+# `set -e` ended the script).
+# BEGIN run_unit
+run_unit() {
+  local unit="$1" cursor="" rc=0
+  cursor="$(journalctl -n 0 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p')" || cursor=""
+  systemctl start "$unit" || rc=$?
+  journalctl --sync >/dev/null 2>&1 || true
+  if [[ -n "$cursor" ]]; then
+    journalctl --no-pager -o cat -u "$unit" --after-cursor="$cursor" || true
+  else
+    journalctl --no-pager -o cat -u "$unit" -n 80 || true
+  fi
+  echo "UNIT_RESULT · $unit · exit $rc"
+  return "$rc"
 }
+# END run_unit
 
 usage() {
   cat <<'EOF'
@@ -55,8 +71,7 @@ case "$command" in
     ;;
   check)
     rc=0
-    systemctl start oci-retry-check.service || rc=$?
-    show_unit_output oci-retry-check.service
+    run_unit oci-retry-check.service || rc=$?
     exit "$rc"
     ;;
   logs)
@@ -121,8 +136,7 @@ EOF
     ;;
   heartbeat)
     rc=0
-    systemctl start oci-retry-heartbeat.service || rc=$?
-    show_unit_output oci-retry-heartbeat.service
+    run_unit oci-retry-heartbeat.service || rc=$?
     exit "$rc"
     ;;
   security)

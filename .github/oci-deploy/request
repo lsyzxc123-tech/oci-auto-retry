@@ -1,3 +1,3 @@
-mode=verify
-plan_sha256=83621c203aaabc7dc33378b94f46d9332c1dae699777f53bca91cde699b4c560
-approved=2026-11-26 verify on the existing Micro, one run
+mode=dry-run
+plan=verify
+approved=2026-11-27 read-only dry-run for the verify plan after the check-wrapper fix and diagnostics

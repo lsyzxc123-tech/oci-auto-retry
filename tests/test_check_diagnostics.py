@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
+import deploy_diagnose as dx  # noqa: E402
 import micro_retry as micro  # noqa: E402
 import oci_deploy as deploy  # noqa: E402
 import oci_probe as probe  # noqa: E402
@@ -327,13 +328,13 @@ class CleanupVerdictTests(unittest.TestCase):
     def test_failed_check_logs_every_attempt(self):
         fake = FakeMicro(check_failures=99, resume=True)
         d, requests, dep, fake, instance = resume_run(micro=fake)
-        dep.CHECK_LIMIT = 0
         with self.assertRaises(deploy.Stop):
             dep.run(NOW)
         report = dry.text(d)
-        self.assertIn("check 시도 1 · exit 1", report)
+        for attempt in (1, 2, 3):
+            self.assertIn(f"check 실행 {attempt}/3 · exit 1", report)
+            self.assertIn(f"check 실행 {attempt} 출력", report)
         self.assertIn("CHECK_FAILED", report)
-        self.assertIn("check 시도 1 출력", report)
 
 
 def installed():
@@ -420,7 +421,8 @@ class VerifyPlanTests(unittest.TestCase):
                                 sleep=lambda seconds: None, clock=lambda: NOW)
         with patch.object(deploy.Deploy, "billing", lambda self: None):
             self.assertEqual(dep.run(NOW), 0, dry.text(d))
-        commands = "\n".join(fake.commands)
+        diagnostics = {command for _, command, _ in dx.DIAGNOSTICS}
+        commands = "\n".join(c for c in fake.commands if c not in diagnostics)
         self.assertIn("deploy/install.sh", commands)
         self.assertIn("oci-retryctl check", commands)
         self.assertIn("oci-retryctl security", commands)

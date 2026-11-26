@@ -43,6 +43,7 @@ import oci_retry as core  # noqa: E402
 from deploy_remote import (OneTimeKey, Remote, RemoteError, bundle,  # noqa: E402
                            parse_host_keys, parse_sha256sum)
 import console_history as ch  # noqa: E402
+import deploy_diagnose as dx  # noqa: E402
 from oci_probe import (ReadOnlyViolation, guard_active, install_guard, mask,  # noqa: E402
                        pages)
 
@@ -256,7 +257,7 @@ INSTALL_FILES = APP_FILES + UNIT_FILES + ("deploy/install.sh", "deploy/env.examp
 # Everything that decides what Step B does: shipped code and configuration, the deployment code
 # itself, cloud-init and the workflow. Their digests are part of the approved plan hash.
 CODE_FILES = INSTALL_FILES + ("deploy/cloud-init.yaml", KEYSYNC_FILE, "scripts/oci_deploy.py",
-                              "scripts/console_history.py",
+                              "scripts/console_history.py", "scripts/deploy_diagnose.py",
                               "scripts/deploy_remote.py", "scripts/oci_probe.py",
                               ".github/workflows/oci-deploy.yml")
 
@@ -775,8 +776,9 @@ class Deploy:
                 "access": {"metadata_key": KEY_METADATA, "public_key": ONE_TIME_KEY,
                            "remove_stale_comments": STALE_KEY_PREFIX},
                 "console": dict(VERIFY_CONSOLE),
-                "steps": ["host_keys", "ssh", "keysync", "install", "check", "security",
-                          "status", "revoke_key"],
+                "steps": ["host_keys", "ssh", "keysync", "install", "check", "diagnose",
+                          "security", "status", "revoke_key"],
+                "check_runs": {"max": dx.MAX_CHECK_RUNS, "retry_waits_s": dx.RETRY_WAITS},
                 "writes": ["update_instance:oci-retry-ssh-keys", "console capture+delete"],
                 "one_time_key": common["one_time_key"],
                 "micro_config": {"release": release_id()},
@@ -1415,7 +1417,6 @@ def cloud_init_blocked(facts, keys, instance, now):
 class Deployment:
     """Step B in order. Each step is safe to repeat; OCI and the Micro are the only records."""
 
-    CHECK_LIMIT = 900
     # Stop well before the workflow's 90 minute job limit so the cleanup always runs.
     TIME_LIMIT = 70 * 60
 
@@ -1443,10 +1444,9 @@ class Deployment:
             raise Stop(f"실행 시간 한도 {self.TIME_LIMIT // 60}분을 넘어 중단합니다(정리는 진행)")
         self.d.section(f"단계 · {name} · 경과 {elapsed // 60}분 {elapsed % 60}초")
 
-    def show(self, name, output):
-        text = masked(output.decode("utf-8", errors="replace") if isinstance(output, bytes)
-                      else str(output))
-        self.d.emit(f"- {name}:\n```\n{text[-3000:].strip()}\n```")
+    def show(self, name, output, limit=4000):
+        """Server output in the log, with certificates, keys, tokens, OCIDs and IPs masked."""
+        self.d.emit(f"- {name}:\n```\n{dx.scrub(output, limit) or '(출력 없음)'}\n```")
 
     def warn(self, reason):
         self.failures.append(reason)
@@ -1626,32 +1626,100 @@ class Deployment:
         self.log("Policy", f"{POLICY_NAME} · {'생성' if policy else '기존 내용 일치'} · "
                            f"{len(self.r['policy']['statements'])}개 문장")
 
-    def verify(self, remote):
-        deadline = time.monotonic() + self.CHECK_LIMIT
-        attempt = 0
-        while True:
-            attempt += 1
+    def run_check(self, remote):
+        """The read-only check, at most MAX_CHECK_RUNS times. Only an IAM-propagation or
+        network failure is tried again; every other failure stops after the first run."""
+        kind = "UNKNOWN"
+        for attempt in range(1, dx.MAX_CHECK_RUNS + 1):
             started = time.monotonic()
             code, output = remote.run("sudo -n oci-retryctl check", timeout=420)
-            passed = code == 0 and b"CHECK_PASSED" in output
-            verdict = ("CHECK_PASSED" if passed else "CHECK_FAILED" if b"CHECK_FAILED" in output
-                       else "결과 줄 없음(시간 초과 또는 SSH 단절)")
-            self.log(f"check 시도 {attempt}", f"exit {code} · {time.monotonic() - started:.0f}초 · "
-                                            f"{verdict}")
-            if passed:
+            unit = {}
+            if not (code == 0 and b"CHECK_PASSED" in (output or b"")):
+                _, shown = remote.run(dx.RESULT_COMMAND, timeout=30)
+                unit = dx.parse_show(shown or b"")
+            kind = dx.classify_check(code, output or b"", unit)
+            retryable, meaning = dx.KINDS[kind]
+            self.log(f"check 실행 {attempt}/{dx.MAX_CHECK_RUNS}",
+                     f"exit {code} · {time.monotonic() - started:.0f}초 · {kind} · {meaning}"
+                     + (f" · unit Result={unit.get('Result', '?')} "
+                        f"ExecMainStatus={unit.get('ExecMainStatus', '?')}" if unit else ""))
+            self.show(f"check 실행 {attempt} 출력", output or b"")
+            if kind == "PASS":
+                return "PASS", kind
+            if not retryable:
+                self.log("check 재시도", f"하지 않음 · {meaning}은 다시 실행해도 같으므로 진단 후 중단")
                 break
-            self.show(f"check 시도 {attempt} 출력", output or b"(none)")
-            if time.monotonic() > deadline:
-                raise Stop("읽기 전용 점검이 통과하지 못했습니다(IAM 반영 대기 포함)")
-            self.sleep(60)
-        self.show("oci-retryctl check", output)
-        _, output = remote.run("sudo -n oci-retryctl security", timeout=120)
-        self.show("oci-retryctl security", output)
-        text = output.decode("utf-8", errors="replace")
-        if "차단됨" not in text.split("메타데이터 접근", 1)[-1].split("##", 1)[0]:
-            self.warn("다른 로컬 계정의 메타데이터 접근이 차단되지 않았습니다")
-        _, output = remote.run("sudo -n oci-retryctl status", timeout=120)
-        self.show("oci-retryctl status", output)
+            if attempt == dx.MAX_CHECK_RUNS:
+                self.log("check 재시도", f"한도 {dx.MAX_CHECK_RUNS}회 도달 · 중단")
+                break
+            wait = dx.RETRY_WAITS[kind][attempt - 1]
+            self.log("check 재시도", f"{meaning} · {wait}초 뒤 {attempt + 1}번째 실행")
+            self.sleep(wait)
+        return "FAIL", kind
+
+    def diagnose(self, remote):
+        """Read-only facts about how the check service ran. Collected whatever the check did."""
+        self.stage("9-1 서버 진단(읽기 전용)")
+        for label, command, timeout in dx.DIAGNOSTICS:
+            try:
+                code, output = remote.run(command, timeout=timeout)
+            except Exception as error:
+                self.log(f"진단 · {label}", f"수집 실패 · {error_detail(error)}")
+                continue
+            if code in (124, 255):
+                self.log(f"진단 · {label}", f"수집 실패 · exit {code}")
+                continue
+            self.show(f"진단 · {label}", output or b"")
+
+    def run_security(self, remote):
+        code, output = remote.run("sudo -n oci-retryctl security", timeout=120)
+        self.show("oci-retryctl security", output or b"")
+        text = (output or b"").decode("utf-8", errors="replace")
+        if code in (124, 255):
+            return "NOT_RUN"
+        section = text.split("메타데이터 접근", 1)[-1].split("##", 1)[0] if "메타데이터 접근" in text else ""
+        return "PASS" if code == 0 and "차단됨" in section else "FAIL"
+
+    def run_status(self, remote):
+        """PASS only when the status shows the retry timer off and no activation record."""
+        code, output = remote.run("sudo -n oci-retryctl status", timeout=120)
+        self.show("oci-retryctl status", output or b"")
+        text = (output or b"").decode("utf-8", errors="replace")
+        if code in (124, 255):
+            return "NOT_RUN"
+        timer = re.search(r"^재시도 타이머 · (\S+) · 활성화 기록 (.+)$", text, re.M)
+        off = bool(timer) and timer.group(1) != "active" and timer.group(2).strip() == "없음"
+        return "PASS" if code == 0 and off else "FAIL"
+
+    def verify(self, remote):
+        """check, security and status each run on their own; one failing does not skip the
+        others. The run succeeds only when all three pass."""
+        results = self.results = {"check": "NOT_RUN", "security": "NOT_RUN", "status": "NOT_RUN"}
+        kind = "UNKNOWN"
+
+        def failure(error):
+            return f"FAIL({error if isinstance(error, (Stop, RemoteError)) else error_detail(error)})"
+        try:
+            results["check"], kind = self.run_check(remote)
+        except Exception as error:
+            results["check"] = failure(error)
+        try:
+            self.diagnose(remote)
+        except Exception as error:
+            self.log("진단", f"수집 중단 · {failure(error)}")
+        for name, action in (("security", self.run_security), ("status", self.run_status)):
+            try:
+                results[name] = action(remote)
+            except Exception as error:
+                results[name] = failure(error)
+        self.d.section("검증 결과(각각 독립 판정)")
+        self.log("check", results["check"] + ("" if results["check"] == "PASS"
+                                              else f" · {kind} · {dx.KINDS.get(kind, (0, '?'))[1]}"))
+        self.log("security", results["security"] + " · 비인가 계정의 메타데이터 접근 차단")
+        self.log("status", results["status"] + " · 재시도 타이머 꺼짐·활성화 기록 없음")
+        if any(value != "PASS" for value in results.values()):
+            raise Stop("필수 검증을 모두 통과하지 못했습니다 · " + " · ".join(
+                f"{name} {value}" for name, value in results.items()))
 
     # -------------------------------------------------------------- cleanup
 
