@@ -122,7 +122,7 @@ class ScrubTests(unittest.TestCase):
     def test_useful_facts_stay_readable(self):
         clean = dx.scrub(DIAGNOSTIC_TEXT)
         for kept in ("Result=success", "ExecMainStatus=0", "InvocationID=", "…000001", "10.0.x.x",
-                     "TELEGRAM_BOT_TOKEN=<가림>", "TELEGRAM_CHAT_ID=<가림>", "01ff9a37258c",
+                     "TELEGRAM_BOT_TOKEN=<토큰가림>", "TELEGRAM_CHAT_ID=<가림>", "01ff9a37258c",
                      "e9b29aed383c3ace0d5c04cbe9cab6ebfaf0a8ff6470ca4fd69bf075c49c7645",
                      "/opt/oci-retry/venv/lib/python3.12/site-packages/oci/auth/signers/"
                      "instance_principals.py"):
@@ -135,7 +135,7 @@ class ScrubTests(unittest.TestCase):
 
     def test_unterminated_key_block_is_removed_to_the_end(self):
         self.assertEqual(dx.scrub("before\n-----BEGIN RSA PRIVATE KEY-----\nMIIabc\nmore"),
-                         "before\n<PEM 블록 가림>")
+                         "before\n<PEM블록가림>")
 
 
 class DiagnosticCommandTests(unittest.TestCase):

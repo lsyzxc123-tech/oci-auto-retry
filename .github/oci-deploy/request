@@ -1,3 +1,2 @@
-mode=verify
-plan_sha256=0a4896a2c9448e36759bda798fb82cdf81e8d6346639959cec92aee301dcdc59
-approved=2026-11-27 KST verify with diagnostics on the existing Micro, one run
+mode=inspect
+approved=2026-11-27 KST read-only inspection: OCI-side rules for port 111, cost, state

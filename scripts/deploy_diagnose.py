@@ -19,8 +19,10 @@ IPV4 = re.compile(r"\b(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}\b")
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 BOT_TOKEN = re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}")
 KEY_BLOB = re.compile(r"\bAAAA[A-Za-z0-9+/]{40,}={0,3}")
-SECRET_NAME = r"[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE|API_?KEY|CHAT_ID|FINGERPRINT|" \
-              r"CREDENTIAL|AUTHORIZATION)[A-Za-z0-9_]*"
+SECRET_NAME = r"[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_?KEY|API_?KEY|CHAT_ID|" \
+              r"FINGERPRINT|CREDENTIAL|AUTHORIZATION)[A-Za-z0-9_]*"
+# A value that is already a marker (<set>, <empty>, <토큰가림>, …) is not a secret.
+MARKER = re.compile(r"<[^<>\s]*>")
 ASSIGNMENT = re.compile(rf"\b({SECRET_NAME})(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)", re.I)
 BEARER = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")
 # Any other long opaque string. Hex digests and file paths stay readable.
@@ -31,19 +33,20 @@ def _opaque(match):
     text = match.group(0)
     if re.fullmatch(r"[0-9a-f]+", text) or text.startswith("/"):
         return text
-    return f"<가림 {len(text)}자>"
+    return f"<가림{len(text)}자>"
 
 
 def scrub(value, limit=4000):
     """Server output made safe to log: certificates and keys, tokens, OCIDs, IPs and the
     values of secret-looking variables are removed. The last `limit` characters are kept."""
     text = value.decode("utf-8", errors="replace") if isinstance(value, bytes) else str(value)
-    text = PEM.sub("<PEM 블록 가림>", text)
-    text = JWT.sub("<토큰 가림>", text)
-    text = BOT_TOKEN.sub("<토큰 가림>", text)
+    text = PEM.sub("<PEM블록가림>", text)
+    text = JWT.sub("<토큰가림>", text)
+    text = BOT_TOKEN.sub("<토큰가림>", text)
     text = BEARER.sub(lambda m: f"{m.group(1)} <가림>", text)
-    text = ASSIGNMENT.sub(lambda m: f"{m.group(1)}{m.group(2)}<가림>", text)
-    text = KEY_BLOB.sub("<키 가림>", text)
+    text = ASSIGNMENT.sub(lambda m: m.group(0) if MARKER.fullmatch(m.group(3))
+                          else f"{m.group(1)}{m.group(2)}<가림>", text)
+    text = KEY_BLOB.sub("<키가림>", text)
     text = OCID.sub(lambda m: "…" + m.group(0)[-6:], text)
     text = IPV4.sub(r"\1.x.x", text)
     text = OPAQUE.sub(_opaque, text)
@@ -103,6 +106,16 @@ DIAGNOSTICS = (
      "sudo -n awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {print $1 \"=\" ($2 == \"\" ? \"<empty>\" : \"<set>\")}' "
      "/etc/oci-retry/env; true", 30),
     ("메모리", "free -m; true", 30),
+    ("포트 111(rpcbind) 조사",
+     "ss -H -lntu 2>/dev/null | grep -E ':111[[:space:]]' || echo 'LISTEN_111=none'; "
+     "systemctl is-enabled rpcbind.socket rpcbind.service 2>&1; "
+     "systemctl is-active rpcbind.socket rpcbind.service 2>&1; "
+     "dpkg-query -W -f='${Package} ${Status}\\n' rpcbind nfs-common 2>&1; "
+     "apt-cache rdepends --installed rpcbind 2>/dev/null | head -n 12; "
+     "echo NFS_MOUNTS=$(grep -cE '[[:space:]]nfs4?[[:space:]]' /proc/mounts); "
+     "sudo -n iptables -S INPUT 2>&1 | head -n 20; "
+     "sudo -n ip6tables -S INPUT 2>&1 | head -n 12; "
+     "echo GLOBAL_IPV6=$(ip -6 addr show scope global 2>/dev/null | grep -c inet6); true", 30),
     ("커널 OOM 기록",
      "sudo -n journalctl -k --no-pager -o short-iso --utc "
      "-g 'out of memory|oom-kill|oom_reaper|killed process' -n 20 2>/dev/null "
@@ -196,3 +209,30 @@ def classify_check(code, output, unit=None):
     if "Job for " in text and " failed" in text and result not in ("", "success"):
         return "SERVICE_FAILURE"
     return "UNKNOWN"
+
+
+# ---------------------------------------------------------------------- activation gates
+
+GATE_NAMES = ("plan hash and Micro", "check PASS", "security PASS", "status PASS",
+              "GitHub retry off", "no Resource Manager job in progress", "no A1 instance",
+              "month approval valid", "no HALT or pending request", "not activated yet",
+              "OCI cost and free limits", "Telegram receipt verified", "one-time key expiry")
+
+
+def check_gates(text, month):
+    """Activation conditions read from a passing check's own result lines:
+    (name, ok, the lines that were required)."""
+    lines = {line.strip() for line in str(text).splitlines()}
+
+    def gate(name, *needed):
+        return name, all(line in lines for line in needed), " / ".join(
+            line.removeprefix("- ") + ("" if line in lines else "(없음)") for line in needed)
+    return [
+        gate("진행 중 Resource Manager Job 0건", "- 정보 · 진행 중 Stack Job · 0건"),
+        gate("기존 A1·같은 이름 인스턴스 없음", "- 정보 · A1 인스턴스 존재 · 아니오",
+             "- 정보 · 같은 이름 인스턴스 · 0개"),
+        gate(f"{month} 운영 승인 유효", f"- 정보 · 승인 · {month} · 등록",
+             "- 통과 · 이번 달 승인 기준 OCI 무료 한도"),
+        gate("HALT·대기 요청 없음", "- 정보 · 상태 · HALT · 없음", "- 정보 · 상태 · 대기 요청 · 없음"),
+        gate("아직 활성화되지 않음", "- 정보 · 활성화 기록 · 없음"),
+    ]

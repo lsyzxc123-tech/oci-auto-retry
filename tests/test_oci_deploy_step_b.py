@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import console_history as ch  # noqa: E402
 import deploy_diagnose as dx  # noqa: E402
 import deploy_remote as remote  # noqa: E402
+import micro_retry  # noqa: E402
 import oci_deploy as deploy  # noqa: E402
 import oci_retry as retry  # noqa: E402
 import test_oci_deploy as dry  # noqa: E402
@@ -110,6 +111,13 @@ DIAGNOSTIC_TEXT = (
     "path /opt/oci-retry/venv/lib/python3.12/site-packages/oci/auth/signers/instance_principals.py\n")
 
 
+PASSING_CHECK_LINES = (
+    "- 정보 · 승인 · 2026-11 · 등록", "- 정보 · 활성화 기록 · 없음", "- 정보 · 상태 · HALT · 없음",
+    "- 정보 · 상태 · 대기 요청 · 없음", "- 정보 · 같은 이름 인스턴스 · 0개",
+    "- 정보 · A1 인스턴스 존재 · 아니오", "- 통과 · 이번 달 승인 기준 OCI 무료 한도",
+    "- 정보 · 진행 중 Stack Job · 0건", "- 정보 · GitHub Actions Job · 0건")
+
+
 class FakeMicro:
     """Answers remote commands like the Micro would. The two authorized-key files are real
     files, the uploaded keysync is the real script, and key commands run in a real shell."""
@@ -127,9 +135,17 @@ class FakeMicro:
         self.unit_state = {"Result": "success", "ExecMainCode": "0", "ExecMainStatus": "0",
                            "ActiveState": "inactive", "InvocationID": ""}
         self.diagnostic_text = DIAGNOSTIC_TEXT
+        self.check_lines = list(PASSING_CHECK_LINES)
+        self.service_state = "inactive"
+        self.enable_works = True
+        self.telegram_messages, self.telegram_ok = [], True
         self.src = {}
         self.root = Path(tempfile.mkdtemp(prefix="oci-retry-fake-micro-"))
         self.home, self.dest = self.root / "authorized_keys", self.root / "keys" / "ubuntu"
+        self.config = self.root / "etc"
+        self.config.mkdir()
+        (self.config / "env").write_text("# comment\nOCI_STACK_ID=stack\nTELEGRAM_BOT_TOKEN=\n"
+                                         "TELEGRAM_CHAT_ID=\n")
         self.keysync = OLD_KEYSYNC
         self.source = None  # the instance whose metadata the Micro reads
         self.now = NOW
@@ -261,8 +277,21 @@ class FakeMicro:
                 return code, text.encode()
             self.unit_state = dict(self.unit_state, Result="success", ExecMainStatus="0",
                                    ActiveState="inactive", InvocationID="")
-            return 0, (f"- 정보 · 자동화 서버 OCID · {MICRO}\nCHECK_PASSED\n"
-                       "UNIT_RESULT · oci-retry-check.service · exit 0\n").encode()
+            return 0, (f"- 정보 · 자동화 서버 OCID · {MICRO}\n" + "\n".join(self.check_lines)
+                       + "\nCHECK_PASSED\nUNIT_RESULT · oci-retry-check.service · exit 0\n").encode()
+        if "oci-retryctl telegram-" in command:
+            return self.telegram(command.rsplit("oci-retryctl ", 1)[1], stdin)
+        if "oci-retryctl enable --github-disabled" in command:
+            if self.enable_works:
+                self.timer = "enabled"
+            return 0, b"enabled\n"
+        if "oci-retryctl disable" in command:
+            self.timer = "disabled"
+            return 0, "비활성화됨\n".encode()
+        if command == "systemctl is-active oci-retry.timer":
+            return 0, (b"active\n" if self.timer == "enabled" else b"inactive\n")
+        if command == "systemctl is-active oci-retry.service":
+            return 3, f"{self.service_state}\n".encode()
         if "oci-retryctl status" in command:
             active = self.timer == "enabled"
             return 0, (f"운영 · {'재시도 중' if active else '비활성'}\n"
@@ -274,6 +303,24 @@ class FakeMicro:
         if "oci-retryctl validate" in command:
             return 0, b"CONFIG_OK\n"
         return 0, b"ok\n"
+
+    def telegram(self, name, stdin):
+        """The real Telegram commands of the shipped program against this fake's config dir.
+        Nothing leaves the process: sending is captured."""
+        paths = micro_retry.Paths({"OCI_RETRY_CONFIG_DIR": str(self.config)})
+        out = io.StringIO()
+
+        def capture(request, timeout):
+            if not self.telegram_ok:
+                raise OSError("telegram down")
+            self.telegram_messages.append(json.loads(request.data)["text"])
+            return contextlib.nullcontext()
+        function = getattr(micro_retry, micro_retry.COMMANDS[name])
+        arguments = ({}, paths, io.StringIO((stdin or b"").decode())) \
+            if name in ("telegram-set", "telegram-verify") else ({}, paths)
+        with contextlib.redirect_stdout(out), patch.object(retry, "open_request", capture):
+            code = function(*arguments)
+        return code, out.getvalue().encode()
 
     def check(self, command, stdin=None, timeout=600, ok=(0,)):
         code, output = self.run(command, stdin, timeout)

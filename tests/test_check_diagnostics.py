@@ -368,7 +368,8 @@ class VerifyPlanTests(unittest.TestCase):
         for absent in ("launch_instance", "recover", "dynamic_group", "policy"):
             self.assertNotIn(absent, requests)
         self.assertEqual(set(requests["micro_config"]), {"release"})
-        self.assertIn("재부팅·IAM 쓰기·설정 변경·LaunchInstance 없음", dry.text(d))
+        self.assertIn("verify · 기존 Micro", dry.text(d))
+        self.assertIn("재부팅·IAM 쓰기·LaunchInstance 없음", dry.text(d))
         resume, _ = installed()
         resume.plan_kind = None
         self.assertNotEqual(resume.dry_run()[1], digest)

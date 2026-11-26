@@ -10,6 +10,9 @@ name: OCI Micro deploy
 #   mode=verify + plan_sha256=<approved hash>: on the installed Micro, program update and the
 #   read-only check only (dry-run for it: mode=dry-run with plan=verify). No reboot, no IAM
 #   write, no configuration change.
+#   mode=telegram-test + plan_sha256: verify, then Telegram settings to the Micro and one
+#   test message. mode=activate + plan_sha256 (+ telegram_code): verify, every activation
+#   gate, then the retry timer is enabled. Neither starts a Plan or an Apply.
 #   mode=inspect: read-only console/boot state. mode=console-cleanup: Step B-2's own console
 #   histories only.
 #   mode=revoke-key: removes the one-time SSH key from the Micro's metadata after a run that
@@ -46,8 +49,13 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install pinned OCI SDK
         run: python -m pip install --disable-pip-version-check --quiet -r requirements.txt
+      - name: Read the requested mode
+        id: request
+        run: |
+          mode="$(sed -n 's/^mode=\([a-z-]*\)[[:space:]]*$/\1/p' .github/oci-deploy/request | tail -n 1)"
+          echo "mode=${mode:-dry-run}" >> "$GITHUB_OUTPUT"
       - name: Deployment request (dry-run, inspect, or approved apply/resume)
-        if: ${{ !runner.debug }}
+        if: ${{ !runner.debug && steps.request.outputs.mode != 'telegram-test' }}
         env:
           OCI_USER: ${{ secrets.OCI_USER }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -59,4 +67,21 @@ jobs:
           # Presence flags only: the Telegram values never reach the dry-run.
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && 'set' || '' }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID != '' && 'set' || '' }}
+        run: python -I -B scripts/oci_deploy.py request .github/oci-deploy/request
+      # Only this mode receives the Telegram values. They go to the Micro over SSH stdin and
+      # are never printed; every other mode sees presence flags only.
+      - name: Telegram settings and test message (approved telegram-test)
+        if: ${{ !runner.debug && steps.request.outputs.mode == 'telegram-test' }}
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          OCI_RETRY_ENABLED: ${{ vars.OCI_RETRY_ENABLED }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && 'set' || '' }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID != '' && 'set' || '' }}
+          OCI_DEPLOY_TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          OCI_DEPLOY_TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -I -B scripts/oci_deploy.py request .github/oci-deploy/request

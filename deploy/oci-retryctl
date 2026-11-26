@@ -56,6 +56,10 @@ sudo oci-retryctl <명령>
   clear-halt --yes [--force]
                          HALT 해제(SUCCESS는 --force 필요)
   heartbeat              생존 알림 즉시 1회 전송
+  telegram-set           표준 입력 2줄(봇 토큰, 채팅 ID)을 env에 기록(값은 출력하지 않음)
+  telegram-test          확인 코드가 든 시험 메시지 1건 전송
+  telegram-verify        받은 코드(표준 입력)로 수신 확인
+  telegram-status        Telegram 설정·수신 확인 상태
   security               읽기 전용 보안 점검
   probe-stack <OCID>     다른 Stack 읽기가 거부되는지 확인(IAM 범위 검증, 읽기 전용)
 EOF
@@ -127,6 +131,10 @@ EOF
   stop-now)
     systemctl stop oci-retry.service
     echo "종료됨 · 이미 OCI에 접수된 Job은 OCI 콘솔 Resource Manager에서 확인하세요"
+    ;;
+  telegram-set|telegram-test|telegram-verify|telegram-status)
+    # Root only: the env file with the token is 0600 root. Values never appear in arguments.
+    env -i PATH="$SAFE_PATH" "$PY" -I -B "$APP" "$command"
     ;;
   clear-halt)
     as_service clear-halt "$@"

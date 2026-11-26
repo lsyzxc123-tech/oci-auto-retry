@@ -883,6 +883,128 @@ def command_approve(env, paths, args):
     return 0
 
 
+# ---------------------------------------------------------------- Telegram setup (root only)
+
+TOKEN_RE = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,64}")
+CHAT_RE = re.compile(r"-?\d{5,16}")
+TELEGRAM_KEYS = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+TELEGRAM_VERIFY_TRIES = 3
+
+
+def env_file_values(paths):
+    """KEY=value lines of the root-only env file. Values are never printed by any caller."""
+    values = {}
+    for line in (paths.config / "env").read_text().splitlines():
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", line)
+        if match:
+            values[match.group(1)] = match.group(2)
+    return values
+
+
+def telegram_fingerprint(values):
+    """Identifies one token and chat pair without revealing either."""
+    import hashlib
+    pair = f"{values.get('TELEGRAM_BOT_TOKEN', '')}\n{values.get('TELEGRAM_CHAT_ID', '')}"
+    return hashlib.sha256(pair.encode()).hexdigest()[:32]
+
+
+def code_digest(code, fingerprint):
+    import hashlib
+    return hashlib.sha256(f"{fingerprint}:{code}".encode()).hexdigest()
+
+
+def command_telegram_set(env, paths, stdin=None):
+    """Token and chat id arrive on stdin (two lines), never as arguments or in the output."""
+    lines = (stdin or sys.stdin).read().splitlines()
+    if len(lines) != 2 or not TOKEN_RE.fullmatch(lines[0]) or not CHAT_RE.fullmatch(lines[1]):
+        print("TELEGRAM_SET_REFUSED · 형식 오류(1행 봇 토큰, 2행 채팅 ID)")
+        return 2
+    new = dict(zip(TELEGRAM_KEYS, lines))
+    path = paths.config / "env"
+    kept = [line for line in path.read_text().splitlines()
+            if line.split("=", 1)[0] not in TELEGRAM_KEYS]
+    text = "\n".join(kept + [f"{key}={new[key]}" for key in TELEGRAM_KEYS]) + "\n"
+    write_atomic(path, text.encode(), mode=0o600)
+    for name in ("telegram-test.json", "telegram-verified.json"):
+        try:
+            (paths.config / name).unlink()  # a new token or chat must be verified again
+        except FileNotFoundError:
+            pass
+    print("TELEGRAM_SET · 토큰·채팅 ID 형식 확인 · env 0600 · 이전 검증 기록 제거")
+    return 0
+
+
+def command_telegram_test(env, paths):
+    """Send one test message with a one-time code. The code is stored only as a hash."""
+    import secrets
+    values = env_file_values(paths)
+    if not all(values.get(key) for key in TELEGRAM_KEYS):
+        print("TELEGRAM_NOT_CONFIGURED")
+        return 1
+    now = core.utcnow()
+    code = f"{secrets.randbelow(10 ** 6):06d}"
+    sent = send(values, f"연결 시험 · 확인 코드 {code} · {core.time_pair(now)}\n"
+                        "이 메시지를 받았다면 코드 6자리를 활성화 승인에 적어 주세요.")
+    if sent is not True:
+        print("TELEGRAM_TEST_FAILED · 전송을 확인하지 못했습니다")
+        return 1
+    fingerprint = telegram_fingerprint(values)
+    record = {"sent_at": now.isoformat(), "settings": fingerprint, "tries": 0,
+              "code_sha256": code_digest(code, fingerprint)}
+    write_atomic(paths.config / "telegram-test.json", json.dumps(record).encode(), mode=0o600)
+    print(f"TELEGRAM_TEST_SENT · {core.time_pair(now)} · 코드는 Telegram 메시지에만 있습니다")
+    return 0
+
+
+def command_telegram_verify(env, paths, stdin=None):
+    """The code from the received message on stdin. Three tries, then a new test is needed."""
+    code = (stdin or sys.stdin).read().strip()
+    values = env_file_values(paths)
+    fingerprint = telegram_fingerprint(values)
+    path = paths.config / "telegram-test.json"
+    try:
+        record = read_json(path)
+    except (OSError, ValueError):
+        print("TELEGRAM_TEST_MISSING · 먼저 시험 메시지를 보내야 합니다")
+        return 1
+    if record.get("settings") != fingerprint or record.get("tries", 0) >= TELEGRAM_VERIFY_TRIES:
+        path.unlink()
+        print("TELEGRAM_TEST_EXPIRED · 설정이 바뀌었거나 시도 횟수를 넘었습니다 · 다시 시험하세요")
+        return 1
+    if not re.fullmatch(r"\d{6}", code) or code_digest(code, fingerprint) != record["code_sha256"]:
+        record["tries"] = record.get("tries", 0) + 1
+        write_atomic(path, json.dumps(record).encode(), mode=0o600)
+        print(f"TELEGRAM_CODE_MISMATCH · {record['tries']}/{TELEGRAM_VERIFY_TRIES}")
+        return 1
+    now = core.utcnow()
+    write_atomic(paths.config / "telegram-verified.json", json.dumps(
+        {"verified_at": now.isoformat(), "settings": fingerprint,
+         "test_sent_at": record.get("sent_at")}).encode(), mode=0o600)
+    path.unlink()
+    print(f"TELEGRAM_VERIFIED · {core.time_pair(now)}")
+    return 0
+
+
+def command_telegram_status(env, paths):
+    values = env_file_values(paths)
+    if not all(values.get(key) for key in TELEGRAM_KEYS):
+        print("TELEGRAM_NOT_CONFIGURED")
+        return 1
+    try:
+        record = read_json(paths.config / "telegram-verified.json")
+    except (OSError, ValueError):
+        pending = (paths.config / "telegram-test.json").exists()
+        print("TELEGRAM_NOT_VERIFIED · " + ("시험 메시지 전송됨 · 코드 확인 대기" if pending
+                                            else "시험 메시지를 보낸 적 없음"))
+        return 1
+    if record.get("settings") != telegram_fingerprint(values):
+        print("TELEGRAM_NOT_VERIFIED · 검증 뒤 설정이 바뀌었습니다")
+        return 1
+    verified = parse_time(record.get("verified_at"))
+    print(f"TELEGRAM_VERIFIED · {core.time_pair(verified) if verified else '?'}")
+    return 0
+
+
 def command_clear_halt(env, paths, args):
     if "--yes" not in args:
         print("clear-halt --yes  (SUCCESS는 --force 추가)")
@@ -944,7 +1066,10 @@ def command_probe_stack(env, paths, args):
 
 
 COMMANDS = {"run": "command_run", "check": "command_check", "heartbeat": "command_heartbeat",
-            "status": "command_status", "validate-config": "command_validate"}
+            "status": "command_status", "validate-config": "command_validate",
+            "telegram-set": "command_telegram_set", "telegram-test": "command_telegram_test",
+            "telegram-verify": "command_telegram_verify",
+            "telegram-status": "command_telegram_status"}
 
 
 def main(argv=None, env=None):

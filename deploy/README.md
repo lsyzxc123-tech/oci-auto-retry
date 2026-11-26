@@ -242,6 +242,23 @@ sudo oci-retryctl status                          # 상태 요약
   - 실행 경로, 파일·권한, Python 초기화, systemd 서비스 실행, 메모리 부족, 그 밖의 점검 항목 실패, 원인 불명은 1회 실행 후 진단을 수집하고 멈춥니다.
   - 진단(읽기 전용)은 결과와 관계없이 수집합니다: 서비스 상태와 결과 코드, 서비스 로그, 적용된 unit과 격리 설정, Python 실행 파일, 서비스 계정의 파일 접근과 모듈 불러오기, 환경 변수 이름, 메모리, 커널 OOM 기록.
   - 서버 출력은 로그에 쓰기 전에 인증서·개인 키, 토큰, SSH 키, OCID, IP, 비밀 변수의 값을 가립니다.
+- **Telegram 설정과 수신 확인(자동 배포)**: 값은 GitHub Secrets `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`에만 둡니다.
+  - `mode=telegram-test` 실행에서만 워크플로가 값을 프로세스에 넘깁니다. 값은 SSH 표준 입력으로 `oci-retryctl telegram-set`에 전달되어 `/etc/oci-retry/env`(root 0600)에 기록됩니다. 명령줄, 저장소 파일, 로그에는 나오지 않습니다.
+  - `oci-retryctl telegram-test`가 6자리 확인 코드가 든 시험 메시지 1건을 보냅니다. 코드는 서버에 해시로만 남습니다.
+  - 받은 코드를 `oci-retryctl telegram-verify`(표준 입력)에 넣어야 수신이 확인됩니다. 3회 틀리거나 토큰·채팅 ID가 바뀌면 다시 시험해야 합니다.
+- **알림 정책**: 메시지를 보내는 경우는 다음뿐입니다.
+  - ARM 서버 확보(SUCCESS)
+  - 자동 재시도가 HALT되는 오류(인증·권한·한도·Plan 검증 실패·운영 방식 충돌 등)
+  - 이번 달 승인 없음(하루 1회), 다음 달 승인 필요(월말 3일 전부터 하루 1회)
+  - 429 또는 조회 오류가 3회 연속될 때
+  - 설정·상태 파일·디스크 문제(하루 1회)
+  - 매일 09:05 KST 생존 알림
+  용량 부족(`CAPACITY_UNAVAILABLE`)은 정상적인 재시도 결과라 개별 메시지를 보내지 않습니다.
+- **활성화 전용 실행(activate)**: `mode=dry-run` + `plan=activate`로 해시를 받고, `mode=activate` + `plan_sha256` + `telegram_code`로 실행합니다.
+  - 조건 13개를 모두 충족해야 `oci-retryctl enable --github-disabled`를 실행합니다: 승인 해시·대상 Micro, check·security·status PASS, GitHub 재시도 꺼짐, 진행 중 Job 0건, A1·같은 이름 인스턴스 없음, 이번 달 승인 유효, HALT·대기 요청 없음, 미활성 상태, 비용·무료 한도, Telegram 수신 확인, 일회용 키 서버 만료.
+  - 이 실행은 Plan·Apply를 시작하지 않습니다. 타이머는 :00/:20/:40(UTC)에만 실행되고, 경계 3분 전부터는 경계가 지난 뒤에 켭니다.
+  - 켠 뒤 타이머 상태를 확인하지 못하거나 일회용 키가 여전히 접속되면 `oci-retryctl disable`로 되돌립니다.
+  - OCI 쪽 쓰기는 일회용 키 메타데이터 갱신과 콘솔 캡처·삭제뿐입니다.
 - **일회용 키 정리 판정**: 정리는 다음 순서로 하고, 항목마다 따로 판정합니다. 확인하지 못한 항목은 "미확인"으로 남기고 완료로 처리하지 않습니다.
   1. 메타데이터 키 제거 후 OCI API로 다시 읽기
   2. 한 SSH 세션 안에서 키 삭제와 남은 일회용 키 수 확인

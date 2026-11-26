@@ -14,6 +14,12 @@ resume    Step B continued on the existing Micro. The plan names that instance; 
 verify    On an installed Micro whose IAM exists: updates the program and runs the read-only
           check, security and status. No reboot, no IAM write, no configuration change. The
           dry-run for it is requested with plan=verify.
+telegram-test  verify, then the Telegram settings go to the Micro over SSH stdin and one test
+          message with a one-time code is sent (dry-run with plan=telegram-test).
+activate  verify, then every activation gate (including the code from the test message, given
+          as telegram_code in the request), then `oci-retryctl enable`. Starts no Plan or Apply
+          itself; undone with `oci-retryctl disable` when the result cannot be confirmed
+          (dry-run with plan=activate).
 inspect   Read-only state of the Micro's console history and boot.
 revoke-key  Removes the one-time key from the Micro's metadata after a run that was killed
           before its cleanup. That metadata update is the only write.
@@ -98,6 +104,28 @@ RESUME_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 120, 240, 300, 30
 # check and the key handling run. No reboot, no IAM write, no configuration change.
 VERIFY_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 300, 300],
                   "max_stored_before": 8, "delete_after_read": True}
+# Plans for a Micro that is installed and has its IAM: none of them reboots, writes IAM,
+# changes target/approval settings or launches anything.
+#   verify         program update, check, security, status
+#   telegram-test  verify, then the Telegram settings and one test message with a code
+#   activate       verify, then every activation gate, then `oci-retryctl enable`
+CHECK_ONLY_MODES = ("verify", "telegram-test", "activate")
+EXISTING_MODES = ("resume",) + CHECK_ONLY_MODES
+TOKEN_RE = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,64}")
+CHAT_RE = re.compile(r"-?\d{5,16}")
+# The retry timer fires at :00, :20 and :40 UTC (plus up to 60 s). Activation never enables it
+# closer than this to a boundary, so the first run starts well after this run has finished.
+BOUNDARY_GUARD_S = 180
+BOUNDARY_SETTLE_S = 75
+
+
+def boundary_wait(now):
+    """Seconds to wait before enabling the timer so that no run starts during activation."""
+    into = (now.minute % 20) * 60 + now.second
+    left = 20 * 60 - into
+    return left + BOUNDARY_SETTLE_S if left < BOUNDARY_GUARD_S else 0
+
+
 RESUME_RECOVER = {"action": "SOFTRESET", "max": 1, "after_reboot_wait_s": 150,
                   "only_if": "no host-key block, cloud-init final started and not finished, "
                              "instance older than 20 minutes"}
@@ -764,11 +792,14 @@ class Deploy:
                              "installed_first": True},
             "code": code_digests(),
         }
-        if self.plan_kind == "verify":
+        if self.plan_kind is not None and self.plan_kind not in CHECK_ONLY_MODES:
+            raise Stop(f"알 수 없는 계획 {self.plan_kind}")
+        if self.plan_kind in CHECK_ONLY_MODES:
+            kind = self.plan_kind
             if not micro or not f.get("existing_policy") or not f.get("existing_group"):
-                raise Stop("verify 계획은 설치된 Micro와 등록된 Dynamic Group·Policy가 있어야 합니다")
-            return {
-                "mode": "verify",
+                raise Stop(f"{kind} 계획은 설치된 Micro와 등록된 Dynamic Group·Policy가 있어야 합니다")
+            plan = {
+                "mode": kind,
                 "instance": {"id": micro[0].id, "display_name": MICRO_NAME, "shape": MICRO_SHAPE,
                              "availability_domain": f["ad"], "subnet_id": f["subnet_id"],
                              "boot_volume_size_in_gbs": MICRO_BOOT_GB,
@@ -784,6 +815,19 @@ class Deploy:
                 "micro_config": {"release": release_id()},
                 "code": common["code"],
             }
+            if kind == "telegram-test":
+                plan["steps"][-1:-1] = ["telegram_set", "telegram_test"]
+                plan["writes"].append("server:/etc/oci-retry/env TELEGRAM_* (ssh stdin)")
+                plan["telegram"] = {"source": "GitHub Secrets", "test_messages": 1,
+                                    "code": "6 digits, kept on the Micro as sha256 only"}
+            if kind == "activate":
+                plan["steps"][-1:-1] = ["gates", "telegram_verify", "enable", "post_check"]
+                plan["writes"].append("server:oci-retryctl enable --github-disabled")
+                plan["activation"] = {
+                    "gates": list(dx.GATE_NAMES), "timer": "oci-retry.timer :00/:20/:40 UTC",
+                    "boundary_guard_s": BOUNDARY_GUARD_S, "boundary_settle_s": BOUNDARY_SETTLE_S,
+                    "starts_plan_or_apply": False, "rollback": "oci-retryctl disable"}
+            return plan
         if micro:
             return {
                 "mode": "resume",
@@ -849,9 +893,14 @@ class Deploy:
             self.row(name, value[:16])
         self.section("판정")
         self.row("결과", "진행 가능 · 유료 리소스 없음 · 기존 VCN·Subnet·Stack 변경 없음")
-        if requests["mode"] == "verify":
-            self.row("모드", f"verify · 기존 Micro {mask(requests['instance']['id'])} · 프로그램 갱신과 "
-                           "읽기 전용 점검만 · 재부팅·IAM 쓰기·설정 변경·LaunchInstance 없음")
+        if requests["mode"] in CHECK_ONLY_MODES:
+            extra = {"verify": "",
+                     "telegram-test": " · 통과 시 Telegram 설정 전달과 시험 메시지 1건",
+                     "activate": " · 모든 조건 통과 시 자동 재시도 활성화(이 실행은 Plan·Apply를 "
+                                 "시작하지 않음)"}[requests["mode"]]
+            self.row("모드", f"{requests['mode']} · 기존 Micro {mask(requests['instance']['id'])} · "
+                           "프로그램 갱신과 읽기 전용 점검" + extra
+                           + " · 재부팅·IAM 쓰기·LaunchInstance 없음")
         elif requests["mode"] == "resume":
             self.row("모드", f"resume · 기존 Micro {mask(requests['instance']['id'])} 재사용 · "
                            "LaunchInstance는 허용 목록에 없음(보내기 전에 차단)")
@@ -872,6 +921,63 @@ def key_comments(value):
     """Comments of authorized keys (the part after the key), never the keys themselves."""
     return [line.split(None, 2)[2] if len(line.split(None, 2)) == 3 else "(주석 없음)"
             for line in str(value or "").splitlines() if line.strip()]
+
+
+def rule_allows(rule, port, protocol):
+    """Whether one ingress rule (security list or NSG) admits `port` over tcp ("6") or udp
+    ("17"). A rule without port options admits every port of its protocol."""
+    if rule.protocol == "all":
+        return True
+    if rule.protocol != protocol:
+        return False
+    options = rule.tcp_options if protocol == "6" else rule.udp_options
+    ports = getattr(options, "destination_port_range", None) if options else None
+    return ports is None or ports.min <= port <= ports.max
+
+
+def network_exposure(d, instance, port=111):
+    """Read-only: which sources OCI lets reach `port` on the Micro (security lists and NSGs),
+    and whether the Micro has IPv6 at all. The host firewall is not visible from here."""
+    d.section(f"네트워크 노출 · 포트 {port}(rpcbind) · OCI 쪽 규칙")
+    attachments = d.read("VNIC 연결", lambda: [a for a in pages(
+        d.compute.list_vnic_attachments, instance.compartment_id, instance_id=instance.id)
+        if a.lifecycle_state == "ATTACHED"])
+    if not attachments:
+        return
+    vnic = d.read("VNIC", lambda: d.network.get_vnic(attachments[0].vnic_id).data)
+    subnet = d.read("Subnet", lambda: d.network.get_subnet(vnic.subnet_id).data) if vnic else None
+    if vnic is None or subnet is None:
+        return
+    sources = {"6": set(), "17": set()}
+    count = 0
+    for list_id in subnet.security_list_ids or []:
+        rules = d.read("Security List", lambda: d.network.get_security_list(
+            list_id).data.ingress_security_rules) or []
+        count += len(rules)
+        for rule in rules:
+            for protocol in sources:
+                if rule_allows(rule, port, protocol):
+                    sources[protocol].add(str(rule.source))
+    nsgs = list(vnic.nsg_ids or [])
+    for nsg_id in nsgs:
+        rules = d.read("NSG 규칙", lambda: list(pages(
+            d.network.list_network_security_group_security_rules, nsg_id, direction="INGRESS"))) or []
+        count += len(rules)
+        for rule in rules:
+            for protocol in sources:
+                if rule_allows(rule, port, protocol):
+                    sources[protocol].add(str(rule.source))
+    d.row("검사한 규칙", f"Security List {len(subnet.security_list_ids or [])}개 · NSG {len(nsgs)}개 · "
+                     f"인그레스 규칙 {count}개")
+    for protocol, name in (("6", "TCP"), ("17", "UDP")):
+        allowed = sorted(sources[protocol])
+        d.row(f"{name} {port} 허용 소스", ", ".join(IP_RE.sub(r"\1.x.x", masked(a)) for a in allowed)
+              if allowed else "없음(OCI 규칙에서 차단)")
+    ipv6 = [c for c in ([getattr(subnet, "ipv6_cidr_block", None)]
+                        + list(getattr(subnet, "ipv6_cidr_blocks", None) or [])) if c]
+    addresses = list(getattr(vnic, "ipv6_addresses", None) or [])
+    d.row("IPv6", f"Subnet IPv6 CIDR {len(ipv6)}개 · VNIC IPv6 주소 {len(addresses)}개"
+                  + (" · IPv6 경로 없음" if not ipv6 and not addresses else ""))
 
 
 def inspect(deploy):
@@ -896,6 +1002,8 @@ def inspect(deploy):
     d.row("ssh_authorized_keys 주석", ", ".join(key_comments(metadata.get("ssh_authorized_keys")))
           or "없음")
     d.row(f"복구 키({KEY_METADATA})", f"{len(key_comments(metadata.get(KEY_METADATA)))}개")
+
+    network_exposure(d, instance)
 
     d.section("IAM(읽기 전용)")
     policies = d.read("Policy", lambda: [p for p in pages(
@@ -1230,7 +1338,7 @@ class StepB:
     def __init__(self, deploy, requests, one_time_key, sleep=time.sleep):
         self.d, self.r, self.key, self.sleep = deploy, requests, one_time_key, sleep
         self.oci = deploy.oci
-        self.resume = requests.get("mode") in ("resume", "verify")
+        self.resume = requests.get("mode") in EXISTING_MODES
 
     def spec(self):
         """(availability domain, subnet) the Micro must have, for either plan."""
@@ -1339,7 +1447,7 @@ class StepB:
 def step_b_allowlist(oci, requests, one_time_key, instance_ids, deletable=None):
     """Validators binding each write to the approved plan. A resume plan has no launch."""
     resume = requests.get("mode") == "resume"
-    verify = requests.get("mode") == "verify"
+    verify = requests.get("mode") in CHECK_ONLY_MODES
     deletable = deletable if deletable is not None else set()
 
     def same_launch(kwargs):
@@ -1421,7 +1529,7 @@ class Deployment:
     TIME_LIMIT = 70 * 60
 
     def __init__(self, deploy, requests, digest, key, remote=Remote, sleep=time.sleep,
-                 instance_ids=None, deletable=None, clock=None):
+                 instance_ids=None, deletable=None, clock=None, options=None):
         self.d, self.r, self.digest, self.key = deploy, requests, digest, key
         self.sleep, self.remote_class = sleep, remote
         self.clock = clock or core.utcnow
@@ -1434,6 +1542,11 @@ class Deployment:
         self.metadata_set = self.connected = False
         self.reset_done = False
         self.started = time.monotonic()
+        # Run inputs that are not part of the plan: Telegram values (never logged) and the
+        # code the user read from the test message.
+        self.options = options or {}
+        self.results, self.check_output = {}, ""
+        self.hardened = self.enable_sent = False
 
     def log(self, name, value):
         self.d.row(name, value)
@@ -1526,6 +1639,7 @@ class Deployment:
                                "grep -vc '^expiry-time=' || true")
         if out.strip() != b"1" or bare.strip() != b"0":
             raise Stop("일회용 키에 만료 시각이 적용되지 않았습니다")
+        self.hardened = True
         self.log("서버 자체 만료", f"keysync 설치(sha256 일치)·자체 시험 통과·타이머 enabled · "
                               f"이번 키 만료 {stamp[:8]} {stamp[8:10]}:{stamp[10:12]}:{stamp[12:14]} UTC"
                               "(sshd expiry-time) · 만료 없는 일회용 키 0개")
@@ -1645,6 +1759,7 @@ class Deployment:
                         f"ExecMainStatus={unit.get('ExecMainStatus', '?')}" if unit else ""))
             self.show(f"check 실행 {attempt} 출력", output or b"")
             if kind == "PASS":
+                self.check_output = (output or b"").decode("utf-8", errors="replace")
                 return "PASS", kind
             if not retryable:
                 self.log("check 재시도", f"하지 않음 · {meaning}은 다시 실행해도 같으므로 진단 후 중단")
@@ -1721,6 +1836,105 @@ class Deployment:
             raise Stop("필수 검증을 모두 통과하지 못했습니다 · " + " · ".join(
                 f"{name} {value}" for name, value in results.items()))
 
+    # -------------------------------------------------------------- Telegram and activation
+
+    def telegram_setup(self, remote):
+        """Telegram values go from the runner's environment to the Micro over SSH stdin: never
+        in a command line, a file in the repository or the log. Then one test message."""
+        token = self.options.get("telegram_token") or ""
+        chat = self.options.get("telegram_chat") or ""
+        if not TOKEN_RE.fullmatch(token) or not CHAT_RE.fullmatch(chat):
+            raise Stop("GitHub Secret TELEGRAM_BOT_TOKEN·TELEGRAM_CHAT_ID가 없거나 형식이 다릅니다")
+        code, output = remote.run("sudo -n oci-retryctl telegram-set",
+                                  stdin=f"{token}\n{chat}\n".encode(), timeout=60)
+        self.show("telegram-set", output or b"")
+        if code != 0 or b"TELEGRAM_SET \xc2\xb7" not in (output or b""):
+            raise Stop("Telegram 설정을 서버에 기록하지 못했습니다")
+        code, output = remote.run("sudo -n oci-retryctl validate", timeout=60)
+        if code != 0:
+            self.show("validate", output or b"")
+            raise Stop("Telegram 설정 뒤 설정 검증이 실패했습니다")
+        code, output = remote.run("sudo -n oci-retryctl telegram-test", timeout=60)
+        self.show("telegram-test", output or b"")
+        if code != 0 or b"TELEGRAM_TEST_SENT" not in (output or b""):
+            raise Stop("시험 메시지 전송을 확인하지 못했습니다")
+        self.log("Telegram", "설정 기록(env 0600 root) · 시험 메시지 1건 전송 · 받은 메시지의 6자리 "
+                             "코드를 활성화 승인에 적어야 수신이 확인됩니다")
+
+    def activation_gates(self, remote, now):
+        """Every condition for turning the retry timer on, each with its evidence."""
+        gates = []
+
+        def add(name, ok, evidence):
+            gates.append((name, bool(ok), evidence))
+        add("승인 해시·기존 Micro 대상", True,
+            f"plan {self.digest[:12]}… · {mask(self.instance.id)}")
+        for name in ("check", "security", "status"):
+            add(f"{name} PASS", self.results.get(name) == "PASS", self.results.get(name, "NOT_RUN"))
+        flag = self.d.env.get("OCI_RETRY_ENABLED", "")
+        add("GitHub 기반 재시도 꺼짐", flag != "true", f"저장소 변수 OCI_RETRY_ENABLED {flag or '없음'}")
+        for name, ok, evidence in dx.check_gates(self.check_output, now.strftime("%Y-%m")):
+            add(name, ok, evidence)
+        add("OCI 비용·무료 한도", not self.d.stops and "a1_hours" in self.d.facts,
+            "사전 검증 통과(청구 예정 0·미납 청구서 없음·A1 없음·스토리지 한도 안)")
+        code_in = self.options.get("telegram_code") or ""
+        if code_in:
+            _, output = remote.run("sudo -n oci-retryctl telegram-verify",
+                                   stdin=(code_in + "\n").encode(), timeout=60)
+            self.show("telegram-verify", output or b"")
+        code, output = remote.run("sudo -n oci-retryctl telegram-status", timeout=60)
+        add("Telegram 수신 확인", code == 0 and b"TELEGRAM_VERIFIED" in (output or b""),
+            dx.scrub(output or b"", 120) or "출력 없음")
+        add("일회용 SSH 키 서버 만료", self.hardened, "keysync 설치·자체 시험·만료 시각 적용 확인")
+        for name, ok, evidence in gates:
+            self.log(f"조건 · {name}", f"{'충족' if ok else '미충족'} · {evidence}")
+        missing = [name for name, ok, _ in gates if not ok]
+        if missing:
+            raise Stop("활성화 조건 미충족 · " + ", ".join(missing) + " · 활성화하지 않음")
+        return gates
+
+    def rollback(self, remote, reason):
+        code, output = remote.run("sudo -n oci-retryctl disable", timeout=120)
+        _, enabled = remote.run("systemctl is-enabled oci-retry.timer", timeout=30)
+        off = code == 0 and (enabled or b"").strip() != b"enabled"
+        self.log("활성화 되돌림", f"{reason} · oci-retryctl disable · "
+                 + ("타이머 꺼짐 확인" if off else "확인 실패"))
+        if not off:
+            self.warn("자동 재시도 되돌림을 확인하지 못했습니다 · 서버 상태 확인 필요")
+        return off
+
+    def activate(self, remote, now):
+        """Turn the retry timer on. This run itself never starts a Plan or an Apply: the timer
+        only fires on its own :00/:20/:40 schedule, and never within minutes of this step."""
+        self.stage("10 활성화 조건")
+        self.activation_gates(remote, now)
+        self.stage("11 활성화")
+        wait = boundary_wait(self.clock())
+        if wait:
+            self.log("대기", f"{wait}초 · 타이머 경계(:00/:20/:40 UTC) 직전·직후에는 켜지 않음")
+            self.sleep(wait)
+        self.enable_sent = True
+        code, output = remote.run("sudo -n oci-retryctl enable --github-disabled", timeout=120)
+        self.show("oci-retryctl enable", output or b"")
+        facts = {}
+        for name, command in (("enabled", "systemctl is-enabled oci-retry.timer"),
+                              ("timer", "systemctl is-active oci-retry.timer"),
+                              ("service", "systemctl is-active oci-retry.service")):
+            _, answer = remote.run(command, timeout=30)
+            facts[name] = (answer or b"").decode("utf-8", errors="replace").strip()
+        status_code, status = remote.run("sudo -n oci-retryctl status", timeout=120)
+        self.show("oci-retryctl status(활성화 후)", status or b"")
+        text = (status or b"").decode("utf-8", errors="replace")
+        ok = (code == 0 and status_code == 0 and facts["enabled"] == "enabled"
+              and facts["timer"] == "active" and facts["service"] not in ("active", "activating")
+              and re.search(r"^재시도 타이머 · active · 활성화 기록 \d{4}-", text, re.M))
+        self.log("활성화 후 상태", f"타이머 {facts['enabled']}/{facts['timer']} · 재시도 서비스 "
+                               f"{facts['service'] or '?'}(이 실행이 시작한 Plan·Apply 없음)")
+        if not ok:
+            self.rollback(remote, "활성화 후 확인 실패")
+            raise Stop("활성화 후 상태를 확인하지 못해 되돌렸습니다")
+        self.log("자동 재시도", "활성화 · 첫 실행은 다음 :00/:20/:40(UTC) 경계에서 타이머가 시작")
+
     # -------------------------------------------------------------- cleanup
 
     def clear_metadata_key(self, instance_id):
@@ -1789,6 +2003,9 @@ class Deployment:
                                        None: "미확인 · 접속 실패 원인을 판별하지 못함"}[refused])
             if removed is not True or refused is not True:
                 self.warn("일회용 키 회수를 모두 확인하지 못했습니다 · 서버가 만료 시각에 거부·삭제")
+            if self.enable_sent and refused is False:
+                # Activation requires a revoked key. It still logs in, so undo the activation.
+                self.rollback(self.remote, "일회용 키가 아직 접속됨")
         else:
             self.log("2 서버 키 파일의 일회용 키", "미확인 · SSH 연결 전 종료" + (
                 " · 메타데이터에서 제거했으므로 Micro keysync(5분 주기)가 삭제"
@@ -1802,6 +2019,8 @@ class Deployment:
 
     def run(self, now):
         self.d.section("Step B 실행 · " + {"verify": "점검만(기존 Micro, 재부팅·IAM 쓰기 없음)",
+                                         "telegram-test": "점검 후 Telegram 설정·시험 메시지",
+                                         "activate": "점검 후 자동 재시도 활성화",
                                          "resume": "재개(기존 Micro, 신규 생성 없음)",
                                          "apply": "신규 Micro"}[self.r["mode"]])
         try:
@@ -1833,7 +2052,7 @@ class Deployment:
             self.harden(self.remote)
             if self.resume:
                 self.access_check(self.remote)
-            only_check = self.r["mode"] == "verify"
+            only_check = self.r["mode"] in CHECK_ONLY_MODES
             if not only_check:
                 self.stage("5 부팅 상태·보안 업데이트")
                 self.boot_state(self.remote)
@@ -1846,6 +2065,11 @@ class Deployment:
                 self.iam(instance_id)
             self.stage("9 점검")
             self.verify(self.remote)
+            if self.r["mode"] == "telegram-test":
+                self.stage("10 Telegram 설정·시험 메시지")
+                self.telegram_setup(self.remote)
+            if self.r["mode"] == "activate":
+                self.activate(self.remote, now)
         finally:
             self.cleanup()
         self.d.section("배포 후 비용 재확인(청구 데이터는 최대 하루 늦게 반영)")
@@ -1854,14 +2078,14 @@ class Deployment:
 
 
 def run_apply(oci, env, now, approved, header, mode="apply", remote=Remote, sleep=time.sleep,
-              out=None):
+              out=None, options=None):
     """Step B. Writes stay blocked until the plan hash recomputed here equals the approval."""
     ids, deletable = set(), set()
     write_guard(oci, {})  # all writes refused during the pre-checks
     config, signer = core.auth_config(oci, env)
     deploy = Deploy(oci, config, signer, env, now)
     deploy.out = out
-    deploy.plan_kind = "verify" if mode == "verify" else None
+    deploy.plan_kind = mode if mode in CHECK_ONLY_MODES else None
     requests = deploy.gather()
     if requests is None:
         deploy.emit("- 결과 · 사전 검증 중단 · 아무것도 만들지 않음")
@@ -1874,14 +2098,14 @@ def run_apply(oci, env, now, approved, header, mode="apply", remote=Remote, slee
     if digest != approved:
         deploy.emit(f"- 결과 · 거부 · 계획 해시 {digest}가 승인 해시와 다릅니다 · 아무것도 바꾸지 않음")
         return 1, deploy.lines
-    if mode in ("resume", "verify"):
+    if mode in EXISTING_MODES:
         ids.add(requests["instance"]["id"])
     key = OneTimeKey(key_comment(env.get("GITHUB_RUN_ID", "local"), now))
     deploy.row("일회용 키 만료 시각", f"{core.time_pair(key_expiry(now))} · 서버가 이 시각 이후 거부·삭제")
     try:
         write_guard(oci, step_b_allowlist(oci, requests, key.public, ids, deletable))
         deployment = Deployment(deploy, requests, digest, key, remote=remote, sleep=sleep,
-                                instance_ids=ids, deletable=deletable)
+                                instance_ids=ids, deletable=deletable, options=options)
         try:
             code = deployment.run(now)
         except (Stop, RemoteError) as error:
@@ -1913,15 +2137,23 @@ def main(argv=None, env=None):
     mode = request["mode"]
     now = core.utcnow()
     header = f"## AMD Micro 배포 · {mode} · {core.time_pair(now)}\n"
-    if mode not in ("dry-run", "apply", "resume", "verify", "inspect", "console-cleanup",
-                    "revoke-key"):
+    if mode not in ("dry-run", "apply", "resume", *CHECK_ONLY_MODES, "inspect",
+                    "console-cleanup", "revoke-key"):
         print(header + f"- 거부 · 알 수 없는 모드 {mode}")
         return 2
     approved = request.get("plan_sha256", "")
-    if mode in ("apply", "resume", "verify") and not re.fullmatch(r"[0-9a-f]{64}", approved):
+    if mode in ("apply", *EXISTING_MODES) and not re.fullmatch(r"[0-9a-f]{64}", approved):
         print(header + f"- 거부 · {mode}에는 승인한 plan_sha256이 필요합니다")
         return 2
-    streamed = mode in ("apply", "resume", "verify")
+    code_in = request.get("telegram_code", "")
+    if code_in and (mode != "activate" or not re.fullmatch(r"\d{6}", code_in)):
+        print(header + "- 거부 · telegram_code는 activate에서만, 숫자 6자리로 받습니다")
+        return 2
+    # Telegram values reach this process only in the workflow step for telegram-test.
+    options = {"telegram_code": code_in,
+               "telegram_token": env.get("OCI_DEPLOY_TELEGRAM_BOT_TOKEN", ""),
+               "telegram_chat": env.get("OCI_DEPLOY_TELEGRAM_CHAT_ID", "")}
+    streamed = mode in ("apply", *EXISTING_MODES)
     if streamed:
         # A cancelled workflow sends SIGTERM: raise inside the run so every finally (key
         # removal, console cleanup) runs before the runner is gone.
@@ -1968,7 +2200,7 @@ def main(argv=None, env=None):
             lines = ["- 모드 · 읽기 전용(생성·변경·삭제 요청은 보내기 전에 차단)"] + deploy.lines
         else:
             code, lines = run_apply(oci, env, now, approved, header, mode=mode,
-                                    out=lambda line: print(line, flush=True))
+                                    out=lambda line: print(line, flush=True), options=options)
             lines = ["- 모드 · 실제 배포(승인 해시와 허용 목록 밖의 쓰기는 차단)"] + lines
         text = header + "\n".join(lines).strip() + "\n"
     except core.Halt as error:
