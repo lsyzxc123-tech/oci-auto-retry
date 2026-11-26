@@ -527,12 +527,33 @@ class WriteGuardTests(unittest.TestCase):
 
 
 class EntryPointTests(unittest.TestCase):
-    def test_only_dry_run_is_wired(self):
+    def test_apply_needs_a_request_with_an_approved_hash(self):
+        import tempfile
+
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), patch.object(retry, "auth_config") as auth:
-            self.assertEqual(deploy.main(["apply"], {}), 2)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out), \
+                patch.object(retry, "auth_config") as auth:
+            request = Path(tmp) / "request"
+            self.assertEqual(deploy.main(["apply"], {}), 2)  # not a command
+            request.write_text("mode=apply\n")
+            self.assertEqual(deploy.main(["request", str(request)], {}), 2)
+            request.write_text("mode=apply\nplan_sha256=abc\n")
+            self.assertEqual(deploy.main(["request", str(request)], {}), 2)
+            request.write_text("mode=destroy\n")
+            self.assertEqual(deploy.main(["request", str(request)], {}), 2)
         auth.assert_not_called()
-        self.assertIn("dry-run만 실행", out.getvalue())
+        self.assertIn("승인한 plan_sha256이 필요합니다", out.getvalue())
+
+    def test_request_without_mode_is_a_dry_run(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            request = Path(tmp) / "request"
+            request.write_text("dry-run requested 2026-11-26T09:56:05Z\n")
+            self.assertEqual(deploy.read_request(request), {"mode": "dry-run"})
+            request.write_text("mode=apply\nplan_sha256=" + "a" * 64 + "\nnote = x y\n")
+            self.assertEqual(deploy.read_request(request)["plan_sha256"], "a" * 64)
+            self.assertEqual(deploy.read_request(Path(tmp) / "missing"), {"mode": "dry-run"})
 
     def test_missing_secrets(self):
         out = io.StringIO()
@@ -613,7 +634,7 @@ class CloudInitTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_dry_run_workflow_is_gated_and_read_only(self):
+    def test_deploy_workflow_is_gated_by_the_request_file(self):
         import yaml
 
         flow = yaml.load((ROOT / ".github/workflows/oci-deploy.yml").read_text(),
@@ -621,10 +642,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(set(flow["on"]), {"push"})
         self.assertEqual(flow["on"]["push"]["paths"], [".github/oci-deploy/request"])
         self.assertEqual(flow["permissions"], {"contents": "read"})
-        job = flow["jobs"]["dry-run"]
-        self.assertEqual(set(flow["jobs"]), {"dry-run"})
+        job = flow["jobs"]["deploy"]
+        self.assertEqual(set(flow["jobs"]), {"deploy"})
+        self.assertEqual(job["timeout-minutes"], "50")
         run = job["steps"][-1]
-        self.assertEqual(run["run"], "python -I -B scripts/oci_deploy.py dry-run")
+        self.assertEqual(run["run"],
+                         "python -I -B scripts/oci_deploy.py request .github/oci-deploy/request")
+        uses = [step["uses"] for step in job["steps"] if "uses" in step]
+        self.assertTrue(all(re.fullmatch(r"actions/[\w-]+@[0-9a-f]{40}", u) for u in uses), uses)
         self.assertNotIn("secrets.TELEGRAM_BOT_TOKEN }}", run["env"]["TELEGRAM_BOT_TOKEN"])
         self.assertIn("'set'", run["env"]["TELEGRAM_BOT_TOKEN"])
         for name in ("OCI_DEPLOY_STEP", "OCI_DEPLOY_APPROVED_PLAN"):

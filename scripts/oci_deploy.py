@@ -27,6 +27,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import oci_retry as core  # noqa: E402
+from deploy_remote import (OneTimeKey, Remote, RemoteError, bundle,  # noqa: E402
+                           parse_host_keys, parse_sha256sum)
 from oci_probe import (ReadOnlyViolation, guard_active, install_guard, mask,  # noqa: E402
                        pages)
 
@@ -46,6 +48,12 @@ DG_SCHEMA = "urn:ietf:params:scim:schemas:oracle:idcs:DynamicResourceGroup"
 ONE_TIME_KEY = "<ONE_TIME_PUBLIC_KEY>"
 MICRO_ID = "<MICRO_INSTANCE_OCID>"
 USER_DATA_LIMIT = 32000
+# The month whose Always Free usage review the operator approved (2026-11-26). Step B records
+# it with values measured in the same run; other months need their own approval.
+APPROVED_USAGE_MONTH = "2026-11"
+UNIT_FILES = ("deploy/oci-retry.service", "deploy/oci-retry.timer", "deploy/oci-retry-check.service",
+              "deploy/oci-retry-heartbeat.service", "deploy/oci-retry-heartbeat.timer")
+REMOTE_SRC = "oci-retry-src"
 # install.sh ships exactly these files; the release id below matches its content hash.
 APP_FILES = ("scripts/oci_retry.py", "scripts/cost_guard.py", "scripts/local_state.py",
              "scripts/micro_retry.py", "requirements.txt", "deploy/README.md",
@@ -183,6 +191,35 @@ def policy_statements(stack_id):
         f"{dg} use subnets in tenancy where any {{request.permission = 'SUBNET_ATTACH', "
         "request.permission = 'SUBNET_READ'}",
     ]
+
+
+# Files sent to the Micro and run by install.sh.
+INSTALL_FILES = APP_FILES + UNIT_FILES + ("deploy/install.sh", "deploy/env.example")
+# Everything that decides what Step B does: shipped code and configuration, the deployment code
+# itself, cloud-init and the workflow. Their digests are part of the approved plan hash.
+CODE_FILES = INSTALL_FILES + ("deploy/cloud-init.yaml", "scripts/oci_deploy.py",
+                              "scripts/deploy_remote.py", "scripts/oci_probe.py",
+                              ".github/workflows/oci-deploy.yml")
+
+
+def code_digests():
+    return {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+            for name in sorted(set(CODE_FILES))}
+
+
+def read_request(path):
+    """key=value lines; anything else is ignored. Missing mode means dry-run."""
+    values = {}
+    try:
+        lines = Path(path).read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        match = re.fullmatch(r"\s*([a-z][a-z0-9_]*)\s*=\s*(\S*)\s*", line)
+        if match:
+            values[match.group(1)] = match.group(2)
+    values.setdefault("mode", "dry-run")
+    return values
 
 
 def release_id():
@@ -449,6 +486,8 @@ class Deploy:
             self.stop(f"같은 이름의 다른 인스턴스가 있습니다({ours[0].shape})")
         elif not ours and limit.available < 1:
             self.stop("Micro 한도 여유가 없습니다")
+        if [i for i in micros if i not in ours]:
+            self.stop("다른 E2.1.Micro가 있습니다(이 배포는 Micro를 최대 1대만 둡니다)")
         if a1:
             self.stop("A1 인스턴스가 이미 있어 ARM 목표의 무료 한도를 보장할 수 없습니다")
         boot = block = 0
@@ -608,7 +647,8 @@ class Deploy:
         self.section("알림·설정 입력")
         token = bool(self.env.get("TELEGRAM_BOT_TOKEN"))
         chat = bool(self.env.get("TELEGRAM_CHAT_ID"))
-        self.row("Telegram Secret", f"토큰 {'있음' if token else '없음'} · 채팅 ID {'있음' if chat else '없음'}")
+        self.row("Telegram Secret", f"토큰 {'있음' if token else '없음'} · 채팅 ID {'있음' if chat else '없음'}"
+                 " · 배포와 분리(자동 재시도 활성화 전에 별도로 송수신 검증)")
         self.facts["telegram"] = token and chat
 
     # ------------------------------------------------------------------ plan
@@ -638,7 +678,9 @@ class Deploy:
                        "description": "AMD Micro runner for oci-auto-retry (no delete rights)",
                        "statements": policy_statements(self.stack_id)},
             "micro_config": {"target": f["target"], "release": release_id(),
-                             "telegram": f["telegram"]},
+                             "env": {"OCI_STACK_ID": self.stack_id},
+                             "approve_month": APPROVED_USAGE_MONTH},
+            "code": code_digests(),
         }
 
     def gather(self):
@@ -670,13 +712,16 @@ class Deploy:
         self.section("Step B가 보낼 요청(OCID 마스킹)")
         self.lines.append("```json\n" + json.dumps(masked(requests), indent=1, ensure_ascii=False)
                           + "\n```")
+        self.section("승인 해시에 포함된 코드·설정")
+        for name, value in requests["code"].items():
+            self.row(name, value[:16])
         self.section("판정")
         self.row("결과", "진행 가능 · 유료 리소스 없음 · 기존 VCN·Subnet·Stack 변경 없음")
         self.row("plan_sha256", digest)
         return 0, digest
 
 
-# ---------------------------------------------------------------------- Step B (not wired)
+# ---------------------------------------------------------------------- Step B
 
 def write_guard(oci, allowed):
     """Allow writes only for listed operations whose validator accepts the request kwargs."""
@@ -856,36 +901,264 @@ def step_b_allowlist(oci, requests, one_time_key, instance_ids):
             requests["policy"]["statements"] and body.get("compartment_id") == \
             requests["policy"]["compartment_id"]
 
+    def own_console(kwargs):
+        body = body_dict(oci, kwargs.get("body"))
+        return body.get("instance_id") in instance_ids and set(body) <= {"instance_id", "display_name"}
+
     return {"launch_instance": same_launch, "update_instance": keys_only,
-            "create_dynamic_resource_group": same_group, "create_policy": same_policy}
+            "create_dynamic_resource_group": same_group, "create_policy": same_policy,
+            "capture_console_history": own_console}
+
+
+class Deployment:
+    """Step B in order. Each step is safe to repeat; OCI and the Micro are the only records."""
+
+    CONSOLE_ATTEMPTS = 15
+    CONSOLE_INTERVAL = 90
+    CHECK_LIMIT = 900
+
+    def __init__(self, deploy, requests, digest, key, remote=Remote, sleep=time.sleep,
+                 instance_ids=None):
+        self.d, self.r, self.digest, self.key = deploy, requests, digest, key
+        self.sleep, self.remote_class = sleep, remote
+        self.step = StepB(deploy, requests, key.public, sleep)
+        self.ids = instance_ids if instance_ids is not None else set()
+        self.failures = []
+
+    def log(self, name, value):
+        self.d.row(name, value)
+
+    def show(self, name, output):
+        text = masked(output.decode("utf-8", errors="replace") if isinstance(output, bytes)
+                      else str(output))
+        self.d.lines.append(f"- {name}:\n```\n{text[-3000:].strip()}\n```")
+
+    def warn(self, reason):
+        self.failures.append(reason)
+        self.d.lines.append(f"- **확인 필요** · {reason}")
+
+    # -------------------------------------------------------------- steps
+
+    def host_keys(self, instance_id):
+        models = self.d.oci.core.models
+        for _ in range(self.CONSOLE_ATTEMPTS):
+            history = self.d.compute.capture_console_history(models.CaptureConsoleHistoryDetails(
+                instance_id=instance_id, display_name="oci-retry-hostkeys")).data
+            state = history.lifecycle_state
+            for _ in range(24):
+                if state in ("SUCCEEDED", "FAILED"):
+                    break
+                self.sleep(5)
+                state = self.d.compute.get_console_history(history.id).data.lifecycle_state
+            if state == "SUCCEEDED":
+                keys = parse_host_keys(self.d.compute.get_console_history_content(
+                    history.id, length=1024 * 1024).data)
+                if keys:
+                    return keys
+            self.sleep(self.CONSOLE_INTERVAL)
+        raise Stop("직렬 콘솔에서 SSH 호스트 키를 확인하지 못했습니다(검증 없이 접속하지 않음)")
+
+    def install(self, remote):
+        code, output = remote.check("cloud-init status --wait", timeout=2700, ok=(0, 2))
+        self.log("cloud-init", "완료" if code == 0 else "완료(복구 가능한 경고 포함)")
+        if code == 2:
+            self.show("cloud-init status", output)
+        data, digests = bundle(ROOT, INSTALL_FILES)
+        remote.check(f"rm -rf ~/{REMOTE_SRC} && mkdir -p ~/{REMOTE_SRC} && "
+                     f"tar -xzf - -C ~/{REMOTE_SRC}", stdin=data, timeout=300)
+        _, listing = remote.check(f"cd ~/{REMOTE_SRC} && sha256sum " + " ".join(INSTALL_FILES))
+        if parse_sha256sum(listing) != digests:
+            raise Stop("전송한 파일의 해시가 승인한 코드와 다릅니다")
+        if any(digests[name] != self.r["code"][name] for name in INSTALL_FILES):
+            raise Stop("설치 파일이 승인 해시의 코드와 다릅니다")
+        self.log("코드 전송", f"{len(digests)}개 파일 · sha256 일치 · 릴리스 {self.r['micro_config']['release']}")
+        _, output = remote.check(f"sudo -n bash ~/{REMOTE_SRC}/deploy/install.sh", timeout=2700)
+        self.show("install.sh", output)
+
+    def configure(self, remote, now):
+        config = self.r["micro_config"]
+        env = "".join(f"{key}={value}\n" for key, value in config["env"].items())
+        env += "TELEGRAM_BOT_TOKEN=\nTELEGRAM_CHAT_ID=\n"
+        remote.check("sudo -n install -m 0600 -o root -g root /dev/stdin /etc/oci-retry/env",
+                     stdin=env.encode())
+        remote.check("sudo -n install -m 0640 -o root -g oci-retry /dev/stdin "
+                     "/etc/oci-retry/target.json",
+                     stdin=(json.dumps(config["target"], indent=1) + "\n").encode())
+        self.log("OCI_TARGET·env", "기록(target.json 0640 root:oci-retry, env 0600 root, Telegram 비움)")
+        month = now.strftime("%Y-%m")
+        hours = self.d.facts.get("a1_hours")
+        if month == config["approve_month"] and hours is not None:
+            remote.check(f"sudo -n oci-retryctl approve {month} {hours['cpu']} {hours['gb']} --reviewed")
+            self.log("무료 사용량 승인", f"{month} · OCPU {hours['cpu']}시간 · GB {hours['gb']}시간"
+                                     "(이번 실행에서 다시 측정)")
+        else:
+            self.log("무료 사용량 승인", f"{month}은 승인 대상이 아니어서 기록하지 않음(별도 승인 필요)")
+        code, output = remote.run("sudo -n oci-retryctl validate")
+        self.log("설정 검증", "CONFIG_OK" if code == 0 else "확인 필요")
+        if code != 0:
+            self.show("validate", output)
+        code, output = remote.run("systemctl is-enabled oci-retry.timer")
+        if output.strip() == b"enabled":
+            raise Stop("재시도 타이머가 켜져 있습니다")
+        code, _ = remote.run("test -e /etc/oci-retry/activation.json")
+        if code == 0:
+            raise Stop("활성화 기록이 있습니다")
+        self.log("자동 재시도", "타이머 꺼짐 · 활성화 기록 없음")
+
+    def iam(self, instance_id):
+        url = self.d.facts.get("domain_url")
+        if not url:
+            raise Stop("Default Identity Domain 주소가 없습니다")
+        client = self.d.oci.identity_domains.IdentityDomainsClient(
+            self.d.config, service_endpoint=url, **self.d.options)
+        group = self.step.ensure_dynamic_group(instance_id, client)
+        policy = self.step.ensure_policy()
+        self.log("Dynamic Group", f"{DG_NAME} · {'생성' if group else '기존 규칙 일치'}")
+        self.log("Policy", f"{POLICY_NAME} · {'생성' if policy else '기존 내용 일치'} · "
+                           f"{len(self.r['policy']['statements'])}개 문장")
+
+    def verify(self, remote):
+        deadline = time.monotonic() + self.CHECK_LIMIT
+        while True:
+            code, output = remote.run("sudo -n oci-retryctl check", timeout=420)
+            if code == 0 and b"CHECK_PASSED" in output:
+                break
+            if time.monotonic() > deadline:
+                self.show("check", output)
+                raise Stop("읽기 전용 점검이 통과하지 못했습니다(IAM 반영 대기 포함)")
+            self.sleep(60)
+        self.show("oci-retryctl check", output)
+        _, output = remote.run("sudo -n oci-retryctl security", timeout=120)
+        self.show("oci-retryctl security", output)
+        text = output.decode("utf-8", errors="replace")
+        if "차단됨" not in text.split("메타데이터 접근", 1)[-1].split("##", 1)[0]:
+            self.warn("다른 로컬 계정의 메타데이터 접근이 차단되지 않았습니다")
+        _, output = remote.run("sudo -n oci-retryctl status", timeout=120)
+        self.show("oci-retryctl status", output)
+
+    def revoke(self, remote, instance_id, via_metadata):
+        """Remove the one-time key from the Micro and prove it no longer works."""
+        steps = []
+        code, _ = remote.run(f"sed -i '/ {self.key.comment}$/d' ~/.ssh/authorized_keys")
+        steps.append(code == 0)
+        if via_metadata:
+            current = self.d.compute.get_instance(instance_id).data
+            self.step.set_access_keys(current, [])
+            code, _ = remote.run("sudo -n systemctl start oci-retry-keysync.service")
+            steps.append(code == 0)
+        code, _ = remote.run("true", timeout=60)
+        revoked = code == 255
+        self.log("일회용 키 회수", "완료 · 같은 키로 재접속 거부 확인" if revoked and all(steps)
+                 else "확인 필요")
+        if not revoked:
+            self.warn("일회용 키로 아직 접속됩니다(개인 키는 실행 종료와 함께 삭제됨)")
+
+    def run(self, now):
+        self.d.section("Step B 실행")
+        token = "oci-retry-micro-" + self.digest[:32]
+        instance_id, created = self.step.ensure_instance(token)
+        self.ids.add(instance_id)
+        self.log("인스턴스", f"{'생성 요청' if created else '기존 인스턴스 재사용(중복 생성 없음)'} · "
+                           f"{mask(instance_id)}")
+        instance = self.step.wait_running(instance_id)
+        ip = self.step.verify_instance(instance)
+        self.log("사양", f"{MICRO_SHAPE} · 부트 {MICRO_BOOT_GB} GB / VPU {MICRO_VPUS} · 계획 Subnet · "
+                       f"공인 IP {mask(ip)}")
+        via_metadata = not created
+        if via_metadata:
+            self.step.set_access_keys(instance, [self.key.public])
+            self.log("일회용 키", "복구 메타데이터로 전달(재개 경로, keysync 5분 주기)")
+        keys = self.host_keys(instance_id)
+        self.key.pin(ip, keys)
+        self.log("호스트 키", f"직렬 콘솔에서 {len(keys)}개 확인 · StrictHostKeyChecking=yes")
+        remote = self.remote_class(ip, self.key, sleep=self.sleep)
+        try:
+            remote.wait_ready()
+            self.install(remote)
+            self.configure(remote, now)
+            self.iam(instance_id)
+            self.verify(remote)
+        finally:
+            try:
+                self.revoke(remote, instance_id, via_metadata)
+            except Exception as error:
+                self.warn(f"일회용 키 회수 중 오류 · {error_detail(error)}")
+        self.d.section("배포 후 비용 재확인")
+        self.d.billing()
+        return 1 if self.failures or self.d.stops else 0
+
+
+def run_apply(oci, env, now, approved, header, remote=Remote, sleep=time.sleep):
+    """Step B. Writes stay blocked until the plan hash recomputed here equals the approval."""
+    ids = set()
+    write_guard(oci, {})  # all writes refused during the pre-checks
+    config, signer = core.auth_config(oci, env)
+    deploy = Deploy(oci, config, signer, env, now)
+    requests = deploy.gather()
+    if requests is None:
+        return 1, deploy.lines + ["- 결과 · 사전 검증 중단 · 아무것도 만들지 않음"]
+    digest = plan_hash(requests)
+    if digest != approved:
+        return 1, deploy.lines + [f"- 결과 · 거부 · 계획 해시 {digest}가 승인 해시와 다릅니다 · "
+                                  "아무것도 만들지 않음"]
+    key = OneTimeKey(f"oci-retry-onetime-{env.get('GITHUB_RUN_ID', 'local')}")
+    try:
+        write_guard(oci, step_b_allowlist(oci, requests, key.public, ids))
+        deployment = Deployment(deploy, requests, digest, key, remote=remote, sleep=sleep,
+                                instance_ids=ids)
+        try:
+            code = deployment.run(now)
+        except (Stop, RemoteError) as error:
+            deploy.stop(f"Step B · {error}")
+            code = 1
+        except Exception as error:
+            deploy.stop(f"Step B · {error_detail(error)}")
+            code = 1
+    finally:
+        key.close()
+    verdict = "완료" if code == 0 else "중단 · 다시 실행하면 이어서 진행(중복 생성 없음)"
+    return code, deploy.lines + [f"\n### 결과\n- {verdict} · plan_sha256 {digest}"]
 
 
 def main(argv=None, env=None):
     argv = sys.argv[1:] if argv is None else argv
     env = os.environ if env is None else env
-    mode = argv[0] if argv else "dry-run"
+    command = argv[0] if argv else "dry-run"
+    request = {"mode": "dry-run"}
+    if command == "request":
+        request = read_request(argv[1] if len(argv) > 1 else ".github/oci-deploy/request")
+    elif command != "dry-run":
+        print(f"- 거부 · 알 수 없는 명령 {command}")
+        return 2
+    mode = request["mode"]
     now = core.utcnow()
-    header = (f"## AMD Micro 배포 {'드라이런' if mode == 'dry-run' else mode} · "
-              f"{core.time_pair(now)}\n")
-    if mode != "dry-run":
-        # Step B is not wired in this version: it needs a separate approval and its own code.
-        print(header + "- 거부 · 이 버전은 dry-run만 실행합니다")
+    header = f"## AMD Micro 배포 · {mode} · {core.time_pair(now)}\n"
+    if mode not in ("dry-run", "apply"):
+        print(header + f"- 거부 · 알 수 없는 모드 {mode}")
+        return 2
+    approved = request.get("plan_sha256", "")
+    if mode == "apply" and not re.fullmatch(r"[0-9a-f]{64}", approved):
+        print(header + "- 거부 · apply에는 승인한 plan_sha256이 필요합니다")
         return 2
     try:
         import oci
 
-        install_guard(oci)
-        if not guard_active(oci):
-            raise ReadOnlyViolation("guard not active")
-        config, signer = core.auth_config(oci, env)
-        deploy = Deploy(oci, config, signer, env, now)
-        code, _ = deploy.dry_run()
-        text = header + "- 모드 · 읽기 전용(생성·변경·삭제 요청은 보내기 전에 차단)\n" + \
-            "\n".join(deploy.lines).strip() + "\n"
+        if mode == "dry-run":
+            install_guard(oci)
+            if not guard_active(oci):
+                raise ReadOnlyViolation("guard not active")
+            config, signer = core.auth_config(oci, env)
+            deploy = Deploy(oci, config, signer, env, now)
+            code, _ = deploy.dry_run()
+            lines = ["- 모드 · 읽기 전용(생성·변경·삭제 요청은 보내기 전에 차단)"] + deploy.lines
+        else:
+            code, lines = run_apply(oci, env, now, approved, header)
+            lines = ["- 모드 · 실제 배포(승인 해시와 허용 목록 밖의 쓰기는 차단)"] + lines
+        text = header + "\n".join(lines).strip() + "\n"
     except core.Halt as error:
         text, code = header + f"- 인증 설정 · {error.args[0]}\n", 1
     except Exception as error:
-        text, code = header + f"- 드라이런 중단 · {type(error).__name__}\n", 1
+        text, code = header + f"- 중단 · {type(error).__name__}\n", 1
     print(text)
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:

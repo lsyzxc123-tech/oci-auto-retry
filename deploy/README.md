@@ -218,6 +218,8 @@ sudo oci-retryctl status                          # 상태 요약
 - **SSH**: 키 인증만, root 로그인 금지, `MaxAuthTries 3`(cloud-init). 모바일 통신사 IP는 자주 바뀌므로 22번 포트를 특정 IP로 막기 어렵습니다. 가능하면 이 서버에 NSG를 따로 붙여 22번만 허용하고, ARM 서버와 같은 Security List 규칙을 넓히지 마세요.
 - **메타데이터 접근 위험**: 메타데이터 서비스는 Instance Principal 인증서를 내주므로, 접근할 수 있는 로컬 프로세스는 위 정책 권한을 얻습니다. cloud-init이 설치하는 `oci-retry-imds-guard.service`가 `169.254.169.254:80`(TCP) 접근을 root와 `oci-retry` 계정으로만 제한합니다(iptables owner 규칙, `install.sh`가 서비스 계정 생성 후 다시 적용). DNS(53)·NTP(123)는 영향이 없습니다. root 권한을 얻은 공격자는 막지 못하므로 정책에 삭제 권한을 두지 않고, 서버에 다른 서비스를 올리지 않습니다. 실제 차단 여부는 `sudo oci-retryctl security`의 "nobody" 항목으로 확인합니다(서버에서 미검증). 해제: `sudo systemctl disable --now oci-retry-imds-guard.service && sudo iptables -D OUTPUT -d 169.254.169.254/32 -p tcp --dport 80 -j OCI_RETRY_IMDS`.
 - **복구 접속(개인 키 보관 없음)**: `ssh_authorized_keys` 메타데이터는 생성 후 바꿀 수 없습니다. 그래서 cloud-init이 root 타이머 `oci-retry-keysync`(5분 간격)를 설치합니다. 이 타이머는 사용자 지정 메타데이터 키 `oci-retry-ssh-keys`의 공개 키(최대 5개, 형식 검사)를 `/etc/ssh/oci-retry-keys/ubuntu`에 반영합니다. 관리자가 `UpdateInstance`로 이 키를 바꾸면 SSH 키 없이도 접속을 부여·회수할 수 있습니다. 값이 비거나 키가 없으면 회수되고, 메타데이터를 읽지 못하면 기존 키를 유지합니다.
+- **SSH 호스트 키 검증(자동 배포)**: 첫 접속도 키를 그냥 믿지 않습니다. cloud-init이 설치한 `oci-retry-hostkeys` 타이머가 부팅 시와 30분마다 SSH 호스트 공개 키를 직렬 콘솔에 출력합니다. 배포 Workflow는 인증된 OCI 콘솔 기록 API로 이 키를 읽어 전용 `known_hosts`에 고정하고 `StrictHostKeyChecking=yes`로만 접속합니다. 키를 확인하지 못하면 접속하지 않고 중단합니다.
+- **일회용 키**: 배포마다 Actions 러너에서 새 ed25519 키를 만들고, 끝나면 서버에서 지운 뒤 같은 키로 재접속이 거부되는지 확인합니다. 개인 키는 러너와 함께 사라집니다.
 - **cloud-init user-data에 비밀값 금지**: user-data는 메타데이터로 다시 읽힙니다.
 
 ## 9. 비용과 자원

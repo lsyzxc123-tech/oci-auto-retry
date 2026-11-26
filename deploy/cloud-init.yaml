@@ -157,6 +157,43 @@ write_files:
       [Install]
       WantedBy=multi-user.target
 
+  # SSH host public keys on the serial console, read back by the deployment over the
+  # authenticated OCI console-history API so the first SSH connection is verified, not trusted.
+  - path: /usr/local/sbin/oci-retry-hostkeys
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      {
+        echo "-----BEGIN OCI-RETRY SSH HOST KEYS-----"
+        for key in /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ecdsa_key.pub; do
+          if [ -r "$key" ]; then cut -d' ' -f1,2 "$key"; fi
+        done
+        echo "-----END OCI-RETRY SSH HOST KEYS-----"
+      } > /dev/ttyS0
+  - path: /etc/systemd/system/oci-retry-hostkeys.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Print SSH host public keys to the serial console
+      After=ssh.service cloud-final.service
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/oci-retry-hostkeys
+  - path: /etc/systemd/system/oci-retry-hostkeys.timer
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Print SSH host public keys to the serial console every 30 minutes
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec=30min
+      [Install]
+      WantedBy=timers.target
+
 runcmd:
   - [sysctl, --system]
   - [systemctl, restart, systemd-journald]
@@ -164,6 +201,8 @@ runcmd:
   - [systemctl, enable, --now, oci-retry-imds-guard.service]
   - [systemctl, enable, --now, oci-retry-keysync.timer]
   - [systemctl, start, oci-retry-keysync.service]
+  - [systemctl, enable, --now, oci-retry-hostkeys.timer]
+  - [systemctl, start, oci-retry-hostkeys.service]
   - [systemctl, try-restart, ssh.service]
   - [systemctl, enable, --now, unattended-upgrades.service]
 

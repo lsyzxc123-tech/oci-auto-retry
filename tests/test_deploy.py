@@ -139,7 +139,8 @@ class HygieneTests(unittest.TestCase):
         self.assertNotRegex(commands, r"oci-retry\.(timer|service)\b|micro_retry|install\.sh")
         self.assertEqual(set(re.findall(r"oci-retry[\w.-]*", commands)),
                          {"oci-retry-imds-guard.service", "oci-retry-keysync.timer",
-                          "oci-retry-keysync.service"})
+                          "oci-retry-keysync.service", "oci-retry-hostkeys.timer",
+                          "oci-retry-hostkeys.service"})
         self.assertNotIn("git clone", commands)
         sshd = [f for f in data["write_files"] if f["path"].startswith("/etc/ssh/sshd_config.d/")]
         self.assertIn("PasswordAuthentication no", sshd[0]["content"])
