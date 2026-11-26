@@ -1,4 +1,3 @@
-mode=approve
-plan_sha256=4efbd5855f0b826ea4bc26455e6e6669c7718cfc9b8b804106a2f660b7aa29c1
-approve_month=2026-12
-approved=2026-11-27 KST December usage approval on the existing Micro, one run
+mode=dry-run
+plan=activate
+approved=2026-11-27 KST read-only re-check of the activate plan hash before the approved run
