@@ -1,2 +1,3 @@
-mode=dry-run
-approved=2026-11-26 key-expiry hardening: read-only dry-run for the new resume plan hash and direct cost read
+mode=resume
+plan_sha256=43052589673a58bd4ccfbfc839b911d5a97cc6d40532fd6224c4bf614cfe4ff7
+approved=2026-11-26 Resume on the existing Micro, one run
