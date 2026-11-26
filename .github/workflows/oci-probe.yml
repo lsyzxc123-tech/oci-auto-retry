@@ -1,0 +1,47 @@
+name: OCI read-only probe
+
+# Runs only when .github/oci-probe/request changes on this development branch, so pushing
+# code never starts it by itself. Every OCI request is GET/HEAD (plus the read-only usage
+# query); scripts/oci_probe.py refuses anything else before a request is sent.
+on:
+  push:
+    branches:
+      - ccr-cbbe6fa3-q0s5xt
+    paths:
+      - .github/oci-probe/request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: ${{ github.repository == 'lsyzxc123-tech/oci-auto-retry' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install pinned OCI SDK
+        run: python -m pip install --disable-pip-version-check --quiet -r requirements.txt
+      - name: Read-only OCI probe
+        if: ${{ !runner.debug }}
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          OCI_TARGET: ${{ vars.OCI_TARGET }}
+          OCI_RETRY_ENABLED: ${{ vars.OCI_RETRY_ENABLED }}
+        run: python -I -B scripts/oci_probe.py

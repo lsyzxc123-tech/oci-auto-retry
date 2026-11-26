@@ -84,7 +84,7 @@ systemd 단위:
 - Image **Canonical Ubuntu 24.04 Minimal**(x86_64), Shape **VM.Standard.E2.1.Micro**(Always Free 표시 확인).
 - Network: 기존 `ai-media-group` VCN의 공개 Subnet, 공인 IPv4 할당.
 - SSH 키: 모바일 SSH 앱(Termius 등)에서 만든 **공개 키**를 붙여 넣습니다.
-- Boot volume: 기본 크기(약 47 GB)를 **늘리지 마세요**. 무료 블록 스토리지 200 GB에 포함되며 ARM 100 GB와 합쳐 약 147 GB입니다. 다른 볼륨이 53 GB를 넘으면 ARM Apply는 `COST_LIMIT_REACHED`로 막힙니다.
+- Boot volume: 기본 크기(문서상 기본 50 GB, 최소 47 GB)를 **늘리지 마세요**. 무료 블록 스토리지 200 GB에 포함되며 ARM 100 GB와 합쳐 약 150 GB입니다. 다른 볼륨이 50 GB를 넘으면 ARM Apply는 `COST_LIMIT_REACHED`로 막힙니다.
 - **Show advanced options → Management**: Instance metadata service를 **Version 2 only**로 두고, cloud-init 입력란에 [`cloud-init.yaml`](cloud-init.yaml) 내용을 붙여 넣습니다. 이 파일에는 비밀값이 없고 저장소를 내려받거나 타이머를 켜지 않습니다.
 
 ### 4.2 접속
@@ -148,10 +148,12 @@ Allow dynamic-group oci-retry-micro to read instance-family in compartment <TARG
 Allow dynamic-group oci-retry-micro to read volumes in compartment <TARGET_COMPARTMENT>
 Allow dynamic-group oci-retry-micro to read virtual-network-family in compartment <NETWORK_COMPARTMENT>
 
-# C. Resource Manager: 대상 Stack만, PLAN·APPLY Job 생성만
-Allow dynamic-group oci-retry-micro to read orm-stacks in compartment <STACK_COMPARTMENT> where target.stack.id = '<STACK_OCID>'
-Allow dynamic-group oci-retry-micro to read orm-jobs in compartment <STACK_COMPARTMENT> where target.stack.id = '<STACK_OCID>'
-Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where all {target.stack.id = '<STACK_OCID>', request.permission = 'ORM_JOB_CREATE', any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}}
+# C. Resource Manager: CreateJob에는 ORM_JOB_MANAGE와 ORM_STACK_USE가 모두 필요합니다(문서 확인).
+#    target.stack.id·target.job.operation은 orm-jobs 변수이며, 조건은 Job 목록·조회에 적용되지
+#    않으므로 문서 권고대로 read orm-jobs를 조건 없이 따로 둡니다.
+Allow dynamic-group oci-retry-micro to read orm-jobs in compartment <STACK_COMPARTMENT>
+Allow dynamic-group oci-retry-micro to use orm-stacks in compartment <STACK_COMPARTMENT>
+Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where all {target.stack.id = '<STACK_OCID>', any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}}
 
 # D. Apply가 인스턴스 하나를 만드는 데 필요한 최소 권한(삭제·변경 없음)
 Allow dynamic-group oci-retry-micro to manage instances in compartment <TARGET_COMPARTMENT> where any {request.permission = 'INSTANCE_CREATE', request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}
@@ -166,8 +168,9 @@ Allow dynamic-group oci-retry-micro to use vnics in compartment <TARGET_COMPARTM
 검토 결과와 확인이 필요한 점(문서·테스트로 확정하지 못함):
 
 1. **Apply Job 안의 Terraform 권한**: Resource Manager Job은 Job을 만든 주체의 권한으로 Terraform을 실행하는 것으로 알려져 있습니다. 그래서 D가 필요합니다. Instance Principal이 만든 Job에서도 같게 동작하는지는 실제 Plan으로만 확인됩니다. 권한이 부족하면 Plan이 실패해 `PERMISSION_ERROR`로 중단되며 리소스는 생기지 않습니다.
-2. **조건 변수**: `target.stack.id`, `target.job.operation`, `request.permission`의 지원 범위는 OCI 정책 문서로 다시 확인하세요. 목록 API(`list_jobs`)는 대상 변수가 비어 조건식 때문에 거부될 수 있습니다. 그 경우 C의 두 번째 줄만 조건 없이 Stack 구획으로 바꾸는 것을 검토합니다(읽기 전용).
-3. **Stack 범위 실제 확인**: `sudo oci-retryctl probe-stack <다른 Stack OCID>`가 `PERMISSION_ERROR`를 내면 C가 대상 Stack으로 제한된 것입니다. 다른 Stack이 없으면 이 항목은 확인할 수 없습니다.
+2. **조건 변수(문서 확인)**: Resource Manager 정책 문서에 `orm-jobs` 변수로 `target.job.operation`, `target.stack.id`가 있습니다. 문서 예시는 PLAN·APPLY 제한에 `read orm-jobs`를 따로 두라고 안내합니다(조건 변수가 목록·조회에는 적용되지 않음). `orm-stacks`용 Stack 변수는 문서에 없습니다. 그래서 `use orm-stacks`는 구획 범위입니다. 이 권한은 같은 구획의 다른 Stack 구성·상태 읽기를 허용하고, Job 생성은 위 세 번째 줄의 Stack 조건이 막습니다.
+3. **Terraform 상태 노출**: 문서에 따르면 `ORM_JOB_READ` 권한이 있으면 Terraform 상태 파일에 접근할 수 있습니다. 대상 Stack을 다른 Stack과 다른 구획에 두면 노출 범위가 이 Stack으로 줄어듭니다.
+4. **Stack 범위 실제 확인**: `sudo oci-retryctl probe-stack <다른 Stack OCID>`는 위 이유로 같은 구획의 Stack이면 **허용**으로 나옵니다. Job 생성 범위는 읽기 전용으로 확인할 수 없고 첫 Plan에서 확인됩니다.
 4. **조회 범위 트레이드오프**: A의 `inspect`는 이름·상태·Shape 같은 메타데이터 목록만 허용합니다. 이 기능은 무료 한도 확인에 꼭 필요하지만, 테넌시 전체 인스턴스 이름이 이 서버에 노출됩니다.
 5. **Terraform 상태 읽기**: 성공 확인 시 Stack의 Terraform 상태를 내려받습니다(기존 설계). 상태에 비밀값을 만드는 리소스(예: `tls_private_key`)가 있으면 그것도 이 서버에서 읽을 수 있게 됩니다. 구성 검토 때 함께 확인하세요.
 
@@ -203,7 +206,7 @@ sudo oci-retryctl status                          # 상태 요약
 | 상태 보기 | `sudo oci-retryctl status`, `sudo oci-retryctl logs 60` |
 | HALT 해제(원인 해결 후) | `sudo oci-retryctl clear-halt --yes` (SUCCESS는 `--force` 필요) |
 
-서버 확보에 성공하면 `halt=SUCCESS`가 기록되어 이후 실행은 OCI를 호출하지 않습니다. 타이머는 스스로 꺼지지 않으므로(서비스 계정에 systemd 권한이 없음) 생존 알림의 안내대로 `sudo oci-retryctl disable`을 실행하세요. 이후 Micro를 계속 둘지(생존 알림), 종료해 부트 볼륨 47 GB를 돌려받을지 결정합니다.
+서버 확보에 성공하면 `halt=SUCCESS`가 기록되어 이후 실행은 OCI를 호출하지 않습니다. 타이머는 스스로 꺼지지 않으므로(서비스 계정에 systemd 권한이 없음) 생존 알림의 안내대로 `sudo oci-retryctl disable`을 실행하세요. 이후 Micro를 계속 둘지(생존 알림), 종료해 부트 볼륨 50 GB를 돌려받을지 결정합니다.
 
 ## 8. 보안
 
@@ -229,7 +232,7 @@ sudo oci-retryctl status                          # 상태 요약
 | 항목 | 예상 | 근거·조건 |
 | --- | --- | --- |
 | Micro 인스턴스 | 0원 | Always Free E2.1.Micro(테넌시당 2개, 홈 리전) |
-| Micro 부트 볼륨 약 47 GB | 0원 | 무료 블록 스토리지 200 GB 안(ARM 100 GB 포함 약 147 GB) |
+| Micro 부트 볼륨 50 GB | 0원 | 무료 블록 스토리지 200 GB 안(ARM 100 GB 포함 150 GB) |
 | 네트워크 | 0원 | OCI API·Telegram·apt·git 전송은 무료 외부 전송 한도 대비 매우 작음 |
 | Dynamic Group·Policy·Resource Manager | 0원 | 별도 요금 없음 |
 | GitHub Actions | 0분 | Workflow를 실행하지 않음. Deploy Key `git pull`은 Actions 사용 시간이 아님 |
@@ -243,6 +246,6 @@ sudo oci-retryctl status                          # 상태 요약
 - 실제 Micro 서버에서 설치·Instance Principal 인증·IAM 정책·systemd 동작·Telegram 전송을 아직 실행하지 않았습니다.
 - Apply Job의 Terraform이 Instance Principal 권한으로 인스턴스를 만들 수 있는지(5장 1번)는 첫 Plan 전에는 알 수 없습니다.
 - 현재 `main`의 이전 GitHub Workflow에는 `MODE_CONFLICT` 검사가 없습니다. GitHub 쪽 끄기를 반드시 먼저 합니다.
-- Free Tier(유료 전환 전) 계정은 7일간 CPU 사용률이 낮은 Always Free 인스턴스를 회수할 수 있습니다. 이 Micro는 대부분 유휴 상태입니다. 생존 알림이 오지 않으면 콘솔에서 인스턴스 상태를 확인하세요.
+- Oracle 문서: "Idle Always Free compute instances may be reclaimed". 7일 동안 CPU 95번째 백분위 20% 미만이고 네트워크 사용률 20% 미만이면 유휴로 봅니다(메모리 기준은 A1만). 이 Micro는 대부분 유휴 상태입니다. 같은 페이지는 계정 유형별 적용 여부를 밝히지 않습니다. 생존 알림이 오지 않으면 콘솔에서 인스턴스 상태를 확인하세요.
 - 생존 알림은 "오지 않음"을 스스로 알릴 수 없습니다. 하루 알림이 빠졌는지 사람이 알아차려야 합니다.
 - Telegram 전송 실패는 기록·재시도하지 않으며 다음 알림에 실패 횟수만 표시합니다.

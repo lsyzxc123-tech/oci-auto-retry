@@ -1,0 +1,229 @@
+"""Read-only probe: the write guard, masking, and an end-to-end run against fake clients."""
+
+import contextlib
+import io
+import sys
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tests"))
+import oci_probe as probe  # noqa: E402
+import oci_retry as retry  # noqa: E402
+import test_oci_retry as base  # noqa: E402
+
+NOW = datetime(2026, 11, 26, 6, tzinfo=timezone.utc)
+TENANCY = "ocid1.tenancy.oc1..aaaaaaaatenancy123456"
+AD = "AbCd:AP-OSAKA-1-AD-1"
+
+
+def page(*items):
+    return NS(data=list(items), next_page=None)
+
+
+class GuardTests(unittest.TestCase):
+    def setUp(self):
+        import oci
+
+        self.oci = oci
+        sent = Mock(return_value=NS(data="ok"))
+        self.sent = sent
+
+        def call_api(client, *args, **kwargs):  # a plain function, like the real SDK method
+            return sent(*args, **kwargs)
+
+        patcher = patch.object(oci.base_client.BaseClient, "call_api", call_api)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        probe.install_guard(oci)
+        signer = Mock(spec=oci.auth.signers.SecurityTokenSigner)
+        self.config = {"region": retry.REGION}
+        self.kwargs = {"signer": signer, "retry_strategy": oci.retry.NoneRetryStrategy()}
+
+    def test_reads_pass_through(self):
+        compute = self.oci.core.ComputeClient(self.config, **self.kwargs)
+        compute.get_instance("ocid1.instance.oc1..x")
+        self.assertEqual(self.sent.call_args.kwargs["method"], "GET")
+
+    def test_every_write_is_refused_before_sending(self):
+        models = self.oci.core.models
+        compute = self.oci.core.ComputeClient(self.config, **self.kwargs)
+        identity = self.oci.identity.IdentityClient(self.config, **self.kwargs)
+        rm = self.oci.resource_manager.ResourceManagerClient(self.config, **self.kwargs)
+        writes = [
+            lambda: compute.launch_instance(models.LaunchInstanceDetails()),
+            lambda: compute.terminate_instance("ocid1.instance.oc1..x"),
+            lambda: compute.instance_action("ocid1.instance.oc1..x", "STOP"),
+            lambda: identity.create_policy(self.oci.identity.models.CreatePolicyDetails()),
+            lambda: identity.delete_policy("ocid1.policy.oc1..x"),
+            lambda: rm.create_job(self.oci.resource_manager.models.CreateJobDetails()),
+            lambda: rm.update_stack("ocid1.ormstack.oc1..x",
+                                    self.oci.resource_manager.models.UpdateStackDetails()),
+        ]
+        for write in writes:
+            with self.assertRaises(probe.ReadOnlyViolation):
+                write()
+        self.sent.assert_not_called()
+
+    def test_only_the_usage_query_post_is_allowed(self):
+        usage = self.oci.usage_api.UsageapiClient(self.config, **self.kwargs)
+        usage.request_summarized_usages(
+            self.oci.usage_api.models.RequestSummarizedUsagesDetails(
+                tenant_id=TENANCY, time_usage_started=NOW, time_usage_ended=NOW,
+                granularity="MONTHLY"))
+        self.assertEqual(self.sent.call_args.kwargs["operation_name"], "request_summarized_usages")
+
+    def test_a_lookalike_attribute_does_not_count_as_installed(self):
+        fake = Mock()  # Mock attributes are truthy but not True
+        with patch.object(self.oci.base_client.BaseClient, "call_api", fake):
+            self.assertFalse(probe.guard_active(self.oci))
+            probe.install_guard(self.oci)
+            self.assertTrue(probe.guard_active(self.oci))
+
+    def test_guard_is_installed_once(self):
+        wrapped = self.oci.base_client.BaseClient.call_api
+        probe.install_guard(self.oci)
+        self.assertIs(self.oci.base_client.BaseClient.call_api, wrapped)
+
+
+class MaskTests(unittest.TestCase):
+    def test_masking(self):
+        self.assertEqual(probe.mask("ocid1.subnet.oc1.ap-osaka-1.aaaabbbbcc123456"), "…123456")
+        self.assertEqual(probe.mask("203.0.113.7"), "203.0.x.x")
+        self.assertEqual(probe.mask("name"), "name")
+
+
+def fake_probe(**overrides):
+    p = object.__new__(probe.Probe)
+    p.oci = Mock()
+    p.env = {"OCI_USER": "ocid1.user.oc1..u", "OCI_STACK_ID": "ocid1.ormstack.oc1..s",
+             "OCI_TARGET": '{"subnet": "ocid1.subnet.oc1.ap-osaka-1.sub123456"}'}
+    p.now, p.tenancy, p.config, p.options = NOW, TENANCY, {}, {}
+    p.report, p.facts = probe.Report(), {}
+    p.identity, p.compute, p.storage, p.network = Mock(), Mock(), Mock(), Mock()
+    p.limits, p.rm, p.usage = Mock(), Mock(), Mock()
+    i, c, s, n = p.identity, p.compute, p.storage, p.network
+    i.get_tenancy.return_value.data = NS(home_region_key="KIX")
+    i.list_region_subscriptions.return_value = page(NS(region_name=retry.REGION, is_home_region=True))
+    i.list_availability_domains.return_value = page(NS(name=AD))
+    i.list_compartments.return_value = page()
+    i.list_user_group_memberships.return_value = page(NS(group_id="g"))
+    i.get_group.return_value.data = NS(name="Administrators")
+    i.list_domains.return_value = page(NS(display_name="Default", type="FREE",
+                                          lifecycle_state="ACTIVE", url="https://idcs"))
+    p.oci.identity_domains.IdentityDomainsClient.return_value.list_dynamic_resource_groups \
+        .return_value.data = NS(resources=[NS(display_name="other")])
+    i.list_policies.return_value = page(NS(name="Tenant Admin Policy",
+                                           statements=["ALLOW GROUP Administrators to manage all-resources IN TENANCY"]))
+    p.limits.get_resource_availability.return_value.data = NS(used=0, available=2)
+    c.list_shapes.return_value = page(NS(shape=probe.MICRO_SHAPE), NS(shape=probe.A1_SHAPE))
+    c.list_images.return_value.data = [
+        NS(display_name="Canonical-Ubuntu-24.04-Minimal-2026.10.01-0", id="ocid1.image.oc1.ap-osaka-1.img123456")]
+    c.list_instances.return_value = page()
+    s.list_boot_volumes.return_value = page()
+    s.list_volumes.return_value = page()
+    s.list_boot_volume_backups.return_value = page()
+    s.list_volume_backups.return_value = page()
+    n.list_vcns.return_value = page(NS(id="v"))
+    n.list_public_ips.return_value = page()
+    n.get_subnet.return_value.data = NS(display_name="public", cidr_block="10.0.0.0/24",
+                                        prohibit_public_ip_on_vnic=False, security_list_ids=["sl"])
+    n.get_security_list.return_value.data = NS(ingress_security_rules=[NS(
+        source="0.0.0.0/0", protocol="6", tcp_options=NS(destination_port_range=NS(min=22, max=22)))])
+    p.rm.get_stack.return_value.data = NS(display_name=retry.STACK, lifecycle_state="ACTIVE",
+                                          compartment_id="ocid1.compartment.oc1..cmp123456")
+    p.rm.list_jobs.return_value = page(NS(display_name="oci-retry-1", lifecycle_state="SUCCEEDED",
+                                          time_created=NOW))
+    p.usage.request_summarized_usages.return_value.data = NS(items=[
+        NS(computed_amount=0, currency="KRW", sku_name="Ampere A1 Compute",
+           computed_quantity=0, unit="OCPU Hours")])
+    for name, value in overrides.items():
+        setattr(p, name, value)
+    return p
+
+
+class ProbeRunTests(unittest.TestCase):
+    def verdict(self, text):
+        return text.split("### 판정", 1)[1]
+
+    def test_clean_tenancy_passes_every_check(self):
+        text = fake_probe().run().text()
+        verdict = self.verdict(text)
+        self.assertNotIn("아니오", verdict)
+        self.assertNotIn("확인 불가", verdict)
+        self.assertIn("150 / 200 GB", text)
+        self.assertIn("SSH 22 전체 공개(0.0.0.0/0) · 예", text)
+        self.assertIn("…123456", text)
+        self.assertNotRegex(text, r"ocid1\.[a-z]+\.oc1\.[^ ]*[a-z0-9]{6}")
+
+    def test_existing_usage_is_reflected(self):
+        p = fake_probe()
+        p.compute.list_instances.return_value = page(NS(
+            display_name="arm", shape=probe.A1_SHAPE, lifecycle_state="RUNNING",
+            availability_domain=AD, shape_config=NS(ocpus=2, memory_in_gbs=12)))
+        p.storage.list_boot_volumes.return_value = page(NS(size_in_gbs=100, lifecycle_state="AVAILABLE"))
+        p.limits.get_resource_availability.return_value.data = NS(used=2, available=0)
+        text = p.run().text()
+        verdict = self.verdict(text)
+        self.assertIn("E2.1.Micro 한도 여유 · 아니오", verdict)
+        self.assertIn("기존 A1 인스턴스 없음 · 아니오", verdict)
+        self.assertIn("250 / 200 GB", text)
+
+    def test_failures_are_codes_not_messages(self):
+        p = fake_probe()
+        p.identity.list_policies.side_effect = base.FakeServiceError(404, "NotAuthorizedOrNotFound")
+        p.usage.request_summarized_usages.side_effect = RuntimeError("sensitive-marker")
+        text = p.run().text()
+        self.assertIn("루트 Policy 목록 · 확인 실패 · PERMISSION_ERROR", text)
+        self.assertIn("비용 · 확인 실패 · UNKNOWN_ERROR", text)
+        self.assertNotIn("sensitive-marker", text)
+        self.assertIn("이번 달 비용 0 · 확인 불가", self.verdict(text))
+
+    def test_failed_inventory_never_claims_headroom(self):
+        p = fake_probe()
+        p.compute.list_instances.side_effect = TimeoutError()
+        p.storage.list_volumes.side_effect = TimeoutError()
+        verdict = self.verdict(p.run().text())
+        self.assertIn("무료 스토리지 200 GB 안(Micro+ARM 추가 후) · 확인 불가", verdict)
+        self.assertIn("기존 A1 인스턴스 없음 · 확인 불가", verdict)
+
+    def test_main_exits_nonzero_when_any_read_failed(self):
+        p = fake_probe()
+        p.rm.get_stack.side_effect = TimeoutError()
+        with patch.object(probe, "Probe", return_value=p), \
+                patch.object(retry, "auth_config", return_value=({"tenancy": TENANCY}, None)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(probe.main({}), 1)
+
+    def test_main_without_secrets_prints_no_values(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(probe.main({"OCI_PRIVATE_KEY": "sensitive-marker"}), 1)
+        self.assertIn("AUTH_ERROR", out.getvalue())
+        self.assertNotIn("sensitive-marker", out.getvalue())
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_probe_runs_only_on_request_file_change_with_read_permissions(self):
+        import yaml
+
+        flow = yaml.load((ROOT / ".github/workflows/oci-probe.yml").read_text(),
+                         Loader=yaml.BaseLoader)
+        self.assertEqual(set(flow["on"]), {"push"})
+        self.assertEqual(flow["on"]["push"]["paths"], [".github/oci-probe/request"])
+        self.assertEqual(flow["on"]["push"]["branches"], ["ccr-cbbe6fa3-q0s5xt"])
+        self.assertEqual(flow["permissions"], {"contents": "read"})
+        job = flow["jobs"]["probe"]
+        self.assertEqual(job["timeout-minutes"], "4")
+        run = job["steps"][-1]
+        self.assertEqual(run["run"], "python -I -B scripts/oci_probe.py")
+        self.assertNotIn("TELEGRAM_BOT_TOKEN", run["env"])
+        self.assertNotIn("GH_TOKEN", run["env"])
+
+
+if __name__ == "__main__":
+    unittest.main()
