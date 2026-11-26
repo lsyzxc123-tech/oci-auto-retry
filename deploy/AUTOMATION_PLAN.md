@@ -269,6 +269,29 @@ verify 드라이런(run 45841298496, 커밋 `db12bf0`, 23:41 KST):
 - **plan_sha256 `0a4896a2c9448e36759bda798fb82cdf81e8d6346639959cec92aee301dcdc59`**
 - 실행은 별도 승인 후(요청 파일: `mode=verify`, `plan_sha256=<해시>`).
 
+### Verify 진단 실행 결과(2026-11-27 00:08–00:14 KST, run 45845983290)
+
+해시 `0a4896a2…`로 1회 실행, 결과 **완료**.
+- check **PASS**: 1회 실행, `oci-retryctl` exit 0, 서비스 exit 0, `CHECK_PASSED` 출력, 저널 수집 성공.
+  - Instance Principal 인증 1.6초, 서비스 계정의 메타데이터 인증서 접근 통과
+  - DNS·TCP 443 통과(auth, resourcemanager, iaas)
+  - Stack·인스턴스·볼륨·Job·구성 해시·Subnet 조회 통과(IAM 동작)
+  - 메모리 가용 554 / 952 MB, 서비스 14 MB / 한도 400 MB, OOM 0회
+- security **PASS**: 비인가 계정(nobody)의 메타데이터 접근 차단.
+- status **PASS**: 재시도 타이머 inactive, 활성화 기록 없음.
+- 키 정리 5개 항목 모두 확인. 콘솔 캡처 1개 생성·1개 삭제.
+- 비용: 0.00 SGD(비용 항목 3건), 청구서 0건.
+
+이전 실패의 원인:
+- 성공 직후 서버에서 `InvocationID=`(빈 값), `CollectMode=inactive`를 확인했습니다. 이전 스크립트는 이 상태에서 출력 없이 exit 1로 끝납니다.
+- 따라서 이전 Verify의 15회 무출력 실패는 래퍼 결함으로 봅니다. 다만 그때의 저널 줄을 직접 읽은 것은 아닙니다.
+
+진단 수집에서 드러난 작은 결함(판정에는 영향 없음, 미수정):
+- `PrivateTmp`, `PrivateDevices` 값과 환경 변수의 `<set>`/`<empty>` 표시가 과하게 가려졌습니다.
+- 격리 설정 조회는 `SystemCallFilter` 목록이 길어 앞부분이 잘렸습니다.
+
+자동 재시도는 활성화하지 않았습니다.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
