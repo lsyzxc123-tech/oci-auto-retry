@@ -2,10 +2,20 @@ name: OCI ARM retry
 
 on:
   schedule:
-    # Base slot. The extra slots below run only while OCI_RETRY_FAST is not 'false'.
+    # Base slot: every 60 minutes.
     - cron: '17 * * * *'
+    # Extra slots for the opt-in 20-minute mode. Without OCI_RETRY_FAST == 'true' the job is
+    # skipped before a runner is assigned, which is not billed.
     - cron: '37,57 * * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'check: read-only OCI and state check (never creates a job). apply: same as a scheduled run.'
+        type: choice
+        options:
+          - check
+          - apply
+        default: check
 
 permissions: {}
 
@@ -15,33 +25,60 @@ concurrency:
 
 jobs:
   retry:
-    # A skipped job is not billed, so the fast slots cost nothing when turned off.
     if: >-
-      ${{ vars.OCI_RETRY_ENABLED == 'true' && github.ref == 'refs/heads/main'
+      ${{ github.ref == 'refs/heads/main'
+      && (vars.OCI_RETRY_ENABLED == 'true'
+      || (github.event_name == 'workflow_dispatch' && inputs.mode == 'check'))
       && (github.event_name != 'schedule' || github.event.schedule == '17 * * * *'
-      || vars.OCI_RETRY_FAST != 'false') }}
+      || vars.OCI_RETRY_FAST == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions:
       contents: write
+      actions: read
     outputs:
-      stop: ${{ steps.retry.outputs.stop }}
+      stop: ${{ steps.gate.outputs.stop || steps.retry.outputs.stop }}
+    env:
+      OCI_RETRY_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'apply' }}
+      OCI_RETRY_FAST: ${{ vars.OCI_RETRY_FAST }}
+      MONTHLY_APPROVAL: ${{ vars.OCI_MONTHLY_APPROVAL }}
     steps:
       - name: Record job start for the minute ledger
         run: echo "JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      # Standard library only: charges this run and reads the stop state before any SDK work,
+      # so stopped, over-budget and later-failing runs are all in the ledger.
+      - name: Charge this run and check the stop state
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 -B scripts/oci_retry.py gate
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        id: python
+        if: ${{ steps.gate.outputs.proceed == 'true' }}
         with:
           python-version: '3.12'
-          cache: pip
-          cache-dependency-path: requirements.txt
-      - name: Install pinned OCI SDK
-        run: python -m pip install --disable-pip-version-check --quiet -r requirements.txt
+      - name: Restore the installed OCI SDK
+        if: ${{ steps.gate.outputs.proceed == 'true' }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: .venv
+          key: oci-venv-${{ runner.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}
+      - name: Install pinned OCI SDK only when the cache is missing or broken
+        if: ${{ steps.gate.outputs.proceed == 'true' }}
+        run: |
+          if ! .venv/bin/python -c 'import oci' 2>/dev/null; then
+            rm -rf .venv
+            python -m venv .venv
+            .venv/bin/python -m pip install --disable-pip-version-check --quiet -r requirements.txt
+          fi
       - name: Check OCI and record the result
         id: retry
-        if: ${{ !runner.debug }}
+        if: ${{ steps.gate.outputs.proceed == 'true' && !runner.debug }}
         env:
           GH_TOKEN: ${{ github.token }}
           OCI_USER: ${{ secrets.OCI_USER }}
@@ -51,18 +88,17 @@ jobs:
           OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
           OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
           OCI_TARGET: ${{ vars.OCI_TARGET }}
-          OCI_RETRY_FAST: ${{ vars.OCI_RETRY_FAST }}
-          MONTHLY_APPROVAL: ${{ vars.OCI_MONTHLY_APPROVAL }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           if [[ "${RUNNER_DEBUG:-0}" == 1 ]]; then
             exit 1
           fi
-          python -B scripts/oci_retry.py
+          .venv/bin/python -B scripts/oci_retry.py run
 
   # Once the server is confirmed, or a recorded stop needs an operator, stop the schedule so
-  # further runs do not spend Actions minutes. Only this job holds actions: write.
+  # further runs do not spend Actions minutes. Only this job holds actions: write. If the call
+  # fails, the stop recorded in state still blocks OCI work and the next run alerts.
   stop-schedule:
     needs: retry
     if: ${{ always() && needs.retry.outputs.stop == 'true' }}

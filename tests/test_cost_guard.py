@@ -75,7 +75,7 @@ class SettlementTests(unittest.TestCase):
         return state
 
     def test_measured_runs_release_unused_reservation(self):
-        for elapsed, billed in ((5, 1), (30, 1), (31, 2), (100, 3), (170, 3)):
+        for elapsed, billed in ((5, 1), (40, 1), (41, 2), (100, 2), (101, 3), (170, 3)):
             state = self.reserved()
             settle(state, "1000", 1000 + elapsed, False)
             self.assertEqual(state["usage"]["minutes"], 10 + billed, elapsed)
