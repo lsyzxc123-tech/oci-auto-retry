@@ -4,8 +4,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from cost_guard import (approvals, oci_headroom, reminder_due, reserve, select_approval,
-                        settle)
+from cost_guard import (approvals, carry_over, charge, oci_headroom, reminder_due, reserve,
+                        roll, script_budgets, select_approval, settle, unrecorded)
 
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 APPROVAL = {"month": "2026-12", "github_minutes": 2000, "github_stop_usage": True,
@@ -90,3 +90,49 @@ class SettlementTests(unittest.TestCase):
         state = self.reserved()
         settle(state, "1000", 1010, True)
         self.assertEqual(state["usage"]["minutes"], 12)
+
+
+class BudgetTests(unittest.TestCase):
+    def test_wait_budget_targets_one_minute_and_work_two(self):
+        self.assertEqual(script_budgets("1000", 1010), (25, 85))
+        self.assertEqual(script_budgets("1000", 1025), (10, 70))
+        # Too late for the first minute: both budgets move to the two-minute target.
+        self.assertEqual(script_budgets("1000", 1030), (65, 65))
+        self.assertEqual(script_budgets("1000", 1090), (0, 0))
+        self.assertEqual(script_budgets(None, 1000), (25, 75))
+
+    def test_blocked_run_charge_includes_stop_job(self):
+        state = {"usage": {"month": "2026-12", "minutes": 0}}
+        self.assertEqual(charge(state, "1000", 1010, True), 2)
+        self.assertEqual(charge(state, None, 1010, False), 3)
+        self.assertEqual(state["usage"]["minutes"], 5)
+
+
+class MonthBoundaryTests(unittest.TestCase):
+    def test_run_crossing_midnight_is_carried_into_next_month(self):
+        state = {"usage": {"month": "2026-11", "minutes": 100, "runs": ["1.1"]}}
+        carry_over(state, NOW, 2)
+        self.assertEqual(state["usage"]["carry"], {"month": "2026-12", "minutes": 2})
+        ledger = roll(state, NOW)
+        self.assertEqual((ledger["month"], ledger["minutes"], ledger["runs"]),
+                         ("2026-12", 2, ["1.1"]))
+
+    def test_same_month_end_carries_nothing(self):
+        state = {"usage": {"month": "2026-12", "minutes": 1}}
+        carry_over(state, NOW, 2)
+        self.assertNotIn("carry", state["usage"])
+
+
+class ReconcileTests(unittest.TestCase):
+    def test_only_completed_unseen_runs_are_charged(self):
+        ledger = {"month": "2026-12", "minutes": 0, "runs": ["5.1"]}
+        runs = [{"id": 5, "run_attempt": 1, "status": "completed", "conclusion": "success"},
+                {"id": 6, "run_attempt": 1, "status": "completed", "conclusion": "skipped"},
+                {"id": 7, "run_attempt": 2, "status": "completed", "conclusion": "timed_out"},
+                {"id": 8, "run_attempt": 1, "status": "queued", "conclusion": None},
+                {"id": 9, "run_attempt": 1, "status": "completed", "conclusion": "failure"}]
+        self.assertEqual(unrecorded(ledger, runs, "9.1"), ["7.2"])
+        self.assertEqual(ledger["minutes"], 3)
+        self.assertEqual(unrecorded(ledger, runs, "10.1"), ["9.1"])
+        self.assertEqual(unrecorded(ledger, runs, "10.1"), [])
+        self.assertEqual(ledger["minutes"], 6)
