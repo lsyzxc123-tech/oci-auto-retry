@@ -91,6 +91,50 @@
 | 접속 수단 상실 | 서버 정상 | 관리자가 `UpdateInstance`로 `oci-retry-ssh-keys`에 공개 키를 넣으면 5분 안에 접속 가능. 비우면 회수 |
 | Micro 복구 불가 | ARM 목표와 Stack은 영향 없음 | 종료와 재배포(별도 승인). 재시도를 켜기 전이라 잃을 대기 요청이 없습니다 |
 
+## 단계 B-1 결과: 배포 기능 완성(2026-11-26)
+
+- **SSH 호스트 키 검증**: Micro가 부팅 시와 30분마다 SSH 호스트 공개 키를 직렬 콘솔에 출력합니다(`oci-retry-hostkeys`). 배포는 인증된 OCI 콘솔 기록 API(`CaptureConsoleHistory`, 우리 인스턴스만 허용)로 이 키를 읽어 전용 `known_hosts`에 고정하고, `StrictHostKeyChecking=yes`로만 접속합니다. 키가 없으면 접속하지 않고 중단합니다(최대 약 25분 대기).
+- **일회용 키**: 실행마다 러너에서 ed25519 키를 만듭니다.
+  - 새 생성 시에는 `ssh_authorized_keys`로, 재개 시에는 복구 메타데이터 키로 넣습니다.
+  - 끝나면 서버에서 지우고, 재개 경로였으면 메타데이터도 비운 뒤 keysync를 즉시 실행합니다.
+  - 같은 키로 재접속이 거부되는지 확인합니다. 단계가 실패해도 회수는 실행합니다.
+- **설치 순서**: cloud-init 완료 대기 → 승인 코드 전송과 Micro에서의 sha256 대조 → `install.sh` → `target.json`·`env` 기록 → 2026-11 승인 기록(같은 실행에서 다시 측정한 값) → 설정 검증 → 재시도 타이머 꺼짐·활성화 기록 없음 확인 → Dynamic Group·Policy → `oci-retryctl check` 통과까지 재시도(최대 15분) → `security`·`status` → 키 회수 → 비용 재확인.
+- **승인 해시 범위**: 배포에 영향을 주는 파일 19개 전부의 sha256이 계획 해시에 들어갑니다.
+  - Micro에 보내는 코드: Python 4개, `requirements.txt`, `install.sh`, `oci-retryctl`, `env.example`, `README.md`
+  - systemd 단위 5개, `cloud-init.yaml`
+  - 배포 코드: `oci_deploy.py`, `deploy_remote.py`, `oci_probe.py`
+  - 배포 Workflow
+  - 그 밖에 IAM 문장, `OCI_TARGET`, 이미지·Subnet·AD, Micro 사양도 들어갑니다.
+  - 파일 하나만 바뀌어도 해시가 바뀌는지 테스트로 확인했습니다.
+- **Micro 최대 1대**: 이 배포의 것이 아닌 E2.1.Micro가 있으면 중단합니다.
+- **PR #2 검증기 수정**: 공급자 주소·계산 필드 처리를 PR #2 브랜치에 같은 코드로 반영하고(`d17fa8c`), 이 브랜치에 병합했습니다.
+- **GitHub Actions 고정 버전**: Node 24로 올렸습니다(커밋 SHA 고정, 입력 호환 확인).
+  - checkout v7.0.1 `3d3c42e…`
+  - setup-python v7.1.0 `6d4fd22…`
+  - cache v6.1.0 `55cc834…`
+
+### 최종 드라이런(2026-11-26 10:28 UTC, 커밋 `419d0c1`)
+
+- 결과: **진행 가능 · 유료 리소스 없음 · 기존 VCN·Subnet·Stack 변경 없음**. 확인 실패는 0건입니다.
+- Node 24 버전 checkout·setup-python이 실제 러너에서 정상 동작했고, Node 20 경고가 사라졌습니다.
+- **새 승인 대상 해시: `plan_sha256 = b48e2f32c7221448512afd31f4a53816e7ae5ea4fb6ce1a30950bc2b08508af2`**
+- 이전 승인 해시 `1590559d…c2bd0`와 다른 이유는 이번 단계의 코드 변경입니다. 실제 배포 조건(Micro 사양, Subnet, 이미지, ARM 목표, Policy 문장)은 같습니다.
+  - 해시 범위를 배포 파일 19개로 넓혔습니다.
+  - cloud-init에 호스트 키 출력 단위를 추가했습니다(user-data 8,676 → 10,508 bytes).
+  - Step B 코드(`oci_deploy.py`, `deploy_remote.py`)와 Workflow를 바꿨습니다.
+  - 공통 검증기를 PR #2와 병합했고, README 보안 절을 고쳤습니다.
+  - 요청에 `env`·`approve_month`를 넣고 Telegram 여부는 뺐습니다(배포와 분리).
+
+### Telegram 등록 안내(배포와 분리)
+
+배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
+
+1. Telegram 앱에서 `@BotFather`에게 `/newbot`을 보내고 안내대로 이름을 정합니다. `123456789:AA…` 형식의 **토큰**을 받습니다.
+2. 만든 봇과의 대화창을 열어 아무 메시지나 보냅니다(봇은 먼저 말을 건 사용자에게만 보낼 수 있습니다).
+3. 모바일 Chrome에서 `https://api.telegram.org/bot<토큰>/getUpdates`를 열어 `"chat":{"id":` 뒤의 숫자(**Chat ID**)를 확인합니다. 주소에 토큰이 들어가므로 이 화면이나 주소를 공유하지 마세요.
+4. 저장소 **Settings → Secrets and variables → Actions → Secrets → New repository secret**에서 `TELEGRAM_BOT_TOKEN`과 `TELEGRAM_CHAT_ID`를 만듭니다. 채팅에는 붙여 넣지 마세요.
+5. 등록을 알려주시면 별도 승인을 받아 Micro에 반영합니다(일회용 키·복구 메타데이터 경로 재사용). 이어서 `oci-retryctl heartbeat`로 시험 메시지를 보내고, 받았는지 확인받은 뒤에만 재시도 활성화를 제안합니다.
+
 ## 실행 계획(승인 대기)
 
 ### 단계 A. 배포 도구 구현과 드라이런(쓰기 없음)
