@@ -1,2 +1,3 @@
-mode=inspect
-approved=2026-11-27 KST read-only inspection: OCI-side rules for port 111, cost, state
+mode=dry-run
+plan=telegram-test
+approved=2026-11-27 KST read-only dry-run for the telegram-test plan hash
