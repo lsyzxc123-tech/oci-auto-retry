@@ -1,0 +1,778 @@
+"""AMD Micro deployment: read-only dry-run (Step A) and the guarded deployment steps (Step B).
+
+dry-run   Runs every pre-check with the read-only guard (GET/HEAD and the usage query only),
+          derives the exact requests Step B would send, and prints them with OCIDs masked
+          together with a plan hash. Any unclear or paid outcome stops with a reason.
+apply     Step B. Refused unless OCI_DEPLOY_STEP=B and OCI_DEPLOY_APPROVED_PLAN equals the plan
+          hash recomputed in the same run. Writes pass only through an allowlist that checks
+          each request body against the approved plan: one LaunchInstance, the custom SSH-key
+          metadata update, one dynamic group and one policy. Nothing is ever deleted.
+
+Existing VCNs, subnets and the Stack are only read. The Micro is placed in the subnet recorded
+in the Stack's Terraform state.
+"""
+
+import base64
+import copy
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import time
+from datetime import timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import oci_retry as core  # noqa: E402
+from oci_probe import (ReadOnlyViolation, guard_active, install_guard, mask,  # noqa: E402
+                       pages)
+
+ROOT = Path(__file__).resolve().parents[1]
+MICRO_NAME = "oci-retry-micro"
+MICRO_SHAPE = "VM.Standard.E2.1.Micro"
+MICRO_BOOT_GB = 50
+MICRO_VPUS = 10
+ARM_BOOT_GB = 100
+FREE_STORAGE_GB = 200
+TAGS = {"managed-by": "oci-auto-retry", "oci-retry-role": "micro"}
+DG_NAME = "oci-retry-micro"
+POLICY_NAME = "oci-retry-micro"
+KEY_METADATA = "oci-retry-ssh-keys"
+IMAGE_RE = re.compile(r"Canonical-Ubuntu-24\.04-Minimal-\d{4}\.\d{2}\.\d{2}-\d+")
+DG_SCHEMA = "urn:ietf:params:scim:schemas:oracle:idcs:DynamicResourceGroup"
+ONE_TIME_KEY = "<ONE_TIME_PUBLIC_KEY>"
+MICRO_ID = "<MICRO_INSTANCE_OCID>"
+USER_DATA_LIMIT = 32000
+# install.sh ships exactly these files; the release id below matches its content hash.
+APP_FILES = ("scripts/oci_retry.py", "scripts/cost_guard.py", "scripts/local_state.py",
+             "scripts/micro_retry.py", "requirements.txt", "deploy/README.md",
+             "deploy/oci-retryctl")
+
+
+class Stop(Exception):
+    """A pre-check failed or was unclear; nothing may be created."""
+
+
+def policy_statements(stack_id):
+    dg = f"Allow dynamic-group {DG_NAME} to"
+    return [
+        f"{dg} inspect tenancies in tenancy",
+        f"{dg} inspect compartments in tenancy",
+        f"{dg} read instance-family in tenancy",
+        f"{dg} read volume-family in tenancy",
+        f"{dg} read virtual-network-family in tenancy",
+        f"{dg} read orm-jobs in tenancy",
+        f"{dg} use orm-stacks in tenancy",
+        f"{dg} manage orm-jobs in tenancy where all {{target.stack.id = '{stack_id}', "
+        "any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}}",
+        f"{dg} manage instances in tenancy where any {{request.permission = 'INSTANCE_CREATE', "
+        "request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}",
+        f"{dg} use vnics in tenancy where any {{request.permission = 'VNIC_CREATE', "
+        "request.permission = 'VNIC_ATTACH', request.permission = 'VNIC_READ'}",
+        f"{dg} use subnets in tenancy where any {{request.permission = 'SUBNET_ATTACH', "
+        "request.permission = 'SUBNET_READ'}",
+    ]
+
+
+def release_id():
+    """Same value as install.sh: sha256 over `sha256sum` lines of the shipped files."""
+    lines = "".join(f"{hashlib.sha256((ROOT / name).read_bytes()).hexdigest()}  {name}\n"
+                    for name in APP_FILES)
+    return hashlib.sha256(lines.encode()).hexdigest()[:12]
+
+
+def user_data():
+    raw = (ROOT / "deploy/cloud-init.yaml").read_bytes()
+    return base64.b64encode(raw).decode()
+
+
+def plan_hash(requests):
+    return hashlib.sha256(json.dumps(requests, sort_keys=True).encode()).hexdigest()
+
+
+def masked(value):
+    if isinstance(value, dict):
+        return {key: ("<base64 %d bytes, sha256 %s>" % (len(item), hashlib.sha256(
+            item.encode()).hexdigest()[:16]) if key == "user_data" else masked(item))
+            for key, item in value.items()}
+    if isinstance(value, list):
+        return [masked(item) for item in value]
+    if isinstance(value, str):
+        return re.sub(r"ocid1\.[a-z0-9]+\.oc1\.[a-z0-9-]*\.[a-z0-9]+",
+                      lambda match: mask(match.group(0)), value)
+    return value
+
+
+def state_resources(state):
+    """Managed resources of a Terraform v4 state as {type: [(address, attributes)]}."""
+    if state.get("version") != 4:
+        raise Stop("Terraform 상태 형식(version 4)이 아닙니다")
+    found = {}
+    for resource in state.get("resources", []):
+        if resource.get("mode") != "managed":
+            continue
+        address = ".".join(part for part in (resource.get("module"), resource["type"],
+                                              resource["name"]) if part)
+        for item in resource.get("instances", []):
+            if item.get("deposed"):
+                continue
+            found.setdefault(resource["type"], []).append((address, item.get("attributes", {})))
+    return found
+
+
+def target_from_plan(plan, config_digest):
+    """OCI_TARGET derived from the Stack's own saved Plan; validate_plan must then accept it."""
+    creates = [rc for rc in plan.get("resource_changes", [])
+               if rc.get("change", {}).get("actions") == ["create"]
+               and rc.get("type") == "oci_core_instance"]
+    if len(creates) != 1:
+        raise Stop("저장된 Plan에 생성할 인스턴스가 정확히 1개가 아닙니다")
+    after = creates[0]["change"]["after"]
+    ssh = (after.get("metadata") or {}).get("ssh_authorized_keys", "")
+    try:
+        target = {"name": after["display_name"], "address": creates[0]["address"],
+                  "compartment": after["compartment_id"], "ad": after["availability_domain"],
+                  "subnet": after["create_vnic_details"][0]["subnet_id"],
+                  "image": after["source_details"][0]["source_id"],
+                  "config_sha256": config_digest,
+                  "ssh_sha256": hashlib.sha256(ssh.strip().encode()).hexdigest()}
+    except (KeyError, IndexError, TypeError):
+        raise Stop("저장된 Plan에서 대상 값을 읽을 수 없습니다") from None
+    if not ssh.strip():
+        raise Stop("저장된 Plan에 SSH 공개 키가 없습니다")
+    try:
+        core.validate_target(target)
+        core.validate_plan(plan, target)
+    except core.Halt:
+        raise Stop("ARM 목표가 2 OCPU / 12 GB / 100 GB 검증을 통과하지 못했습니다") from None
+    return target
+
+
+class Deploy:
+    def __init__(self, oci, config, signer, env, now):
+        self.oci, self.env, self.now = oci, env, now
+        self.config, self.tenancy = config, config["tenancy"]
+        self.options = {"signer": signer, "timeout": (5, 30),
+                        "retry_strategy": oci.retry.NoneRetryStrategy()}
+        o = self.options
+        self.identity = oci.identity.IdentityClient(config, **o)
+        self.compute = oci.core.ComputeClient(config, **o)
+        self.storage = oci.core.BlockstorageClient(config, **o)
+        self.network = oci.core.VirtualNetworkClient(config, **o)
+        self.limits = oci.limits.LimitsClient(config, **o)
+        self.rm = oci.resource_manager.ResourceManagerClient(config, **o)
+        self.usage = oci.usage_api.UsageapiClient(config, **o)
+        self.orgs = oci.tenant_manager_control_plane.SubscriptionClient(config, **o)
+        self.osp = oci.osp_gateway.SubscriptionServiceClient(config, **o)
+        self.stack_id = env.get("OCI_STACK_ID", "")
+        self.lines, self.stops, self.facts = [], [], {}
+
+    # ------------------------------------------------------------------ report helpers
+
+    def section(self, title):
+        self.lines.append(f"\n### {title}")
+
+    def row(self, name, value):
+        self.lines.append(f"- {name} · {value}")
+
+    def stop(self, reason):
+        self.stops.append(reason)
+        self.lines.append(f"- **중단 사유** · {reason}")
+
+    def read(self, name, action):
+        """A failed read is never treated as a pass: it stops the deployment."""
+        try:
+            return action()
+        except ReadOnlyViolation:
+            self.stop(f"{name} · READ_ONLY_GUARD")
+        except Stop as error:
+            self.stop(f"{name} · {error}")
+        except Exception as error:
+            self.stop(f"{name} · 조회 실패 {core.api_status(error)}")
+        return None
+
+    # ------------------------------------------------------------------ checks
+
+    def switch_mode(self):
+        self.section("운영 전환")
+        enabled = self.env.get("OCI_RETRY_ENABLED", "")
+        self.row("GitHub OCI_RETRY_ENABLED", enabled or "없음")
+        if enabled == "true":
+            self.stop("GitHub 자동 재시도가 켜져 있습니다(동시 Apply 위험)")
+
+    def account(self):
+        """Account type from both billing views; unknown is a stop, never an assumption."""
+        self.section("계정 유형·Always Free 적용")
+        kinds = set()
+        osp = self.read("OSP 구독", lambda: list(pages(
+            self.osp.list_subscriptions, core.REGION, self.tenancy)))
+        for item in osp or []:
+            self.row("OSP 구독", f"plan_type {item.plan_type} · upgrade_state {item.upgrade_state} · "
+                                 f"account_type {item.account_type}")
+            if item.plan_type == "FREE_TIER" and item.upgrade_state in (None, "PROMO"):
+                kinds.add("FREE")
+            elif item.plan_type == "PAYG" or item.upgrade_state == "UPGRADED":
+                kinds.add("PAYG")
+        orgs = self.read("조직 구독", lambda: list(pages(
+            self.orgs.list_subscriptions, compartment_id=self.tenancy)))
+        active_promo = False
+        for item in orgs or []:
+            promotions = getattr(item, "promotion", None) or []
+            words = f"{getattr(item, 'payment_model', '')} {getattr(item, 'subscription_tier', '')}"
+            if "PAYG" in words.upper() or "PAY_AS_YOU_GO" in words.upper():
+                kinds.add("PAYG")
+            elif "FREE" in words.upper():
+                kinds.add("FREE")
+            self.row(f"조직 구독 {mask(item.id)}",
+                     f"payment_model {getattr(item, 'payment_model', None)} · "
+                     f"tier {getattr(item, 'subscription_tier', None)} · "
+                     f"state {getattr(item, 'lifecycle_state', None)}")
+            for promo in promotions:
+                expired = getattr(promo, "time_expired", None)
+                self.row("체험 크레딧(프로모션)", f"{promo.status} · 만료 "
+                                           f"{core.time_pair(expired) if expired else '?'}")
+                if promo.status in ("ACTIVE", "INITIALIZED") and (
+                        expired is None or expired > self.now):
+                    active_promo = True
+        if osp is None and orgs is None:
+            return
+        if not kinds:
+            self.stop("구독 정보로 계정 유형을 판정할 수 없습니다")
+            return
+        if len(kinds) > 1:
+            self.stop("두 결제 화면의 계정 유형이 서로 다릅니다")
+            return
+        kind = kinds.pop()
+        label = {"FREE": "Free Tier", "PAYG": "Pay As You Go(유료 전환)"}[kind]
+        self.facts["account"] = kind
+        self.facts["trial_active"] = active_promo
+        self.row("판정", f"{label}{' · 체험 크레딧 사용 가능 기간' if active_promo else ''}")
+        self.row("Always Free", "모든 테넌시에 적용(문서). Micro·A1·블록 스토리지 한도 안이면 과금 없음")
+        if kind == "PAYG":
+            self.row("주의", "Always Free 한도를 넘는 사용은 즉시 과금됩니다. 아래 한도 검사를 통과해야만 진행합니다")
+        if active_promo:
+            self.row("체험 크레딧", "이 배포는 Always Free Shape·용량만 만들므로 크레딧에 의존하지 않습니다")
+
+    def billing(self):
+        self.section("이번 달 사용량·비용(UTC 월)")
+        models = self.oci.usage_api.models
+        start = self.now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        end = (self.now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+        def query(kind):
+            details = models.RequestSummarizedUsagesDetails(
+                tenant_id=self.tenancy, time_usage_started=start, time_usage_ended=end,
+                granularity="MONTHLY", query_type=kind, group_by=["skuName", "unit"],
+                is_aggregate_by_time=True)
+            return self.usage.request_summarized_usages(details).data.items or []
+
+        costs = self.read("비용", lambda: query("COST"))
+        usage = self.read("사용량", lambda: query("USAGE"))
+        if costs is None or usage is None:
+            return
+        total = sum(float(item.computed_amount or 0) for item in costs)
+        paid = sorted({item.sku_name for item in costs if float(item.computed_amount or 0) > 0})
+        self.row("청구 예정 금액", f"{total:.2f}")
+        self.row("금액이 발생한 SKU", ", ".join(paid) or "없음")
+        if total != 0 or paid:
+            self.stop("이번 달 비용이 0이 아닙니다")
+        hours = {"cpu": 0.0, "gb": 0.0}
+        for item in usage:
+            if "Ampere A1" not in str(item.sku_name):
+                continue
+            unit = str(item.unit or "").lower()
+            hours["gb" if "gb" in unit or "memory" in str(item.sku_name).lower() else "cpu"] += \
+                float(item.computed_quantity or 0)
+        self.facts["a1_hours"] = {key: math.ceil(value) for key, value in hours.items()}
+        self.row("A1 사용(월별 승인 값)", f"OCPU {self.facts['a1_hours']['cpu']}시간 · "
+                                       f"GB {self.facts['a1_hours']['gb']}시간")
+
+    def domains(self):
+        domains = list(pages(self.identity.list_availability_domains, self.tenancy))
+        if len(domains) != 1 or not domains[0].name.endswith(":AP-OSAKA-1-AD-1"):
+            raise Stop("오사카 AD-1을 확인할 수 없습니다")
+        return domains[0].name
+
+    def inventory(self):
+        self.section("한도·기존 리소스")
+        ad = self.read("가용성 도메인", self.domains)
+        if ad is None:
+            return
+        self.facts["ad"] = ad
+        others = self.read("구획", lambda: [c for c in pages(
+            self.identity.list_compartments, self.tenancy, compartment_id_in_subtree=True,
+            access_level="ANY") if c.lifecycle_state != "DELETED"])
+        if others is None:
+            return
+        if others:
+            self.stop("루트 외 구획이 있어 인벤토리 범위를 다시 설계해야 합니다")
+            return
+        limit = self.read("Micro 한도", lambda: self.limits.get_resource_availability(
+            "compute", "vm-standard-e2-1-micro-count", self.tenancy, availability_domain=ad).data)
+        instances = self.read("인스턴스 목록", lambda: [
+            i for i in pages(self.compute.list_instances, self.tenancy)
+            if i.lifecycle_state != "TERMINATED"])
+        if limit is None or instances is None:
+            return
+        ours = [i for i in instances if i.display_name == MICRO_NAME]
+        micros = [i for i in instances if i.shape == MICRO_SHAPE]
+        a1 = [i for i in instances if i.shape == core.SHAPE]
+        self.row("Micro 한도", f"사용 {limit.used} · 가용 {limit.available}")
+        self.row("기존 인스턴스", f"{len(instances)}개(Micro {len(micros)}, A1 {len(a1)})")
+        self.row(f"이름 {MICRO_NAME}", f"{len(ours)}개")
+        self.facts["existing_micro"] = ours
+        if len(ours) > 1:
+            self.stop(f"{MICRO_NAME}가 2개 이상입니다")
+        elif ours and (ours[0].shape != MICRO_SHAPE or (ours[0].freeform_tags or {}) != TAGS):
+            self.stop(f"같은 이름의 다른 인스턴스가 있습니다({ours[0].shape})")
+        elif not ours and limit.available < 1:
+            self.stop("Micro 한도 여유가 없습니다")
+        if a1:
+            self.stop("A1 인스턴스가 이미 있어 ARM 목표의 무료 한도를 보장할 수 없습니다")
+        boot = block = 0
+        for volume in self.read("부트 볼륨", lambda: list(pages(
+                self.storage.list_boot_volumes, availability_domain=ad,
+                compartment_id=self.tenancy))) or []:
+            if volume.lifecycle_state != "TERMINATED":
+                boot += volume.size_in_gbs
+        for volume in self.read("블록 볼륨", lambda: list(pages(
+                self.storage.list_volumes, compartment_id=self.tenancy))) or []:
+            if volume.lifecycle_state != "TERMINATED":
+                block += volume.size_in_gbs
+        planned = boot + block + (0 if ours else MICRO_BOOT_GB) + ARM_BOOT_GB
+        self.row("스토리지", f"현재 {boot + block} GB → Micro {MICRO_BOOT_GB} GB"
+                          f"{'(이미 있음)' if ours else ''} + ARM {ARM_BOOT_GB} GB = "
+                          f"{planned} / {FREE_STORAGE_GB} GB")
+        if planned > FREE_STORAGE_GB:
+            self.stop("Always Free 블록 스토리지 200 GB를 넘습니다")
+
+    def image(self):
+        self.section("Micro 이미지")
+        images = self.read("이미지 목록", lambda: self.compute.list_images(
+            self.tenancy, operating_system="Canonical Ubuntu",
+            operating_system_version="24.04 Minimal", shape=MICRO_SHAPE,
+            sort_by="TIMECREATED", sort_order="DESC", limit=10).data)
+        if images is None:
+            return
+        chosen = next((i for i in images if IMAGE_RE.fullmatch(i.display_name)
+                       and i.lifecycle_state == "AVAILABLE" and i.compartment_id is None), None)
+        if chosen is None:
+            self.stop("Always Free 대상 Ubuntu 24.04 Minimal x86_64 플랫폼 이미지가 없습니다")
+            return
+        self.facts["image_id"] = chosen.id
+        self.row("선택", f"{chosen.display_name} ({mask(chosen.id)})")
+
+    def stack_network(self):
+        """The subnet, VCN, gateway and route table recorded in the Stack's Terraform state."""
+        self.section("Stack Terraform 상태(기준 네트워크)")
+        before = len(self.stops)
+        stack = self.read("Stack", lambda: self.rm.get_stack(self.stack_id).data)
+        if stack is None:
+            return
+        if stack.display_name != core.STACK or stack.lifecycle_state != "ACTIVE":
+            self.stop("Stack 이름 또는 상태가 다릅니다")
+            return
+        raw = self.read("Terraform 상태", lambda: core.read_payload(
+            self.rm.get_stack_tf_state(self.stack_id)))
+        if raw is None:
+            return
+        found = self.read("상태 해석", lambda: state_resources(json.loads(raw)))
+        if found is None:
+            return
+        for kind in sorted(core.NETWORK_TYPES):
+            items = found.get(kind, [])
+            self.row(kind, ", ".join(f"{address} ({mask(attrs.get('id'))})"
+                                     for address, attrs in items) or "없음")
+            if len(items) != 1:
+                self.stop(f"{kind}가 상태에 정확히 1개가 아닙니다")
+        if found.get("oci_core_instance"):
+            self.stop("Stack 상태에 인스턴스가 이미 있습니다")
+        if len(self.stops) != before:
+            return
+        subnet_attrs = found["oci_core_subnet"][0][1]
+        vcn_id = found["oci_core_vcn"][0][1].get("id")
+        gateway_id = found["oci_core_internet_gateway"][0][1].get("id")
+        subnet = self.read("Subnet", lambda: self.network.get_subnet(subnet_attrs["id"]).data)
+        if subnet is None:
+            return
+        table = self.read("Route Table", lambda: self.network.get_route_table(
+            subnet.route_table_id).data)
+        routed = any(rule.network_entity_id == gateway_id and rule.destination == "0.0.0.0/0"
+                     for rule in (table.route_rules if table else []))
+        self.row("Micro 배치 Subnet", f"{subnet.display_name} ({mask(subnet.id)}) · "
+                                    f"{subnet.cidr_block} · VCN {mask(subnet.vcn_id)}")
+        checks = [(subnet.lifecycle_state == "AVAILABLE", "Subnet이 AVAILABLE이 아닙니다"),
+                  (subnet.vcn_id == vcn_id, "Subnet이 상태의 VCN에 속하지 않습니다"),
+                  (subnet.prohibit_public_ip_on_vnic is False, "공개 Subnet이 아닙니다"),
+                  (routed, "상태의 Internet Gateway로 가는 기본 경로가 없습니다")]
+        for ok, reason in checks:
+            if not ok:
+                self.stop(reason)
+        self.row("공인 IP·인터넷 경로", "확인" if all(ok for ok, _ in checks) else "실패")
+        self.facts["subnet_id"] = subnet.id
+
+    def arm_target(self):
+        """The ARM target from the Stack's latest successful Plan, checked by validate_plan."""
+        self.section("ARM 목표(저장된 Plan 기준)")
+        jobs = self.read("Stack Job", lambda: list(pages(
+            self.rm.list_jobs, stack_id=self.stack_id, sort_by="TIMECREATED", sort_order="DESC")))
+        if jobs is None:
+            return
+        active = [j for j in jobs if j.lifecycle_state in core.ACTIVE]
+        if active:
+            self.stop("진행 중인 Stack Job이 있습니다")
+        plan_job = next((j for j in jobs if j.operation == "PLAN"
+                         and j.lifecycle_state == "SUCCEEDED"), None)
+        if plan_job is None:
+            self.stop("성공한 Plan Job이 없습니다")
+            return
+        stack_zip = self.read("Stack 구성", lambda: core.read_payload(
+            self.rm.get_stack_tf_config(self.stack_id)))
+        job_zip = self.read("Plan 구성", lambda: core.read_payload(
+            self.rm.get_job_tf_config(plan_job.id)))
+        plan = self.read("Plan JSON", lambda: json.loads(core.read_payload(
+            self.rm.get_job_tf_plan(plan_job.id, tf_plan_format="JSON"))))
+        if None in (stack_zip, job_zip, plan):
+            return
+        digest = core.archived_digest(stack_zip)
+        if core.archived_digest(job_zip) != digest:
+            self.stop("최근 Plan 이후 Stack 구성이 바뀌었습니다")
+            return
+        target = self.read("목표 검증", lambda: target_from_plan(plan, digest))
+        if target is None:
+            return
+        if "subnet_id" in self.facts and target["subnet"] != self.facts["subnet_id"]:
+            self.stop("Plan의 Subnet이 Terraform 상태의 Subnet과 다릅니다")
+        self.facts["target"] = target
+        self.row("Plan Job", f"{core.time_pair(plan_job.time_created)} · {mask(plan_job.id)}")
+        self.row("검증", "생성 1건(oci_core_instance)만, 2 OCPU / 12 GB / 100 GB, 네트워크 변경 없음")
+        self.row("OCI_TARGET 초안", json.dumps(masked(target), ensure_ascii=False))
+        failed = next((j for j in jobs if j.operation == "APPLY"
+                       and j.lifecycle_state == "FAILED"), None)
+        if failed is not None:
+            reason = self.read("실패한 Apply 로그", lambda: core.job_failure(core.read_payload(
+                self.rm.get_job_logs_content(failed.id)).decode("utf-8", errors="replace")))
+            self.row("최근 실패한 Apply", f"{core.time_pair(failed.time_created)} · {reason}")
+
+    def identity_names(self):
+        self.section("IAM 이름 충돌")
+        policies = self.read("Policy", lambda: [p for p in pages(
+            self.identity.list_policies, self.tenancy) if p.name == POLICY_NAME])
+        domains = self.read("Identity Domain", lambda: [d for d in pages(
+            self.identity.list_domains, self.tenancy) if d.display_name == "Default"])
+        if not domains:
+            self.stop("Default Identity Domain을 찾을 수 없습니다")
+            return
+        self.facts["domain_url"] = domains[0].url
+        client = self.oci.identity_domains.IdentityDomainsClient(
+            self.config, service_endpoint=domains[0].url, **self.options)
+        groups = self.read("Dynamic Group", lambda: [
+            g for g in client.list_dynamic_resource_groups(
+                filter=f'displayName eq "{DG_NAME}"',
+                attributes="displayName,matchingRule").data.resources or []])
+        if policies is None or groups is None:
+            return
+        self.facts["existing_policy"], self.facts["existing_group"] = policies, groups
+        self.row(f"Policy {POLICY_NAME}", "있음(내용 비교 후 재사용)" if policies else "없음")
+        self.row(f"Dynamic Group {DG_NAME}", "있음(규칙 비교 후 재사용)" if groups else "없음")
+        if policies and policies[0].statements != policy_statements(self.stack_id):
+            self.stop("같은 이름의 Policy 내용이 계획과 다릅니다")
+        micro = self.facts.get("existing_micro") or []
+        if groups and (not micro or groups[0].matching_rule
+                       != f"ALL {{instance.id = '{micro[0].id}'}}"):
+            self.stop("같은 이름의 Dynamic Group 규칙이 계획과 다릅니다")
+
+    def telegram(self):
+        self.section("알림·설정 입력")
+        token = bool(self.env.get("TELEGRAM_BOT_TOKEN"))
+        chat = bool(self.env.get("TELEGRAM_CHAT_ID"))
+        self.row("Telegram Secret", f"토큰 {'있음' if token else '없음'} · 채팅 ID {'있음' if chat else '없음'}")
+        self.facts["telegram"] = token and chat
+
+    # ------------------------------------------------------------------ plan
+
+    def requests(self):
+        f = self.facts
+        size = len(user_data())
+        if size > USER_DATA_LIMIT:
+            raise Stop(f"cloud-init이 user-data 한도를 넘습니다({size} bytes)")
+        return {
+            "launch_instance": {
+                "availability_domain": f["ad"], "compartment_id": self.tenancy,
+                "display_name": MICRO_NAME, "shape": MICRO_SHAPE,
+                "source_details": {"source_type": "image", "image_id": f["image_id"],
+                                   "boot_volume_size_in_gbs": MICRO_BOOT_GB,
+                                   "boot_volume_vpus_per_gb": MICRO_VPUS},
+                "create_vnic_details": {"subnet_id": f["subnet_id"], "assign_public_ip": True,
+                                        "display_name": MICRO_NAME},
+                "metadata": {"ssh_authorized_keys": ONE_TIME_KEY, "user_data": user_data()},
+                "instance_options": {"are_legacy_imds_endpoints_disabled": True},
+                "freeform_tags": TAGS,
+            },
+            "dynamic_group": {"display_name": DG_NAME, "schemas": [DG_SCHEMA],
+                              "description": "AMD Micro runner for oci-auto-retry",
+                              "matching_rule": f"ALL {{instance.id = '{MICRO_ID}'}}"},
+            "policy": {"compartment_id": self.tenancy, "name": POLICY_NAME,
+                       "description": "AMD Micro runner for oci-auto-retry (no delete rights)",
+                       "statements": policy_statements(self.stack_id)},
+            "micro_config": {"target": f["target"], "release": release_id(),
+                             "telegram": f["telegram"]},
+        }
+
+    def gather(self):
+        for check in (self.switch_mode, self.account, self.billing, self.inventory, self.image,
+                      self.stack_network, self.arm_target, self.identity_names, self.telegram):
+            try:
+                check()
+            except Exception as error:
+                self.stop(f"{check.__name__} · {type(error).__name__}")
+        if "account" not in self.facts and not any("계정" in s or "구독" in s for s in self.stops):
+            self.stop("계정 유형을 확인하지 못했습니다")
+        if "a1_hours" not in self.facts and not any("비용" in s or "사용량" in s for s in self.stops):
+            self.stop("비용을 확인하지 못했습니다")
+        if self.stops:
+            return None
+        try:
+            return self.requests()
+        except Stop as error:
+            self.stop(str(error))
+            return None
+
+    def dry_run(self):
+        requests = self.gather()
+        if requests is None:
+            self.section("판정")
+            self.row("결과", f"중단 · 사유 {len(self.stops)}건 · Step B를 진행할 수 없습니다")
+            return 1, None
+        digest = plan_hash(requests)
+        self.section("Step B가 보낼 요청(OCID 마스킹)")
+        self.lines.append("```json\n" + json.dumps(masked(requests), indent=1, ensure_ascii=False)
+                          + "\n```")
+        self.section("판정")
+        self.row("결과", "진행 가능 · 유료 리소스 없음 · 기존 VCN·Subnet·Stack 변경 없음")
+        self.row("plan_sha256", digest)
+        return 0, digest
+
+
+# ---------------------------------------------------------------------- Step B (not wired)
+
+def write_guard(oci, allowed):
+    """Allow writes only for listed operations whose validator accepts the request kwargs."""
+    base = oci.base_client.BaseClient
+    original = getattr(base.call_api, "unguarded", base.call_api)
+
+    def guarded(self, *args, **kwargs):
+        method = str(kwargs.get("method", "")).upper()
+        operation = kwargs.get("operation_name")
+        if method in ("GET", "HEAD") or operation == "request_summarized_usages":
+            return original(self, *args, **kwargs)
+        check = allowed.get(operation)
+        if check is None or not check(kwargs):
+            raise ReadOnlyViolation(f"{method} {operation}")
+        return original(self, *args, **kwargs)
+
+    guarded.read_only_guard = False
+    guarded.unguarded = original
+    base.call_api = guarded
+
+
+def body_dict(oci, body):
+    """Request body without unset fields, recursively, so only what is sent is compared."""
+    def prune(value):
+        if isinstance(value, dict):
+            return {k: prune(v) for k, v in value.items() if v is not None}
+        if isinstance(value, list):
+            return [prune(v) for v in value]
+        return value
+    return prune(oci.util.to_dict(body)) if body is not None else {}
+
+
+LAUNCH_FIELDS = {"availability_domain", "compartment_id", "display_name", "shape",
+                 "source_details", "create_vnic_details", "metadata", "instance_options",
+                 "freeform_tags"}
+
+
+class StepB:
+    """Idempotent deployment steps. Every lookup uses OCI itself as the record of progress."""
+
+    POLL = 10
+
+    def __init__(self, deploy, requests, one_time_key, sleep=time.sleep):
+        self.d, self.r, self.key, self.sleep = deploy, requests, one_time_key, sleep
+        self.oci = deploy.oci
+
+    def launch_body(self):
+        body = copy.deepcopy(self.r["launch_instance"])
+        body["metadata"]["ssh_authorized_keys"] = self.key
+        return body
+
+    def ensure_instance(self, retry_token):
+        existing = self.d.facts.get("existing_micro") or []
+        if existing:
+            return existing[0].id, False
+        m = self.oci.core.models
+        b = self.launch_body()
+        details = m.LaunchInstanceDetails(
+            availability_domain=b["availability_domain"], compartment_id=b["compartment_id"],
+            display_name=b["display_name"], shape=b["shape"],
+            source_details=m.InstanceSourceViaImageDetails(**b["source_details"]),
+            create_vnic_details=m.CreateVnicDetails(**b["create_vnic_details"]),
+            metadata=b["metadata"], freeform_tags=b["freeform_tags"],
+            instance_options=m.InstanceOptions(**b["instance_options"]))
+        instance = self.d.compute.launch_instance(details, opc_retry_token=retry_token).data
+        return instance.id, True
+
+    def wait_running(self, instance_id, limit=900):
+        deadline = time.monotonic() + limit
+        while True:
+            instance = self.d.compute.get_instance(instance_id).data
+            if instance.lifecycle_state == "RUNNING":
+                return instance
+            if instance.lifecycle_state not in ("PROVISIONING", "STARTING") \
+                    or time.monotonic() > deadline:
+                raise Stop(f"인스턴스 상태 {instance.lifecycle_state}")
+            self.sleep(self.POLL)
+
+    def verify_instance(self, instance):
+        b = self.r["launch_instance"]
+        if (instance.shape, instance.availability_domain, instance.display_name) != (
+                MICRO_SHAPE, b["availability_domain"], MICRO_NAME) or \
+                (instance.freeform_tags or {}) != TAGS:
+            raise Stop("생성된 인스턴스 사양이 계획과 다릅니다")
+        attachments = [a for a in pages(self.d.compute.list_boot_volume_attachments,
+                                        instance.availability_domain, instance.compartment_id,
+                                        instance_id=instance.id)
+                       if a.lifecycle_state == "ATTACHED"]
+        if len(attachments) != 1:
+            raise Stop("부트 볼륨 연결을 확인할 수 없습니다")
+        boot = self.d.storage.get_boot_volume(attachments[0].boot_volume_id).data
+        if boot.size_in_gbs != MICRO_BOOT_GB or boot.vpus_per_gb != MICRO_VPUS:
+            raise Stop(f"부트 볼륨이 {boot.size_in_gbs} GB / VPU {boot.vpus_per_gb}입니다")
+        vnics = [a for a in pages(self.d.compute.list_vnic_attachments, instance.compartment_id,
+                                  instance_id=instance.id) if a.lifecycle_state == "ATTACHED"]
+        if len(vnics) != 1:
+            raise Stop("VNIC를 확인할 수 없습니다")
+        vnic = self.d.network.get_vnic(vnics[0].vnic_id).data
+        if vnic.subnet_id != b["create_vnic_details"]["subnet_id"] or not vnic.public_ip:
+            raise Stop("VNIC Subnet 또는 공인 IP가 계획과 다릅니다")
+        return vnic.public_ip
+
+    def set_access_keys(self, instance, keys):
+        """Recovery path: the custom metadata key read by oci-retry-keysync on the Micro."""
+        metadata = dict(instance.metadata or {})
+        if keys:
+            metadata[KEY_METADATA] = "\n".join(keys)
+        else:
+            metadata.pop(KEY_METADATA, None)
+        details = self.oci.core.models.UpdateInstanceDetails(metadata=metadata)
+        return self.d.compute.update_instance(instance.id, details).data
+
+    def ensure_dynamic_group(self, instance_id, client):
+        rule = f"ALL {{instance.id = '{instance_id}'}}"
+        existing = self.d.facts.get("existing_group") or []
+        if existing:
+            if existing[0].matching_rule != rule:
+                raise Stop("Dynamic Group 규칙이 다릅니다")
+            return False
+        g = self.r["dynamic_group"]
+        group = self.oci.identity_domains.models.DynamicResourceGroup(
+            schemas=g["schemas"], display_name=g["display_name"], description=g["description"],
+            matching_rule=rule)
+        client.create_dynamic_resource_group(dynamic_resource_group=group)
+        return True
+
+    def ensure_policy(self):
+        if self.d.facts.get("existing_policy"):
+            return False
+        p = self.r["policy"]
+        self.d.identity.create_policy(self.oci.identity.models.CreatePolicyDetails(
+            compartment_id=p["compartment_id"], name=p["name"], description=p["description"],
+            statements=p["statements"]))
+        return True
+
+
+def step_b_allowlist(oci, requests, one_time_key, instance_ids):
+    """Validators binding each write to the approved plan."""
+    launch = copy.deepcopy(requests["launch_instance"])
+    launch["metadata"]["ssh_authorized_keys"] = one_time_key
+
+    def same_launch(kwargs):
+        body = body_dict(oci, kwargs.get("body"))
+        vnic = body.get("create_vnic_details", {})
+        return (set(body) == LAUNCH_FIELDS
+                and body.get("source_details") == launch["source_details"]
+                and vnic == launch["create_vnic_details"]
+                and body.get("shape") == launch["shape"]
+                and body.get("display_name") == launch["display_name"]
+                and body.get("availability_domain") == launch["availability_domain"]
+                and body.get("compartment_id") == launch["compartment_id"]
+                and body.get("source_details", {}).get("image_id")
+                == launch["source_details"]["image_id"]
+                and body.get("source_details", {}).get("boot_volume_size_in_gbs") == MICRO_BOOT_GB
+                and body.get("source_details", {}).get("boot_volume_vpus_per_gb") == MICRO_VPUS
+                and body.get("create_vnic_details", {}).get("subnet_id")
+                == launch["create_vnic_details"]["subnet_id"]
+                and body.get("metadata") == launch["metadata"]
+                and body.get("freeform_tags") == TAGS
+                and body.get("instance_options") == {"are_legacy_imds_endpoints_disabled": True})
+
+    def keys_only(kwargs):
+        body = body_dict(oci, kwargs.get("body"))
+        target = (kwargs.get("path_params") or {}).get("instanceId")
+        metadata = body.get("metadata")
+        return (target in instance_ids and set(body) == {"metadata"} and isinstance(metadata, dict)
+                and set(metadata) <= {"ssh_authorized_keys", "user_data", KEY_METADATA})
+
+    def same_group(kwargs):
+        body = body_dict(oci, kwargs.get("body"))
+        return (body.get("display_name") == DG_NAME and any(
+            body.get("matching_rule") == f"ALL {{instance.id = '{i}'}}" for i in instance_ids))
+
+    def same_policy(kwargs):
+        body = body_dict(oci, kwargs.get("body"))
+        return body.get("name") == POLICY_NAME and body.get("statements") == \
+            requests["policy"]["statements"] and body.get("compartment_id") == \
+            requests["policy"]["compartment_id"]
+
+    return {"launch_instance": same_launch, "update_instance": keys_only,
+            "create_dynamic_resource_group": same_group, "create_policy": same_policy}
+
+
+def main(argv=None, env=None):
+    argv = sys.argv[1:] if argv is None else argv
+    env = os.environ if env is None else env
+    mode = argv[0] if argv else "dry-run"
+    now = core.utcnow()
+    header = (f"## AMD Micro 배포 {'드라이런' if mode == 'dry-run' else mode} · "
+              f"{core.time_pair(now)}\n")
+    if mode != "dry-run":
+        # Step B is not wired in this version: it needs a separate approval and its own code.
+        print(header + "- 거부 · 이 버전은 dry-run만 실행합니다")
+        return 2
+    try:
+        import oci
+
+        install_guard(oci)
+        if not guard_active(oci):
+            raise ReadOnlyViolation("guard not active")
+        config, signer = core.auth_config(oci, env)
+        deploy = Deploy(oci, config, signer, env, now)
+        code, _ = deploy.dry_run()
+        text = header + "- 모드 · 읽기 전용(생성·변경·삭제 요청은 보내기 전에 차단)\n" + \
+            "\n".join(deploy.lines).strip() + "\n"
+    except core.Halt as error:
+        text, code = header + f"- 인증 설정 · {error.args[0]}\n", 1
+    except Exception as error:
+        text, code = header + f"- 드라이런 중단 · {type(error).__name__}\n", 1
+    print(text)
+    if env.get("GITHUB_STEP_SUMMARY"):
+        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+            out.write(text)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

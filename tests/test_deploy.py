@@ -135,7 +135,11 @@ class HygieneTests(unittest.TestCase):
         self.assertNotRegex(text, r"ocid1\.|BEGIN [A-Z ]*PRIVATE KEY|\d{6,}:[A-Za-z0-9_-]{20,}")
         commands = " ".join(" ".join(cmd) if isinstance(cmd, list) else cmd
                             for cmd in data["runcmd"])
-        self.assertNotIn("oci-retry", commands)
+        # Only the recovery-key sync and the metadata guard start at boot, never the retry.
+        self.assertNotRegex(commands, r"oci-retry\.(timer|service)\b|micro_retry|install\.sh")
+        self.assertEqual(set(re.findall(r"oci-retry[\w.-]*", commands)),
+                         {"oci-retry-imds-guard.service", "oci-retry-keysync.timer",
+                          "oci-retry-keysync.service"})
         self.assertNotIn("git clone", commands)
         sshd = [f for f in data["write_files"] if f["path"].startswith("/etc/ssh/sshd_config.d/")]
         self.assertIn("PasswordAuthentication no", sshd[0]["content"])

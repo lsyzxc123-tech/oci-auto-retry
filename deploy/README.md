@@ -128,6 +128,8 @@ sudo oci-retryctl heartbeat      # Telegram 수신 확인
 
 **아직 등록하지 않았습니다.** 실제 동작은 서버 확보 후 아래 읽기 전용 검증으로 확인합니다. `<…>`는 실제 값으로 바꿉니다.
 
+> 이 테넌시(구획이 루트 하나)에 실제로 보낼 문장은 `scripts/oci_deploy.py`의 `policy_statements()`가 기준입니다. 아래 초안과 달리 tenancy 범위이며, `use vnics`·`use subnets`도 `request.permission`으로 생성·연결·조회만 허용하도록 좁혔습니다(`use vnics`에 포함된 `VNIC_DELETE`·`VNIC_UPDATE` 제외). 근거는 Core Services 정책 문서의 `LaunchInstance` 필요 권한(`INSTANCE_CREATE`, `INSTANCE_IMAGE_READ`, `VNIC_CREATE`, `VNIC_ATTACH`, `SUBNET_ATTACH`)입니다.
+
 **Dynamic Group** `oci-retry-micro` (Identity → Domains → Default → Dynamic groups). 인스턴스 하나만 맞도록 OCID로 지정합니다. 구획 조건(`instance.compartment.id`)은 같은 구획의 다른 인스턴스까지 포함하므로 쓰지 않습니다.
 
 ```text
@@ -214,17 +216,8 @@ sudo oci-retryctl status                          # 상태 요약
 - **비밀값 출력 금지**: 오류는 유형 코드만 출력하고 예외 메시지·원본 응답을 출력하지 않습니다. core dump를 끕니다(`LimitCORE=0`). 테스트가 토큰 문자열이 출력·상태 파일에 없음을 확인합니다.
 - **systemd 격리**: 전용 계정 `oci-retry`(로그인 불가), `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, 권한 없음, `MemoryMax=400M`.
 - **SSH**: 키 인증만, root 로그인 금지, `MaxAuthTries 3`(cloud-init). 모바일 통신사 IP는 자주 바뀌므로 22번 포트를 특정 IP로 막기 어렵습니다. 가능하면 이 서버에 NSG를 따로 붙여 22번만 허용하고, ARM 서버와 같은 Security List 규칙을 넓히지 마세요.
-- **메타데이터 접근 위험**: 이 서버의 **모든 로컬 프로세스**가 메타데이터 서비스에서 Instance Principal 인증서를 받을 수 있습니다. 즉 서버 침해 = 위 정책 권한 노출입니다. 그래서 정책에 삭제 권한이 없고, 서버에 다른 서비스를 올리지 않습니다. `sudo oci-retryctl security`로 노출 여부를 확인하고, 필요하면 서버에서 아래 규칙을 검토 후 적용합니다(자동 적용하지 않음, 미검증).
-
-  ```bash
-  sudo iptables -N OCI_RETRY_IMDS
-  sudo iptables -A OCI_RETRY_IMDS -m owner --uid-owner 0 -j RETURN
-  sudo iptables -A OCI_RETRY_IMDS -m owner --uid-owner oci-retry -j RETURN
-  sudo iptables -A OCI_RETRY_IMDS -j REJECT
-  sudo iptables -I OUTPUT 1 -d 169.254.169.254/32 -p tcp --dport 80 -j OCI_RETRY_IMDS
-  ```
-
-  OCI 이미지의 기존 `/etc/iptables/rules.v4` 규칙과 순서를 확인한 뒤 `netfilter-persistent save`로 영구 저장합니다. 다른 계정으로 도는 OCI 에이전트가 있으면 동작이 멈출 수 있습니다.
+- **메타데이터 접근 위험**: 메타데이터 서비스는 Instance Principal 인증서를 내주므로, 접근할 수 있는 로컬 프로세스는 위 정책 권한을 얻습니다. cloud-init이 설치하는 `oci-retry-imds-guard.service`가 `169.254.169.254:80`(TCP) 접근을 root와 `oci-retry` 계정으로만 제한합니다(iptables owner 규칙, `install.sh`가 서비스 계정 생성 후 다시 적용). DNS(53)·NTP(123)는 영향이 없습니다. root 권한을 얻은 공격자는 막지 못하므로 정책에 삭제 권한을 두지 않고, 서버에 다른 서비스를 올리지 않습니다. 실제 차단 여부는 `sudo oci-retryctl security`의 "nobody" 항목으로 확인합니다(서버에서 미검증). 해제: `sudo systemctl disable --now oci-retry-imds-guard.service && sudo iptables -D OUTPUT -d 169.254.169.254/32 -p tcp --dport 80 -j OCI_RETRY_IMDS`.
+- **복구 접속(개인 키 보관 없음)**: `ssh_authorized_keys` 메타데이터는 생성 후 바꿀 수 없습니다. 그래서 cloud-init이 root 타이머 `oci-retry-keysync`(5분 간격)를 설치합니다. 이 타이머는 사용자 지정 메타데이터 키 `oci-retry-ssh-keys`의 공개 키(최대 5개, 형식 검사)를 `/etc/ssh/oci-retry-keys/ubuntu`에 반영합니다. 관리자가 `UpdateInstance`로 이 키를 바꾸면 SSH 키 없이도 접속을 부여·회수할 수 있습니다. 값이 비거나 키가 없으면 회수되고, 메타데이터를 읽지 못하면 기존 키를 유지합니다.
 - **cloud-init user-data에 비밀값 금지**: user-data는 메타데이터로 다시 읽힙니다.
 
 ## 9. 비용과 자원

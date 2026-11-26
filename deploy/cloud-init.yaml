@@ -1,8 +1,8 @@
 #cloud-config
 # AMD Micro automation server: VM.Standard.E2.1.Micro, Ubuntu 24.04 Minimal x86_64, Osaka.
 #
-# 비밀값을 넣지 마세요. user-data는 인스턴스 메타데이터로 서버 안의 모든 프로세스가 다시 읽을
-# 수 있습니다. Deploy Key·Telegram 토큰·OCID는 서버 생성 후 SSH로 설정합니다(deploy/README.md).
+# 비밀값을 넣지 마세요. user-data는 인스턴스 메타데이터로 다시 읽을 수 있습니다(아래 guard가
+# root·oci-retry 외 계정의 HTTP 접근을 막지만, 비밀값을 둘 이유가 되지는 않습니다). Deploy Key·Telegram 토큰·OCID는 서버 생성 후 SSH로 설정합니다(deploy/README.md).
 # 이 파일은 저장소를 내려받거나 재시도 타이머를 켜지 않습니다.
 
 package_update: true
@@ -53,9 +53,117 @@ write_files:
       # GitHub's published SSH host key (docs.github.com "GitHub's SSH key fingerprints").
       github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
 
+  # Recovery access without a stored private key. ssh_authorized_keys cannot change after
+  # launch, so extra keys for 'ubuntu' come from the custom metadata key oci-retry-ssh-keys,
+  # which an administrator can update (UpdateInstance). Empty or missing revokes access.
+  - path: /etc/ssh/sshd_config.d/61-oci-retry-keys.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/oci-retry-keys/%u
+  - path: /usr/local/sbin/oci-retry-keysync
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/usr/bin/python3 -I
+      """Sync /etc/ssh/oci-retry-keys/ubuntu from instance metadata key oci-retry-ssh-keys."""
+      import json, os, re, sys, urllib.request
+      URL = "http://169.254.169.254/opc/v2/instance/metadata/"
+      KEY = "oci-retry-ssh-keys"
+      DEST = "/etc/ssh/oci-retry-keys/ubuntu"
+      LINE = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) "
+                        r"[A-Za-z0-9+/]{40,2000}={0,3}( [A-Za-z0-9_.@:+-]{1,64})?")
+      def main(url=URL, dest=DEST, opener=urllib.request.urlopen):
+          request = urllib.request.Request(url, headers={"Authorization": "Bearer Oracle"})
+          try:
+              with opener(request, timeout=5) as response:
+                  data = json.loads(response.read(65536))
+          except Exception:
+              print("metadata unavailable; keeping current keys")
+              return 1
+          value = data.get(KEY, "") if isinstance(data, dict) else ""
+          keys = [line.strip() for line in str(value).splitlines()
+                  if LINE.fullmatch(line.strip())][:5]
+          text = "".join(key + "\n" for key in keys)
+          os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+          try:
+              with open(dest) as current:
+                  if current.read() == text:
+                      return 0
+          except FileNotFoundError:
+              pass
+          tmp = dest + ".tmp"
+          with open(tmp, "w") as handle:
+              handle.write(text)
+              handle.flush()
+              os.fsync(handle.fileno())
+          os.chmod(tmp, 0o644)
+          os.replace(tmp, dest)
+          print(f"authorized keys: {len(keys)}")
+          return 0
+      if __name__ == "__main__":
+          sys.exit(main())
+  - path: /etc/systemd/system/oci-retry-keysync.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Sync recovery SSH keys from instance metadata
+      Wants=network-online.target
+      After=network-online.target
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/oci-retry-keysync
+  - path: /etc/systemd/system/oci-retry-keysync.timer
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Sync recovery SSH keys every 5 minutes
+      [Timer]
+      OnBootSec=1min
+      OnUnitActiveSec=5min
+      [Install]
+      WantedBy=timers.target
+  # Only root and the oci-retry service account may reach the metadata HTTP endpoint, which
+  # serves the Instance Principal certificate. DNS (53) and NTP (123) are not affected.
+  - path: /usr/local/sbin/oci-retry-imds-guard
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      chain=OCI_RETRY_IMDS
+      iptables -N "$chain" 2>/dev/null || iptables -F "$chain"
+      iptables -A "$chain" -m owner --uid-owner 0 -j RETURN
+      if id -u oci-retry >/dev/null 2>&1; then
+        iptables -A "$chain" -m owner --uid-owner oci-retry -j RETURN
+      fi
+      iptables -A "$chain" -p tcp -j REJECT --reject-with tcp-reset
+      if ! iptables -C OUTPUT -d 169.254.169.254/32 -p tcp --dport 80 -j "$chain" 2>/dev/null; then
+        iptables -I OUTPUT 1 -d 169.254.169.254/32 -p tcp --dport 80 -j "$chain"
+      fi
+  - path: /etc/systemd/system/oci-retry-imds-guard.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Restrict instance metadata HTTP access to root and oci-retry
+      After=netfilter-persistent.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/oci-retry-imds-guard
+      [Install]
+      WantedBy=multi-user.target
+
 runcmd:
   - [sysctl, --system]
   - [systemctl, restart, systemd-journald]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, oci-retry-imds-guard.service]
+  - [systemctl, enable, --now, oci-retry-keysync.timer]
+  - [systemctl, start, oci-retry-keysync.service]
   - [systemctl, try-restart, ssh.service]
   - [systemctl, enable, --now, unattended-upgrades.service]
 

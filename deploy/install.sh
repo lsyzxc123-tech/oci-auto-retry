@@ -144,10 +144,13 @@ if [[ "$changed" == 1 ]]; then
   "$SYSTEMCTL" daemon-reload
 fi
 
-# 8. The daily heartbeat is local-only and makes no OCI calls, so it is enabled here.
+# 8. The metadata guard (installed by cloud-init) must now also admit the service account.
+"$SYSTEMCTL" try-restart oci-retry-imds-guard.service >/dev/null 2>&1 || true
+
+# 9. The daily heartbeat is local-only and makes no OCI calls, so it is enabled here.
 "$SYSTEMCTL" enable --now oci-retry-heartbeat.timer >/dev/null
 
-# 9. Keep the current and two previous releases/environments for rollback.
+# 10. Keep the current and two previous releases/environments for rollback.
 current_venv="$(readlink "$PREFIX/venv" 2>/dev/null || true)"
 for kind in releases venvs; do
   find "$PREFIX/$kind" -mindepth 1 -maxdepth 1 -name '.stage.*' -exec rm -rf {} +
