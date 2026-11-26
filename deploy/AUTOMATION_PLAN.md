@@ -12,7 +12,100 @@
   - **`OCI_PRIVATE_KEY`에는 `-----BEGIN … PRIVATE KEY-----` 줄이 없고 개인 키로 해석되지 않습니다.** 키 본문만 들어갔거나 다른 내용이 저장된 것으로 보입니다.
   - 이번에도 OCI 요청은 보내지 않았습니다.
   - 같은 Secrets를 쓰는 기존 GitHub Actions 재시도도 이 상태로는 인증에 실패합니다. `main`의 Workflow는 지금까지 한 번도 실행되지 않았습니다.
-- 다음 단계: 아래 [개인 키 재등록](#개인-키-재등록) 후 조사를 1회 더 실행합니다. 실제 리소스와 잔여 한도는 그때 확인됩니다.
+- 키 재등록 후 3·4회차: **인증 성공, 조회 실패 0건, 판정 12개 모두 "예"**. 상세 내용은 아래 [조사 결과](#조사-결과-2026-11-26-0710-utc)를 보세요.
+
+## 조사 결과(2026-11-26 07:10 UTC)
+
+| 항목 | 결과 |
+| --- | --- |
+| 인증 | 성공. 사용자는 **Administrators** 그룹, Identity Domain은 Default 1개 |
+| 리전 | 홈 리전 오사카(KIX), 구독 리전 1개, AD-1, 구획은 루트 1개 |
+| Micro 한도 | `vm-standard-e2-1-micro-count` 사용 0 / 가용 2, 코어 사용 0 / 가용 2 |
+| A1 한도 | 코어 가용 41, 메모리 가용 277 GB. Free Tier 전용 계정보다 큰 값이고 VCN도 4개(Free Tier 최대 2)라서 **유료(PAYG) 또는 체험 계정**으로 보입니다. Always Free를 넘는 사용은 과금되므로 비용 검사가 더 중요합니다. |
+| 이미지 | `Canonical-Ubuntu-24.04-Minimal-2026.11.05-0`(x86_64, AD-1) |
+| 기존 인스턴스·볼륨 | 없음. 부트·블록 0 GB, 백업 0개 → Micro 50 + ARM 100 = 150 / 200 GB |
+| 네트워크 | VCN `ai-media-vnic` **4개**(모두 10.0.0.0/16), Subnet `ai-media-subnet` 3개. 모두 공인 IP 허용, 인터넷 경로 있음, SSH 22번 전체 공개. 예약 공인 IP 0개 |
+| Stack | `ai-media-group` ACTIVE. Job 4건(PLAN 성공 02:47, PLAN 성공 03:10, **APPLY 실패 03:14**, PLAN 성공 03:17 UTC), 진행 중 0건, 자동화 Job 0건 |
+| Stack 구성 | `main.tf` 1개. 리소스는 VCN·Subnet·IGW·기본 Route Table·인스턴스 1개(`oci_core_instance.generated_oci_core_instance`, 표시 이름 `ai-media-vnic`, A1.Flex). 콘솔의 "Save as stack"으로 만든 구성으로 보입니다. provisioner·생성 키 구문 없음. 변수는 `compartment_ocid`, `region`, `tenancy_ocid`뿐이라 SSH 키는 `main.tf`에 직접 들어 있는 것으로 보입니다. `config_sha256 = e9b29aed383c3ace0d5c04cbe9cab6ebfaf0a8ff6470ca4fd69bf075c49c7645` |
+| 비용 | 이번 달 청구 예정 0.00, 금액이 발생한 SKU 없음, A1 사용량 없음 |
+| GitHub | `OCI_RETRY_ENABLED` 없음(GitHub 재시도 꺼짐), `OCI_TARGET` 없음 |
+
+해석:
+
+- **배포를 막는 항목은 없습니다.**
+- 중복 VCN 3개와 Subnet 2개는 과거 시도의 잔여물로 보입니다. VCN은 무료이며 자동화는 건드리지 않습니다. 정리는 사용자가 판단합니다.
+- Micro는 Stack이 관리하는 Subnet에 둡니다. 어느 것이 Stack 소속인지는 배포 사전 검증에서 Terraform 상태를 읽어 확정합니다(ID만 추출).
+- 03:14 APPLY 실패 원인(용량 부족 추정)은 아직 확인하지 않았습니다. 사전 검증에서 Job 로그의 오류 분류만 읽습니다.
+- Oracle 문서의 A1 Always Free는 2 OCPU / 12 GB입니다. 목표 서버(2 OCPU / 12 GB / 100 GB)가 이 한도를 꽉 채웁니다.
+
+## 실행 계획(승인 대기)
+
+### 단계 A. 배포 도구 구현과 드라이런(쓰기 없음)
+
+- `scripts/oci_deploy.py`와 `.github/workflows/oci-deploy.yml`을 구현하고 Mock 테스트를 작성합니다.
+- 드라이런은 조사 가드와 같은 읽기 전용 모드로 다음을 확인하고, 실제로 보낼 요청 본문을 그대로 출력합니다(OCID는 마스킹).
+  - 사전 검증 재실행: 판정 12개
+  - Terraform 상태에서 Stack 소속 Subnet·VCN·IGW·Route Table ID 확정(인스턴스 없음 확인)
+  - `OCI_TARGET` 초안 생성: 주소, 표시 이름, 구획, AD, Subnet, 이미지, 구성 해시, `main.tf`의 SSH 공개 키 해시
+  - 03:14 APPLY 실패 로그의 오류 분류(용량 부족인지)
+  - Telegram Secret 존재 여부(예/아니오)
+- Actions 사용량은 약 1분입니다.
+
+### 단계 B. 실제 배포(드라이런 결과를 승인한 뒤 1회)
+
+| 순서 | 요청 | 내용 | 비용 |
+| --- | --- | --- | --- |
+| 1 | 사전 검증 | 드라이런과 같은 판정을 다시 실행. 하나라도 다르면 중단 | 0 |
+| 2 | `launch_instance` 1회 | 아래 [생성할 인스턴스](#생성할-인스턴스) 참고 | Always Free |
+| 3 | 대기 | RUNNING 확인, 부트 볼륨 50 GB·Shape 재확인. 다르면 중단하고 보고(삭제하지 않음) | 0 |
+| 4 | SSH 설치 | 일회용 키로 접속, cloud-init 완료 대기, 코드 복사, `install.sh`, 설정 기록, 일회용 키 제거 | 0 |
+| 5 | `create_dynamic_resource_group` 1회 | `oci-retry-micro`, `ALL {instance.id = '<새 Micro OCID>'}` | 0 |
+| 6 | `create_policy` 1회 | 아래 [Policy](#policy-최종안-구획이-루트-하나뿐이라-tenancy-범위) 문장 | 0 |
+| 7 | 읽기 전용 검증 | 정책 반영 대기 후 SSH로 `oci-retryctl check`, `security`, `status` | 0 |
+
+- 실행하지 않는 것: 재시도 타이머 활성화, Apply, 기존 리소스 변경·삭제, 실패 시 자동 삭제.
+- 같은 이름의 리소스가 있으면 새로 만들지 않고 이어서 진행합니다.
+- 예상 시간: 15–25분(1/8 OCPU에서 apt 업그레이드와 pip 설치가 느림). Workflow 제한 시간은 40분입니다.
+- GitHub Actions는 1회성으로 약 20분 이내입니다.
+
+### 생성할 인스턴스
+
+| 항목 | 값 |
+| --- | --- |
+| 이름·태그 | `oci-retry-micro`, freeform tag `managed-by=oci-auto-retry` |
+| 위치 | ap-osaka-1 AD-1, 루트 구획 |
+| Shape | `VM.Standard.E2.1.Micro`(Always Free) |
+| 이미지 | `Canonical-Ubuntu-24.04-Minimal-2026.11.05-0`(드라이런 시점 최신으로 고정) |
+| 네트워크 | Stack 소속 `ai-media-subnet`, 임시 공인 IPv4(예약 IP 아님) |
+| 부트 볼륨 | 50 GB, VPU 10(기본 성능, 무료 범위) |
+| 메타데이터 | 레거시 IMDS 끔, cloud-init(`deploy/cloud-init.yaml`), SSH 키는 일회용 키와 선택 시 모바일 공개 키 |
+| 보안 | 키 인증만, root 로그인 금지(cloud-init). SSH 22번은 기존 Security List대로 전체 공개 |
+
+### Policy 최종안(구획이 루트 하나뿐이라 tenancy 범위)
+
+```text
+Allow dynamic-group oci-retry-micro to inspect tenancies in tenancy
+Allow dynamic-group oci-retry-micro to inspect compartments in tenancy
+Allow dynamic-group oci-retry-micro to read instance-family in tenancy
+Allow dynamic-group oci-retry-micro to read volume-family in tenancy
+Allow dynamic-group oci-retry-micro to read virtual-network-family in tenancy
+Allow dynamic-group oci-retry-micro to read orm-jobs in tenancy
+Allow dynamic-group oci-retry-micro to use orm-stacks in tenancy
+Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where all {target.stack.id = '<STACK_OCID>', any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}}
+Allow dynamic-group oci-retry-micro to manage instances in tenancy where any {request.permission = 'INSTANCE_CREATE', request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}
+Allow dynamic-group oci-retry-micro to use subnets in tenancy
+Allow dynamic-group oci-retry-micro to use vnics in tenancy
+```
+
+- 모든 권한이 루트 구획 전체에 걸립니다. 대신 Job 생성은 대상 Stack의 PLAN·APPLY로, 인스턴스는 생성·조회로만 제한하고 삭제·변경 권한은 없습니다.
+- `read orm-jobs`와 `use orm-stacks`는 같은 구획의 다른 Stack 상태도 읽을 수 있게 합니다. 범위를 줄이려면 별도 구획이 필요하지만, 기존 리소스를 옮기는 작업이라 이번 범위에서는 하지 않습니다.
+- 인스턴스 생성에 부트 볼륨 관련 권한이 더 필요할 수 있습니다. 부족하면 첫 Plan·Apply가 `PERMISSION_ERROR`로 멈추며 리소스는 생기지 않습니다. 그때 문장을 추가로 승인받습니다.
+
+### 승인 시 결정할 것
+
+1. 단계 A(배포 도구 구현과 드라이런) 진행 여부
+2. 모바일 SSH 공개 키 추가 여부(추가하려면 공개 키를 채팅에 붙여 넣으면 됨, 개인 키 금지)
+3. 월별 OCI 무료 사용량 승인: 조사 결과(A1 사용 0, 비용 0) 기준 `2026-11 0 0`, `2026-12 0 0`
 
 ## 개인 키 재등록
 
