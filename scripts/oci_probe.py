@@ -98,7 +98,9 @@ class Report:
 def pages(method, *args, **kwargs):
     for _ in range(50):
         response = method(*args, **kwargs)
-        yield from response.data
+        data = response.data
+        # Some list APIs return a collection object with `items` instead of a list.
+        yield from (data if isinstance(data, list) else data.items)
         if not getattr(response, "next_page", None):
             return
         kwargs["page"] = response.next_page

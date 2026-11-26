@@ -93,8 +93,8 @@ def plan_diagnosis(plan, target):
     check("생성 1건", len(creates) == 1, ", ".join(rc.get("type", "?") for rc in creates))
     if creates:
         rc = creates[0]
-        check("공급자 oracle/oci", rc.get("provider_name") == "registry.terraform.io/oracle/oci",
-              str(rc.get("provider_name")))
+        check("공급자 oracle/oci(또는 레거시 hashicorp/oci)",
+              rc.get("provider_name") in core.OCI_PROVIDERS, str(rc.get("provider_name")))
         after = rc.get("change", {}).get("after") or {}
         check("shape A1.Flex", after.get("shape") == core.SHAPE, str(after.get("shape")))
         shape = (after.get("shape_config") or [{}])[0]
@@ -306,7 +306,14 @@ class Deploy:
         orgs = self.read("조직 구독", lambda: list(pages(
             self.orgs.list_subscriptions, compartment_id=self.tenancy)))
         active_promo = False
-        for item in orgs or []:
+        details = []
+        for summary in orgs or []:
+            # Trial credits (promotion) and the tier are only on the subscription detail.
+            item = self.read("조직 구독 상세", lambda: self.orgs.get_subscription(summary.id).data)
+            if item is None:
+                return
+            details.append(item)
+        for item in details:
             promotions = getattr(item, "promotion", None) or []
             words = f"{getattr(item, 'payment_model', '')} {getattr(item, 'subscription_tier', '')}"
             if "PAYG" in words.upper() or "PAY_AS_YOU_GO" in words.upper():

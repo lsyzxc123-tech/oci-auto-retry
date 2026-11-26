@@ -27,6 +27,7 @@ SHAPE = "VM.Standard.A1.Flex"
 STATE_BRANCH = "oci-auto-retry-state"
 STATE_PATH = "state.json"
 WORKFLOW_FILE = "oci-auto-retry.yml"
+OCI_PROVIDERS = {"registry.terraform.io/oracle/oci", "registry.terraform.io/hashicorp/oci"}
 NETWORK_TYPES = {"oci_core_vcn", "oci_core_subnet", "oci_core_internet_gateway",
                  "oci_core_default_route_table"}
 ACTIVE = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
@@ -137,8 +138,11 @@ def validate_plan(plan, target):
         creates.append(resource)
     require(len(creates) == 1)
     resource = creates[0]
-    require((resource.get("type"), resource.get("address"), resource.get("provider_name"))
-            == ("oci_core_instance", target["address"], "registry.terraform.io/oracle/oci"))
+    require((resource.get("type"), resource.get("address"))
+            == ("oci_core_instance", target["address"]))
+    # A configuration without required_providers resolves `oci` to the legacy hashicorp/oci
+    # address of Oracle's provider; Resource Manager supplies the provider binary either way.
+    require(resource.get("provider_name") in OCI_PROVIDERS)
     before = list(rows(plan["prior_state"]["values"]["root_module"]))
     require(NETWORK_TYPES <= {row["type"] for row in before if row.get("mode") == "managed"})
     require(not any(row["type"] == "oci_core_instance" and row.get("mode") == "managed"

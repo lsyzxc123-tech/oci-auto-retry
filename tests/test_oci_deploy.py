@@ -42,6 +42,26 @@ def page(*items):
     return NS(data=list(items), next_page=None)
 
 
+def collection(*items):
+    """OSP Gateway and Tenant Manager list APIs return SubscriptionCollection, not a list."""
+    return NS(data=NS(items=list(items)), next_page=None)
+
+
+def org_subscription(payment_model, promotion, tier=None):
+    """(summary for the list call, detail for get_subscription)."""
+    summary = NS(id="ocid1.organizationssubscription.oc1..aaaasub0001", payment_model=payment_model,
+                 lifecycle_state="ACTIVE")
+    detail = NS(id=summary.id, payment_model=payment_model, subscription_tier=tier,
+                lifecycle_state="ACTIVE", promotion=promotion)
+    return summary, detail
+
+
+def set_orgs(d, payment_model, promotion, tier=None):
+    summary, detail = org_subscription(payment_model, promotion, tier)
+    d.orgs.list_subscriptions.return_value = collection(summary)
+    d.orgs.get_subscription.return_value = NS(data=detail)
+
+
 def stack_zip(text='resource "oci_core_instance" "arm" {}'):
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
@@ -67,12 +87,9 @@ def fake(**changes):
     for name in ("identity", "compute", "storage", "network", "limits", "rm", "usage",
                  "orgs", "osp"):
         setattr(d, name, Mock())
-    d.osp.list_subscriptions.return_value = page(NS(
+    d.osp.list_subscriptions.return_value = collection(NS(
         plan_type="PAYG", upgrade_state="UPGRADED", account_type="PERSONAL"))
-    d.orgs.list_subscriptions.return_value = page(NS(
-        id="ocid1.organizationssubscription.oc1..aaaasub0001", payment_model="PAYG",
-        subscription_tier=None, lifecycle_state="ACTIVE",
-        promotion=[NS(status="EXPIRED", time_expired=NOW - timedelta(days=10))]))
+    set_orgs(d, "PAYG", [NS(status="EXPIRED", time_expired=NOW - timedelta(days=10))])
     d.usage.request_summarized_usages.return_value.data = NS(items=[])
     d.identity.list_availability_domains.return_value = page(NS(name=AD))
     d.identity.list_compartments.return_value = page()
@@ -175,12 +192,10 @@ class DryRunTests(unittest.TestCase):
 
     def test_free_tier_with_trial_credits_proceeds_on_always_free_only(self):
         d = fake()
-        d.osp.list_subscriptions.return_value = page(NS(
+        d.osp.list_subscriptions.return_value = collection(NS(
             plan_type="FREE_TIER", upgrade_state="PROMO", account_type="PERSONAL"))
-        d.orgs.list_subscriptions.return_value = page(NS(
-            id="ocid1.organizationssubscription.oc1..aaaasub0001", payment_model="FREE_TRIAL",
-            subscription_tier="FREE_TIER", lifecycle_state="ACTIVE",
-            promotion=[NS(status="ACTIVE", time_expired=NOW + timedelta(days=20))]))
+        set_orgs(d, "FREE_TRIAL", [NS(status="ACTIVE", time_expired=NOW + timedelta(days=20))],
+                 tier="FREE_TIER")
         d, _ = self.run_ok(d)
         self.assertTrue(d.facts["trial_active"])
         self.assertIn("크레딧에 의존하지 않습니다", text(d))
@@ -235,15 +250,25 @@ class StopTests(unittest.TestCase):
         self.assert_stops(d, "OSP 구독 · 조회 실패")
         self.assertEqual(len(d.stops), 2, d.stops)  # no knock-on stops from later sections
         d = fake()
-        d.osp.list_subscriptions.return_value = page(NS(plan_type="FREE_TIER", upgrade_state=None,
-                                                        account_type="PERSONAL"))
+        d.osp.list_subscriptions.return_value = collection(NS(plan_type="FREE_TIER",
+                                                              upgrade_state=None,
+                                                              account_type="PERSONAL"))
         self.assert_stops(d, "서로 다릅니다")
         d = fake()
-        d.osp.list_subscriptions.return_value = page()
-        d.orgs.list_subscriptions.return_value = page(NS(
-            id="x", payment_model="SOMETHING_NEW", subscription_tier=None, lifecycle_state="ACTIVE",
-            promotion=[]))
+        d.osp.list_subscriptions.return_value = collection()
+        set_orgs(d, "SOMETHING_NEW", [])
         self.assert_stops(d, "판정할 수 없습니다")
+        d = fake()
+        d.orgs.get_subscription.side_effect = base.FakeServiceError(404, "NotAuthorizedOrNotFound")
+        self.assert_stops(d, "조직 구독 상세")
+
+    def test_plain_list_shape_would_have_been_caught(self):
+        """Regression: these APIs return a collection; iterating it directly raised TypeError."""
+        d = fake()
+        self.assertEqual(d.dry_run()[0], 0, text(d))
+        d = fake()
+        d.osp.list_subscriptions.return_value = NS(data=NS(), next_page=None)  # no items
+        self.assert_stops(d, "OSP 구독 · 조회 실패")
 
     def test_github_retry_enabled(self):
         d = fake()

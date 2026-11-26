@@ -276,6 +276,24 @@ class BackoffTests(unittest.TestCase):
             self.assertIsInstance(getattr(wrapped, name), micro.Backoff)
 
 
+class ProviderAddressTests(unittest.TestCase):
+    """Saved stacks without required_providers use the legacy hashicorp/oci address."""
+
+    def test_both_oci_provider_addresses_are_accepted_and_nothing_else(self):
+        for provider, ok in (("registry.terraform.io/oracle/oci", True),
+                             ("registry.terraform.io/hashicorp/oci", True),
+                             ("registry.terraform.io/evil/oci", False),
+                             ("registry.terraform.io/hashicorp/aws", False), (None, False)):
+            with self.subTest(provider=provider):
+                plan = base.plan()
+                plan["resource_changes"][0]["provider_name"] = provider
+                if ok:
+                    retry.validate_plan(plan, TARGET)
+                else:
+                    with self.assertRaisesRegex(retry.Halt, "PLAN_VALIDATION_FAILED"):
+                        retry.validate_plan(plan, TARGET)
+
+
 class FreeTierTests(unittest.TestCase):
     """The Micro's own boot volume counts against the 200 GB Always Free block storage."""
 
