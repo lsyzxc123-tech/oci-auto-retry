@@ -45,6 +45,9 @@ METADATA_URL = "http://169.254.169.254/opc/v2/instance/"
 REASONS = dict(core.REASONS, **{
     "LOCKED": "다른 실행이 잠금을 보유 중이라 이번 실행은 건너뜁니다.",
     "NOT_ACTIVATED": "활성화 기록이 없어 OCI를 호출하지 않습니다(sudo oci-retryctl enable).",
+    "PENDING_ACTIVATION": "활성화가 아직 확정되지 않아 OCI를 호출하지 않습니다.",
+    "PENDING_EXPIRED": "활성화가 제때 확정되지 않아 OCI를 호출하지 않습니다.",
+    "ACTIVATION_INVALID": "활성화 기록을 읽을 수 없거나 형식이 달라 OCI를 호출하지 않습니다.",
     "APPROVAL_REQUIRED": "이번 달 OCI 무료 사용량 승인이 없어 OCI를 호출하지 않습니다.",
     "CONFIG_INVALID": "/etc/oci-retry 설정 파일을 확인할 수 없어 OCI를 호출하지 않습니다.",
     "DISK_LOW": "상태 디스크 여유 공간이 부족해 OCI를 호출하지 않습니다.",
@@ -59,7 +62,7 @@ REASONS = dict(core.REASONS, **{
 })
 
 FAILURES = {"STATE_MISSING", "STATE_UNREADABLE", "STATE_CORRUPT", "STATE_UNWRITABLE",
-            "CONFIG_INVALID", "DISK_LOW", "CHECK_FAILED"}
+            "CONFIG_INVALID", "DISK_LOW", "CHECK_FAILED", "ACTIVATION_INVALID"}
 
 
 class RunLimit(Exception):
@@ -119,15 +122,149 @@ def load_approvals(paths):
         return []
 
 
-def activation(paths):
-    """When the operator enabled this mode after confirming GitHub Actions is off."""
+# Activation states. Only ACTIVE lets a run call OCI.
+#   DISABLED            no activation record
+#   PENDING_ACTIVATION  the timer was started but nobody has confirmed that it looks right;
+#                       the record expires and the server then turns the timer off by itself
+#   ACTIVE              confirmed
+#   HALTED              ACTIVE, but a terminal result or a manual pause stopped the retries
+PENDING_MINUTES = 10
+PENDING_MAX = timedelta(minutes=30)
+ACTIVATION_LIMIT = 4096
+
+
+def activation_record(paths, now):
+    """(state, record) from /etc/oci-retry/activation.json. A record that is unreadable or
+    does not have exactly the expected shape is ACTIVATION_INVALID, never ACTIVE."""
+    path = paths.config / "activation.json"
     try:
-        data = read_json(paths.config / "activation.json")
-    except (OSError, ValueError):
-        return None
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return "DISABLED", {}
+    except OSError:
+        return "ACTIVATION_INVALID", {}
+    try:
+        data = json.loads(raw) if len(raw) <= ACTIVATION_LIMIT else None
+    except ValueError:
+        data = None
     if not isinstance(data, dict) or data.get("github_disabled_confirmed") is not True:
-        return None
-    return parse_time(data.get("activated_at"))
+        return "ACTIVATION_INVALID", {}
+    requested = parse_time(data.get("requested_at"))
+    if data.get("state") == "ACTIVE":
+        activated, confirmed = parse_time(data.get("activated_at")), parse_time(data.get("confirmed_at"))
+        if activated is None or confirmed is None or activated > now + timedelta(minutes=5):
+            return "ACTIVATION_INVALID", {}
+        return "ACTIVE", data
+    if data.get("state") == "PENDING":
+        expires = parse_time(data.get("expires_at"))
+        if requested is None or expires is None or not timedelta(0) < expires - requested <= PENDING_MAX:
+            return "ACTIVATION_INVALID", {}
+        return ("PENDING_ACTIVATION" if now < expires else "PENDING_EXPIRED"), data
+    return "ACTIVATION_INVALID", {}
+
+
+def activation(paths):
+    """When this mode was confirmed ACTIVE; None in every other state."""
+    kind, record = activation_record(paths, core.utcnow())
+    return parse_time(record.get("activated_at")) if kind == "ACTIVE" else None
+
+
+def operating_state(paths, state, now):
+    """The four operating states plus what is wrong when the record cannot be used."""
+    kind, record = activation_record(paths, now)
+    if kind == "ACTIVE" and state is not None and (state.get("halt") or state.get("paused")):
+        return "HALTED", record
+    return kind, record
+
+
+def write_root_record(env, path, data):
+    """Atomic write of a root-owned record that the service group may read."""
+    write_atomic(path, (json.dumps(data, sort_keys=True) + "\n").encode(), mode=0o640)
+    if os.geteuid() == 0:
+        try:
+            shutil.chown(path, user="root", group=env.get("OCI_RETRY_GROUP", "oci-retry"))
+        except (LookupError, OSError):
+            pass
+
+
+def command_activation_pending(env, paths):
+    """Root only. DISABLED -> PENDING_ACTIVATION. Any other state is left exactly as it is."""
+    now = core.utcnow()
+    kind, _ = activation_record(paths, now)
+    if kind != "DISABLED":
+        print(f"ACTIVATION_REFUSED · 현재 상태 {kind} · 변경 없음")
+        return 3
+    expires = now + timedelta(minutes=PENDING_MINUTES)
+    write_root_record(env, paths.config / "activation.json", {
+        "state": "PENDING", "requested_at": now.isoformat(), "expires_at": expires.isoformat(),
+        "github_disabled_confirmed": True})
+    print(f"ACTIVATION_PENDING · 만료 {core.time_pair(expires)} · 확정 전에는 OCI를 호출하지 않습니다")
+    return 0
+
+
+def command_activation_confirm(env, paths):
+    """Root only. PENDING_ACTIVATION -> ACTIVE. Confirming an ACTIVE record changes nothing."""
+    now = core.utcnow()
+    kind, record = activation_record(paths, now)
+    if kind == "ACTIVE":
+        print(f"ACTIVATION_ALREADY_ACTIVE · {core.time_pair(parse_time(record['activated_at']))}")
+        return 0
+    if kind != "PENDING_ACTIVATION":
+        print(f"ACTIVATION_NOT_CONFIRMED · 현재 상태 {kind} · 변경 없음")
+        return 1
+    write_root_record(env, paths.config / "activation.json", {
+        "state": "ACTIVE", "requested_at": record["requested_at"], "activated_at": now.isoformat(),
+        "confirmed_at": now.isoformat(), "github_disabled_confirmed": True})
+    print(f"ACTIVATION_CONFIRMED · {core.time_pair(now)}")
+    return 0
+
+
+def command_activation_state(env, paths):
+    now = core.utcnow()
+    try:
+        state = LocalState.read(paths.state)
+    except StateError:
+        state = None
+    kind, record = operating_state(paths, state, now)
+    expires = parse_time(record.get("expires_at"))
+    print(f"ACTIVATION_STATE · {kind}" + (f" · 만료 {core.time_pair(expires)}" if expires else ""))
+    return 0
+
+
+def command_activation_guard(env, paths):
+    """Root only, started by the server itself when a pending record should have been
+    confirmed. An expired or unusable record is set aside; the caller turns the timer off."""
+    now = core.utcnow()
+    kind, _ = activation_record(paths, now)
+    if kind not in ("PENDING_EXPIRED", "ACTIVATION_INVALID"):
+        print(f"GUARD_OK · {kind}")
+        return 0
+    path = paths.config / "activation.json"
+    try:
+        os.replace(path, paths.config / "activation.json.rejected")
+    except OSError:
+        pass
+    try:
+        send(env_file_values(paths), f"{kind} · {REASONS[kind]} · 타이머를 끕니다")
+    except Exception:
+        pass  # the alert is best effort; the disable is not
+    print(f"GUARD_DISABLE · {kind}")
+    return 0
+
+
+def command_activation_disable(env, paths):
+    """Root only. Any state -> DISABLED, with a record of when. Safe to repeat."""
+    now = core.utcnow()
+    kind, _ = activation_record(paths, now)
+    for name in ("activation.json", "activation.json.tmp"):
+        try:
+            (paths.config / name).unlink()
+        except FileNotFoundError:
+            pass
+    write_root_record(env, paths.config / "disabled.json",
+                      {"disabled_at": now.isoformat(), "previous_state": kind})
+    print(f"ACTIVATION_DISABLED · 이전 상태 {kind} · {core.time_pair(now)}")
+    return 0
 
 
 def free_mb(directory):
@@ -334,10 +471,16 @@ def locked_run(env, paths, now, started, clock):
     if state.get("halt") or state.get("paused"):
         report("STOPPED", state)
         return 0
-    since = activation(paths)
-    if since is None:
-        report("NOT_ACTIVATED", state)
-        return 0
+    # Only a confirmed ACTIVE record reaches OCI. Pending, expired, missing and damaged
+    # records all stop here, before any client is created.
+    kind, record = activation_record(paths, now)
+    if kind != "ACTIVE":
+        code = "NOT_ACTIVATED" if kind == "DISABLED" else kind
+        report(code, state)
+        if kind in ("PENDING_EXPIRED", "ACTIVATION_INVALID") and alerts.due(kind, now):
+            send(env, f"{kind} · {REASONS[kind]}")
+        return int(kind == "ACTIVATION_INVALID")
+    since = parse_time(record["activated_at"])
     try:
         target = load_target(paths, env)
     except ConfigError:
@@ -480,6 +623,9 @@ def status_lines(env, paths, now):
     except StateError as error:
         state = None
         lines.append(f"상태 파일 · {error.code} · {REASONS[error.code]}")
+    kind, record = operating_state(paths, state, now)
+    expires = parse_time(record.get("expires_at"))
+    lines.append(f"활성화 상태 · {kind}" + (f" · 만료 {core.time_pair(expires)}" if expires else ""))
     if state is not None:
         halt = state.get("halt")
         mode = (f"HALT {halt}" if halt else "수동 중단" if state.get("paused")
@@ -1069,7 +1215,12 @@ COMMANDS = {"run": "command_run", "check": "command_check", "heartbeat": "comman
             "status": "command_status", "validate-config": "command_validate",
             "telegram-set": "command_telegram_set", "telegram-test": "command_telegram_test",
             "telegram-verify": "command_telegram_verify",
-            "telegram-status": "command_telegram_status"}
+            "telegram-status": "command_telegram_status",
+            "activation-pending": "command_activation_pending",
+            "activation-confirm": "command_activation_confirm",
+            "activation-state": "command_activation_state",
+            "activation-guard": "command_activation_guard",
+            "activation-disable": "command_activation_disable"}
 
 
 def main(argv=None, env=None):

@@ -11,8 +11,11 @@ name: OCI Micro deploy
 #   read-only check only (dry-run for it: mode=dry-run with plan=verify). No reboot, no IAM
 #   write, no configuration change.
 #   mode=telegram-test + plan_sha256: verify, then Telegram settings to the Micro and one
-#   test message. mode=activate + plan_sha256 (+ telegram_code): verify, every activation
-#   gate, then the retry timer is enabled. Neither starts a Plan or an Apply.
+#   test message. mode=activate + plan_sha256: verify, every activation gate, then
+#   PENDING_ACTIVATION and, once checked, ACTIVE. The receipt code comes from the secret
+#   TELEGRAM_CODE. Neither starts a Plan or an Apply.
+#   mode=approve + plan_sha256 + approve_month=YYYY-MM: one month's usage approval.
+#   mode=deactivate + plan_sha256: emergency stop of the retry timer; never cancels a job.
 #   mode=inspect: read-only console/boot state. mode=console-cleanup: Step B-2's own console
 #   histories only.
 #   mode=revoke-key: removes the one-time SSH key from the Micro's metadata after a run that
@@ -55,7 +58,7 @@ jobs:
           mode="$(sed -n 's/^mode=\([a-z-]*\)[[:space:]]*$/\1/p' .github/oci-deploy/request | tail -n 1)"
           echo "mode=${mode:-dry-run}" >> "$GITHUB_OUTPUT"
       - name: Deployment request (dry-run, inspect, or approved apply/resume)
-        if: ${{ !runner.debug && steps.request.outputs.mode != 'telegram-test' }}
+        if: ${{ !runner.debug && steps.request.outputs.mode != 'telegram-test' && steps.request.outputs.mode != 'activate' }}
         env:
           OCI_USER: ${{ secrets.OCI_USER }}
           OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
@@ -84,4 +87,20 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID != '' && 'set' || '' }}
           OCI_DEPLOY_TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           OCI_DEPLOY_TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -I -B scripts/oci_deploy.py request .github/oci-deploy/request
+      # Only this mode receives the receipt code from the Telegram test message. It is read
+      # from a secret so that it appears neither in a commit nor in a log.
+      - name: Activation (approved activate)
+        if: ${{ !runner.debug && steps.request.outputs.mode == 'activate' }}
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          OCI_RETRY_ENABLED: ${{ vars.OCI_RETRY_ENABLED }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && 'set' || '' }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID != '' && 'set' || '' }}
+          OCI_DEPLOY_TELEGRAM_CODE: ${{ secrets.TELEGRAM_CODE }}
         run: python -I -B scripts/oci_deploy.py request .github/oci-deploy/request

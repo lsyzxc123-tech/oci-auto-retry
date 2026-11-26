@@ -108,8 +108,11 @@ class MicroCase(unittest.TestCase):
         self.paths = micro.Paths(self.env)
         self.write("target.json", base.TARGET)
         self.approve("2026-11")
-        self.write("activation.json", {"activated_at": (NOW - timedelta(hours=1)).isoformat(),
-                                       "github_disabled_confirmed": True})
+        self.write("activation.json", {
+            "state": "ACTIVE", "requested_at": (NOW - timedelta(hours=1, minutes=1)).isoformat(),
+            "activated_at": (NOW - timedelta(hours=1)).isoformat(),
+            "confirmed_at": (NOW - timedelta(hours=1)).isoformat(),
+            "github_disabled_confirmed": True})
         (self.state_dir / "state.json").write_text('{"version": 1}\n')
         self.api = FakeOCI()
         self.sent = []

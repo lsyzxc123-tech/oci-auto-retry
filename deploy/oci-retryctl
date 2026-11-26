@@ -17,6 +17,11 @@ stack_id() { sed -n 's/^OCI_STACK_ID=//p' "$ETC/env" | tail -n 1; }
 # Runs the Python helper as the service account with a minimal environment, so files it
 # writes keep the service ownership and no root environment leaks into it.
 as_service() { runuser -u "$SVC" -- env -i PATH="$SAFE_PATH" OCI_STACK_ID="$(stack_id)" "$PY" -I -B "$APP" "$@"; }
+# Root-only helper commands (activation records, Telegram settings): minimal environment.
+as_root() { env -i PATH="$SAFE_PATH" OCI_RETRY_GROUP="$SVC" "$PY" -I -B "$APP" "$@"; }
+GUARD=oci-retry-pending-guard
+SELF="$(readlink -f "$0")"
+
 # Starts a oneshot unit and prints what that run logged. Returns the unit's own result.
 #
 # The journal position is taken before the start. A unit that finishes successfully and is
@@ -50,7 +55,9 @@ sudo oci-retryctl <명령>
                          OCI Billing 확인 후 이번 달/다음 달 무료 사용량 승인 기록
   validate               설정 형식만 확인
   enable --github-disabled
-                         GitHub Actions 방식이 꺼진 것을 확인한 뒤 20분 타이머 활성화
+                         GitHub Actions 방식이 꺼진 것을 확인한 뒤 20분 타이머 시작(미확정 상태)
+  confirm-activation     미확정 활성화를 확정(10분 안에 하지 않으면 서버가 스스로 끕니다)
+  activation-state       DISABLED / PENDING_ACTIVATION / ACTIVE / HALTED
   disable                타이머 비활성화(진행 중 실행은 최대 15분 안에 종료)
   stop-now               진행 중 실행 즉시 종료(사전 기록으로 다음 실행이 복구)
   clear-halt --yes [--force]
@@ -111,18 +118,51 @@ EOF
       exit 2
     fi
     as_service validate-config || die "설정을 먼저 고치세요"
-    tmp="$(mktemp "$ETC/.activation.XXXXXX")"
-    printf '{"activated_at": "%s", "github_disabled_confirmed": true}\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" > "$tmp"
-    chown "root:$SVC" "$tmp" && chmod 0640 "$tmp"
-    mv -f "$tmp" "$ETC/activation.json"
-    systemctl enable --now oci-retry.timer
+    # DISABLED -> PENDING_ACTIVATION. The record is written atomically; any other state is
+    # refused unchanged. No run calls OCI until confirm-activation.
+    as_root activation-pending
+    # Started for this boot only. confirm-activation makes it persistent, so a reboot while
+    # pending leaves the timer off.
+    systemctl start oci-retry.timer
+    # The server ends an unconfirmed activation by itself, one minute after it expires.
+    systemctl stop "$GUARD.timer" "$GUARD.service" 2>/dev/null || true
+    systemctl reset-failed "$GUARD.service" 2>/dev/null || true
+    if ! systemd-run --quiet --collect --on-active=11min --unit="$GUARD" "$SELF" guard; then
+      systemctl stop oci-retry.timer || true
+      as_root activation-disable
+      die "만료 감시를 걸지 못해 활성화를 취소했습니다"
+    fi
     systemctl list-timers oci-retry.timer --no-pager
-    echo "활성화됨 · 이 시각 이후 GitHub Actions Job이 보이면 MODE_CONFLICT로 중단합니다"
+    echo "PENDING_ACTIVATION · 10분 안에 확정: sudo oci-retryctl confirm-activation"
+    ;;
+  confirm-activation)
+    systemctl is-active --quiet oci-retry.timer || die "타이머가 실행 중이 아닙니다 · enable부터 다시 하세요"
+    systemctl enable oci-retry.timer
+    rc=0
+    as_root activation-confirm || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      "$SELF" guard || true   # an expired or damaged record: turn the timer off now
+      exit "$rc"
+    fi
+    systemctl stop "$GUARD.timer" 2>/dev/null || true
+    echo "활성화 확정 · 이 시각 이후 GitHub Actions Job이 보이면 MODE_CONFLICT로 중단합니다"
+    ;;
+  guard)
+    verdict="$(as_root activation-guard)" || verdict="GUARD_ERROR"
+    echo "$verdict"
+    if [[ "$verdict" != GUARD_OK* ]]; then
+      systemctl disable --now oci-retry.timer || true
+      echo "타이머 비활성화 · 확정되지 않았거나 읽을 수 없는 활성화 기록"
+    fi
+    ;;
+  activation-state)
+    as_root activation-state
     ;;
   disable)
+    # Any state -> DISABLED. Safe to repeat. Jobs already submitted to OCI are not cancelled.
     systemctl disable --now oci-retry.timer
-    rm -f "$ETC/activation.json"
+    systemctl stop "$GUARD.timer" "$GUARD.service" 2>/dev/null || true
+    as_root activation-disable
     if systemctl is-active --quiet oci-retry.service; then
       echo "진행 중 실행은 최대 15분 안에 끝납니다. 즉시 종료: sudo oci-retryctl stop-now"
     fi

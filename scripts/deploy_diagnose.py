@@ -214,9 +214,11 @@ def classify_check(code, output, unit=None):
 # ---------------------------------------------------------------------- activation gates
 
 GATE_NAMES = ("plan hash and Micro", "check PASS", "security PASS", "status PASS",
-              "GitHub retry off", "no Resource Manager job in progress", "no A1 instance",
-              "month approval valid", "no HALT or pending request", "not activated yet",
-              "OCI cost and free limits", "Telegram receipt verified", "one-time key expiry")
+              "activation state DISABLED", "GitHub retry off",
+              "no Resource Manager job in progress", "no A1 instance", "month approval valid",
+              "no HALT or pending request", "not activated yet", "OCI cost and free limits",
+              "Telegram receipt verified", "one-time key expiry", "env file root-only",
+              "port 111 closed or NFS in use")
 
 
 def check_gates(text, month):

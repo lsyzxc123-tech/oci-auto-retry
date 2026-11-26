@@ -341,15 +341,17 @@ class IndependentStepsTests(unittest.TestCase):
         # an active retry timer is caught by the configuration step before the checks in resume
         self.assertIn("재시도 타이머가 켜져", str(error))
 
-    def test_active_timer_fails_the_status_step(self):
-        fake = FakeMicro(resume=True, check_failures=0)
+    def test_status_reports_the_operating_state(self):
+        fake = FakeMicro(resume=True, check_failures=0, timer="enabled")
         d, requests, dep, fake, instance = resume_run(micro=fake)
         fake.source = instance
         fake("203.0.113.50", dep.key)
-        fake.timer = "enabled"
-        self.assertEqual(dep.run_status(fake), "FAIL")
+        self.assertEqual((dep.run_status(fake), dep.activation_state), ("PASS", "ACTIVE"))
+        fake.program("activation-disable")
         fake.timer = "disabled"
-        self.assertEqual(dep.run_status(fake), "PASS")
+        self.assertEqual((dep.run_status(fake), dep.activation_state), ("PASS", "DISABLED"))
+        (fake.config / "activation.json").write_text("{broken")
+        self.assertEqual((dep.run_status(fake), dep.activation_state), ("FAIL", "ACTIVATION_INVALID"))
         fake.online = False
         self.assertEqual(dep.run_status(fake), "NOT_RUN")
         self.assertEqual(dep.run_security(fake), "NOT_RUN")

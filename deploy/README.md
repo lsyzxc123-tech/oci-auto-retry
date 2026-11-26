@@ -254,11 +254,28 @@ sudo oci-retryctl status                          # 상태 요약
   - 설정·상태 파일·디스크 문제(하루 1회)
   - 매일 09:05 KST 생존 알림
   용량 부족(`CAPACITY_UNAVAILABLE`)은 정상적인 재시도 결과라 개별 메시지를 보내지 않습니다.
-- **활성화 전용 실행(activate)**: `mode=dry-run` + `plan=activate`로 해시를 받고, `mode=activate` + `plan_sha256` + `telegram_code`로 실행합니다.
-  - 조건 13개를 모두 충족해야 `oci-retryctl enable --github-disabled`를 실행합니다: 승인 해시·대상 Micro, check·security·status PASS, GitHub 재시도 꺼짐, 진행 중 Job 0건, A1·같은 이름 인스턴스 없음, 이번 달 승인 유효, HALT·대기 요청 없음, 미활성 상태, 비용·무료 한도, Telegram 수신 확인, 일회용 키 서버 만료.
+- **활성화 상태**: `DISABLED` → `PENDING_ACTIVATION` → `ACTIVE`(→ `HALTED`). OCI를 호출하는 것은 `ACTIVE`뿐입니다.
+  - `oci-retryctl enable --github-disabled`는 미확정 기록을 쓰고 타이머를 **이번 부팅 동안만** 시작합니다. 미확정 상태의 실행은 OCI를 호출하지 않습니다.
+  - `oci-retryctl confirm-activation`이 타이머를 영구 등록하고 `ACTIVE`로 확정합니다.
+  - 10분 안에 확정하지 않으면 서버가 스스로 타이머를 끄고 기록을 치웁니다(`oci-retryctl guard`, 11분 뒤 실행되도록 예약). 재부팅하면 타이머가 시작되지 않습니다.
+  - 활성화 기록이 없거나, 읽을 수 없거나, 형식이 다르면 실행하지 않습니다. 기록은 원자적으로 씁니다.
+  - `HALTED`는 `ACTIVE`에서 종료 결과나 수동 중단으로 재시도가 멈춘 상태입니다.
+- **활성화 전용 실행(activate)**: `mode=dry-run` + `plan=activate`로 해시를 받고, `mode=activate` + `plan_sha256`으로 실행합니다. 시험 메시지의 확인 코드는 GitHub Secret `TELEGRAM_CODE`로 전달합니다(요청 파일에 적지 않음).
+  - 먼저 서버 보안을 보완합니다. NFS 마운트가 없으면 `rpcbind.socket`·`rpcbind.service`를 끄고 포트 111 수신 종료를 확인합니다. env 파일이 root 600이고 서비스 계정이 읽지 못하는지 확인합니다.
+  - 조건 16개를 모두 충족해야 진행합니다: 승인 해시·대상 Micro, check·security·status PASS, 활성화 상태 DISABLED, GitHub 재시도 꺼짐, 진행 중 Job 0건, A1·같은 이름 인스턴스 없음, 이번 달 승인 유효, HALT·대기 요청 없음, 미활성 기록, 비용·무료 한도, Telegram 수신 확인, 일회용 키 서버 만료, env 파일 root 전용, 포트 111 정리.
+  - 미확정으로 켠 뒤 상태를 확인하고, 확정을 **한 번만** 보냅니다. 응답이 유실되면 확정을 다시 보내지 않고 서버 상태를 조회합니다.
   - 이 실행은 Plan·Apply를 시작하지 않습니다. 타이머는 :00/:20/:40(UTC)에만 실행되고, 경계 3분 전부터는 경계가 지난 뒤에 켭니다.
-  - 켠 뒤 타이머 상태를 확인하지 못하거나 일회용 키가 여전히 접속되면 `oci-retryctl disable`로 되돌립니다.
-  - OCI 쪽 쓰기는 일회용 키 메타데이터 갱신과 콘솔 캡처·삭제뿐입니다.
+  - 확인하지 못하거나 일회용 키가 여전히 접속되면 `oci-retryctl disable`로 되돌립니다.
+- **원격 중단(deactivate)**: `mode=dry-run` + `plan=deactivate`로 해시를 받고, `mode=deactivate` + `plan_sha256`으로 실행합니다.
+  - 필요한 것은 대상 Micro뿐입니다. 비용·점검·Telegram·승인 상태가 중단을 막지 않습니다.
+  - `oci-retryctl disable`로 타이머를 끄고 활성화 기록을 지웁니다. 실행 중인 재시도가 있으면 `stop-now`로 종료해 새 Plan·Apply 제출을 막습니다.
+  - **이미 OCI에 접수된 Job은 취소되지 않습니다.** 진행 중인 Job 수를 조회해 보고만 합니다.
+  - 타이머·서비스·활성화 기록을 다시 확인합니다. 반복 실행해도 결과가 같습니다.
+- **월간 승인(approve)**: `mode=dry-run` + `plan=approve` + `approve_month=YYYY-MM`으로 해시를 받고, 같은 값과 `plan_sha256`으로 실행합니다.
+  - 이번 달 또는 다음 달(UTC)만 받습니다. 과거 월과 형식이 다른 값은 거부합니다.
+  - 이번 달은 Usage API로 측정한 A1 사용량을, 다음 달은 0을 기록합니다. 비용 0, 미납 청구서 없음, 무료 한도 여유를 먼저 확인합니다.
+  - 해시에 월과 사용량이 들어 있어, 해시 승인이 곧 그 월의 승인입니다. 승인 없이 자동으로 갱신하지 않습니다.
+  - 프로그램은 갱신하지 않습니다. 기록 후 다시 읽어 대상 월 기록과 다른 달 기록의 보존을 확인합니다.
 - **일회용 키 정리 판정**: 정리는 다음 순서로 하고, 항목마다 따로 판정합니다. 확인하지 못한 항목은 "미확인"으로 남기고 완료로 처리하지 않습니다.
   1. 메타데이터 키 제거 후 OCI API로 다시 읽기
   2. 한 SSH 세션 안에서 키 삭제와 남은 일회용 키 수 확인

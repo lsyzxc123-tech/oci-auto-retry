@@ -195,7 +195,7 @@ class PlanTests(unittest.TestCase):
         import oci
 
         digests, allowlists = {}, {}
-        for kind in deploy.CHECK_ONLY_MODES:
+        for kind in ("verify", "telegram-test", "activate"):
             d, requests, digest, _ = prepared(kind)
             self.assertEqual(requests["mode"], kind)
             for absent in ("launch_instance", "recover", "dynamic_group", "policy"):
@@ -212,9 +212,13 @@ class PlanTests(unittest.TestCase):
         activation = requests["activation"]
         self.assertFalse(activation["starts_plan_or_apply"])
         self.assertEqual(activation["rollback"], "oci-retryctl disable")
-        self.assertEqual(len(activation["gates"]), 13)
-        self.assertEqual(requests["steps"][-5:], ["gates", "telegram_verify", "enable", "post_check",
-                                                  "revoke_key"])
+        self.assertEqual(len(activation["gates"]), 16)
+        self.assertEqual(requests["steps"][-8:], [
+            "host_hardening", "gates", "telegram_verify", "enable_pending", "check_pending",
+            "confirm", "check_active", "revoke_key"])
+        self.assertFalse(activation["pending_calls_oci"])
+        self.assertTrue(activation["confirm_is_sent_once"])
+        self.assertEqual(activation["states"], ["DISABLED", "PENDING_ACTIVATION", "ACTIVE", "HALTED"])
         self.assertIn("activate · 기존 Micro", dry.text(d))
         self.assertIn("이 실행은 Plan·Apply를 시작하지 않음", dry.text(d))
 
@@ -312,17 +316,22 @@ class ActivationTests(unittest.TestCase):
         d, dep, fake, instance, waits = self.ready()
         self.assertIsNone(run(dep), dry.text(d)[-2500:])
         report = dry.text(d)
-        self.assertEqual(report.count("- 조건 · "), 13)
+        self.assertEqual(report.count("- 조건 · "), 16)
         self.assertNotIn("미충족", report)
         commands = [c for c in fake.commands if "oci-retryctl" in c or "oci-retry." in c]
         enable = "sudo -n oci-retryctl enable --github-disabled"
-        self.assertEqual(commands.count(enable), 1)
+        confirm = "sudo -n oci-retryctl confirm-activation"
+        self.assertEqual((commands.count(enable), commands.count(confirm)), (1, 1))
+        self.assertLess(commands.index(enable), commands.index(confirm))
+        self.assertEqual(fake.activation_state(), "ACTIVE")
+        self.assertIn("미확정 상태 · 상태 PENDING_ACTIVATION · 타이머 active", report)
+        self.assertIn("확정 후 상태 · 상태 ACTIVE · 타이머 enabled/active", report)
         for earlier in ("sudo -n oci-retryctl check", "sudo -n oci-retryctl security",
                         "sudo -n oci-retryctl status", "sudo -n oci-retryctl telegram-verify",
                         "sudo -n oci-retryctl telegram-status"):
             self.assertLess(commands.index(earlier), commands.index(enable), earlier)
         self.assertEqual(fake.timer, "enabled")
-        self.assertIn("자동 재시도 · 활성화 · 첫 실행은 다음 :00/:20/:40(UTC) 경계", report)
+        self.assertIn("자동 재시도 · ACTIVE 확정 · 첫 실행은 다음 :00/:20/:40(UTC) 경계", report)
         # this run never starts the retry service or a retry itself
         for command in fake.commands:
             self.assertNotRegex(command, r"start oci-retry\.service|micro_retry\.py run|"
@@ -371,12 +380,13 @@ class ActivationTests(unittest.TestCase):
         self.blocked(lambda d, dep, fake: None, "security FAIL",
                      fake=FakeMicro(check_failures=0, resume=True, imds="가능 · 노출"))
 
-        def already_on(d, dep, fake):
-            fake.timer = "enabled"
-        d, dep, fake, instance, waits = self.ready()
-        already_on(d, dep, fake)
-        self.assertIn("status FAIL", str(run(dep)))
+        # already ACTIVE: status reads fine, but activation needs DISABLED
+        d, dep, fake, instance, waits = self.ready(
+            fake=FakeMicro(check_failures=0, resume=True, timer="enabled"))
+        error = run(dep)
+        self.assertIn("활성화 상태 DISABLED", str(error))
         self.assertNotIn("sudo -n oci-retryctl enable --github-disabled", fake.commands)
+        self.assertEqual(fake.activation_state(), "ACTIVE")  # left exactly as it was
 
     def test_github_retry_cost_and_key_expiry_gates(self):
         def github(d, dep, fake):
@@ -416,17 +426,22 @@ class ActivationTests(unittest.TestCase):
         self.assertIsNone(run(dep), dry.text(d)[-1500:])
         self.assertEqual(fake.timer, "enabled")
 
-    def test_unconfirmed_activation_is_rolled_back(self):
+    def test_pending_that_cannot_be_confirmed_is_rolled_back(self):
         d, dep, fake, instance, waits = self.ready()
-        fake.enable_works = False  # the command returns but the timer is not on
+        fake.enable_works = False  # the command returns but nothing is pending
         error = run(dep)
-        self.assertIn("활성화 후 상태를 확인하지 못해 되돌렸습니다", str(error))
+        self.assertIn("미확정 활성화를 확인하지 못해 되돌렸습니다", str(error))
         self.assertIn("sudo -n oci-retryctl disable", fake.commands)
-        self.assertEqual(fake.timer, "disabled")
+        self.assertNotIn("sudo -n oci-retryctl confirm-activation", fake.commands)
+        self.assertEqual((fake.timer_on, fake.activation_state()), (False, "DISABLED"))
         d, dep, fake, instance, waits = self.ready()
-        fake.service_state = "activating"  # a retry run started during activation
+        fake.service_state = "activating"  # a retry run started while pending
         self.assertIsNotNone(run(dep))
-        self.assertEqual(fake.timer, "disabled")
+        self.assertEqual((fake.timer_on, fake.activation_state()), (False, "DISABLED"))
+        d, dep, fake, instance, waits = self.ready()
+        fake.confirm = "fail"
+        self.assertIn("활성화를 확정하지 못해 되돌렸습니다", str(run(dep)))
+        self.assertEqual((fake.timer_on, fake.activation_state()), (False, "DISABLED"))
 
     def test_key_that_still_logs_in_after_activation_undoes_it(self):
         d, dep, fake, instance, waits = self.ready()
@@ -441,7 +456,7 @@ class ActivationTests(unittest.TestCase):
         with patch.object(deploy.Deploy, "billing", lambda self: None):
             self.assertEqual(dep.run(NOW), 1)
         self.assertIn("활성화 되돌림 · 일회용 키가 아직 접속됨", dry.text(d))
-        self.assertEqual(fake.timer, "disabled")
+        self.assertEqual((fake.timer_on, fake.activation_state()), (False, "DISABLED"))
 
     def test_never_enabled_close_to_a_timer_boundary(self):
         at = datetime(2026, 11, 27, 3, 18, 30, tzinfo=timezone.utc)  # 90 s before :20
@@ -468,7 +483,7 @@ class GateTests(unittest.TestCase):
         gates = dx.check_gates("\n".join(PASSING_CHECK_LINES), "2026-12")  # month changed
         self.assertEqual([name for name, ok, _ in gates if not ok], ["2026-12 운영 승인 유효"])
         self.assertEqual([ok for _, ok, _ in dx.check_gates("", "2026-11")], [False] * 5)
-        self.assertEqual(len(dx.GATE_NAMES), 13)
+        self.assertEqual(len(dx.GATE_NAMES), 16)
 
 
 class EntryPointTests(unittest.TestCase):
@@ -488,19 +503,20 @@ class EntryPointTests(unittest.TestCase):
             self.assertIn("plan_sha256이 필요합니다", text)
             run_apply.assert_not_called()
 
-    def test_code_only_for_activate_and_only_six_digits(self):
+    def test_receipt_code_comes_from_the_secret_never_from_the_request_file(self):
         digest = "a" * 64
-        for request in (f"mode=verify\nplan_sha256={digest}\ntelegram_code=123456\n",
-                        f"mode=activate\nplan_sha256={digest}\ntelegram_code=12345\n",
-                        f"mode=activate\nplan_sha256={digest}\ntelegram_code=12345a\n"):
-            code, text, run_apply = self.main(request)
-            self.assertEqual(code, 2, request)
-            run_apply.assert_not_called()
-        code, text, run_apply = self.main(f"mode=activate\nplan_sha256={digest}\ntelegram_code=123456\n",
-                                          env={"OCI_DEPLOY_TELEGRAM_BOT_TOKEN": TOKEN})
-        self.assertEqual(run_apply.call_args.kwargs["mode"], "activate")
+        code, text, run_apply = self.main(f"mode=activate\nplan_sha256={digest}\ntelegram_code=123456\n")
+        self.assertEqual(code, 2)
+        self.assertIn("요청 파일에 적지 않습니다", text)
+        run_apply.assert_not_called()
+        code, text, run_apply = self.main(f"mode=activate\nplan_sha256={digest}\n",
+                                          env={"OCI_DEPLOY_TELEGRAM_CODE": "123456"})
         self.assertEqual(run_apply.call_args.kwargs["options"]["telegram_code"], "123456")
-        self.assertNotIn(TOKEN, text)
+        self.assertNotIn("123456", text)
+        for bad in ("12345", "1234567", "12345a", " 123456"):
+            code, text, run_apply = self.main(f"mode=activate\nplan_sha256={digest}\n",
+                                              env={"OCI_DEPLOY_TELEGRAM_CODE": bad})
+            self.assertEqual(run_apply.call_args.kwargs["options"]["telegram_code"], "")
 
 
 class WorkflowTests(unittest.TestCase):
@@ -518,6 +534,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(step["env"]["OCI_DEPLOY_TELEGRAM_BOT_TOKEN"], "${{ secrets.TELEGRAM_BOT_TOKEN }}")
         general = next(s for s in self.steps if str(s.get("name", "")).startswith("Deployment request"))
         self.assertIn("steps.request.outputs.mode != 'telegram-test'", general["if"])
+        self.assertIn("steps.request.outputs.mode != 'activate'", general["if"])
+        with_code = [s for s in self.steps if "OCI_DEPLOY_TELEGRAM_CODE" in (s.get("env") or {})]
+        self.assertEqual(len(with_code), 1)
+        self.assertIn("steps.request.outputs.mode == 'activate'", with_code[0]["if"])
+        self.assertEqual(with_code[0]["env"]["OCI_DEPLOY_TELEGRAM_CODE"], "${{ secrets.TELEGRAM_CODE }}")
+        self.assertNotIn("OCI_DEPLOY_TELEGRAM_BOT_TOKEN", with_code[0]["env"])
+        self.assertNotIn("OCI_DEPLOY_TELEGRAM_CODE", step["env"])
         for value in general["env"].values():
             self.assertNotIn(value, ("${{ secrets.TELEGRAM_BOT_TOKEN }}",
                                      "${{ secrets.TELEGRAM_CHAT_ID }}"))

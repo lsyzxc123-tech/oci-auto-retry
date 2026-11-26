@@ -142,10 +142,25 @@ class FakeMicro:
         self.src = {}
         self.root = Path(tempfile.mkdtemp(prefix="oci-retry-fake-micro-"))
         self.home, self.dest = self.root / "authorized_keys", self.root / "keys" / "ubuntu"
-        self.config = self.root / "etc"
+        self.config, self.state_dir = self.root / "etc", self.root / "state"
         self.config.mkdir()
+        self.state_dir.mkdir()
         (self.config / "env").write_text("# comment\nOCI_STACK_ID=stack\nTELEGRAM_BOT_TOKEN=\n"
                                          "TELEGRAM_CHAT_ID=\n")
+        (self.config / "approval.json").write_text(json.dumps([
+            {"month": "2026-11", "oci_free_reviewed": True, "oci_ocpu_hours": 0, "oci_gb_hours": 0}]))
+        (self.state_dir / "state.json").write_text('{"version": 1}\n')
+        self.timer_running = False
+        self.confirm = "ok"   # "fail", "lost" (applied, answer lost), "lost-unapplied"
+        self.state_query_fails = self.confirm_sent = False
+        self.nfs_mounts, self.rpcbind, self.rpcbind_stops = 0, True, True
+        self.env_mode, self.env_readable = "600 root:root", False
+        if self.timer == "enabled":  # a Micro that is already ACTIVE
+            (self.config / "activation.json").write_text(json.dumps({
+                "state": "ACTIVE", "requested_at": (NOW - timedelta(hours=1)).isoformat(),
+                "activated_at": (NOW - timedelta(hours=1)).isoformat(),
+                "confirmed_at": (NOW - timedelta(hours=1)).isoformat(),
+                "github_disabled_confirmed": True}))
         self.keysync = OLD_KEYSYNC
         self.source = None  # the instance whose metadata the Micro reads
         self.now = NOW
@@ -263,8 +278,8 @@ class FakeMicro:
             return 0, b""
         if "is-enabled oci-retry.timer" in command:
             return (0 if self.timer == "enabled" else 1), f"{self.timer}\n".encode()
-        if "test -e /etc/oci-retry/activation.json" in command:
-            return 1, b""
+        if command == "test -e /etc/oci-retry/activation.json":
+            return (0 if (self.config / "activation.json").exists() else 1), b""
         if command in DIAGNOSTIC_COMMANDS:
             return 0, self.diagnostic_text.encode()
         if command == dx.RESULT_COMMAND:
@@ -280,21 +295,73 @@ class FakeMicro:
             return 0, (f"- 정보 · 자동화 서버 OCID · {MICRO}\n" + "\n".join(self.check_lines)
                        + "\nCHECK_PASSED\nUNIT_RESULT · oci-retry-check.service · exit 0\n").encode()
         if "oci-retryctl telegram-" in command:
-            return self.telegram(command.rsplit("oci-retryctl ", 1)[1], stdin)
+            return self.program(command.rsplit("oci-retryctl ", 1)[1], stdin)
         if "oci-retryctl enable --github-disabled" in command:
-            if self.enable_works:
+            if not self.enable_works:
+                return 0, b""
+            code, out = self.program("activation-pending")
+            if code == 0:
+                self.timer_running = True  # started for this boot, not yet persistent
+            return code, out
+        if "oci-retryctl confirm-activation" in command:
+            self.confirm_sent = True
+            if self.confirm == "fail":
+                return 1, "ACTIVATION_NOT_CONFIRMED\n".encode()
+            if self.confirm == "lost-unapplied":
+                return 255, b""
+            code, out = self.program("activation-confirm")
+            if code == 0:
                 self.timer = "enabled"
-            return 0, b"enabled\n"
+            return (255, b"") if self.confirm == "lost" else (code, out)
+        if "oci-retryctl activation-state" in command:
+            if self.state_query_fails and self.confirm_sent:  # unreachable after the confirm
+                return 255, b""
+            return self.program("activation-state")
+        if "oci-retryctl guard" in command:
+            code, out = self.program("activation-guard")
+            if b"GUARD_OK" not in out:
+                self.timer, self.timer_running = "disabled", False
+            return code, out
         if "oci-retryctl disable" in command:
-            self.timer = "disabled"
-            return 0, "비활성화됨\n".encode()
+            self.timer, self.timer_running = "disabled", False
+            code, out = self.program("activation-disable")
+            return code, out + "비활성화됨\n".encode()
+        if "oci-retryctl stop-now" in command:
+            self.service_state = "inactive"
+            return 0, "종료됨\n".encode()
+        if "oci-retryctl approve " in command:
+            return self.program("approve", arguments=command.rsplit("approve ", 1)[1].split())
+        if command == "sudo -n cat /etc/oci-retry/approval.json":
+            return 0, (self.config / "approval.json").read_bytes()
         if command == "systemctl is-active oci-retry.timer":
-            return 0, (b"active\n" if self.timer == "enabled" else b"inactive\n")
+            return 0, (b"active\n" if self.timer_on else b"inactive\n")
         if command == "systemctl is-active oci-retry.service":
             return 3, f"{self.service_state}\n".encode()
+        if "test -e /etc/oci-retry/activation.json; echo ACTIVATION_RECORD" in command:
+            exists = (self.config / "activation.json").exists()
+            return 0, f"ACTIVATION_RECORD={0 if exists else 1}\n".encode()
+        if command.startswith("echo NFS_MOUNTS="):
+            return 0, f"NFS_MOUNTS={self.nfs_mounts}\nnfs-common,\n".encode()
+        if "systemctl disable --now rpcbind.socket rpcbind.service" in command:
+            self.rpcbind = not self.rpcbind_stops
+            return 0, b""
+        if command.startswith("ss -H -lntu | grep -cE ':111"):
+            return 0, (b"4\n" if self.rpcbind else b"0\n")
+        if command.startswith("systemctl is-active rpcbind.socket"):
+            word = "active" if self.rpcbind else "inactive"
+            return 0, f"{word}\n{word}\ndisabled\ndisabled\n".encode()
+        if command == "sudo -n stat -c '%a %U:%G' /etc/oci-retry/env":
+            return 0, f"{self.env_mode}\n".encode()
+        if command == "sudo -n runuser -u oci-retry -- test -r /etc/oci-retry/env":
+            return (0 if self.env_readable else 1), b""
+        if command.startswith("sudo -n awk -F= '/^TELEGRAM_"):
+            lines = [line.split("=", 1) for line in (self.config / "env").read_text().splitlines()
+                     if line.startswith("TELEGRAM_")]
+            return 0, "".join(f"{k}={'<set>' if v else '<empty>'}\n" for k, v in lines).encode()
         if "oci-retryctl status" in command:
-            active = self.timer == "enabled"
-            return 0, (f"운영 · {'재시도 중' if active else '비활성'}\n"
+            active = self.timer_on
+            return 0, (f"활성화 상태 · {self.activation_state()}\n"
+                       f"운영 · {'재시도 중' if active else '비활성'}\n"
                        f"재시도 타이머 · {'active' if active else 'inactive'} · 활성화 기록 "
                        f"{'2026-11-26 12:00:00 UTC / 2026-11-26 21:00:00 KST' if active else '없음'}\n"
                        "승인 · 2026-11 등록\n").encode()
@@ -304,10 +371,15 @@ class FakeMicro:
             return 0, b"CONFIG_OK\n"
         return 0, b"ok\n"
 
-    def telegram(self, name, stdin):
-        """The real Telegram commands of the shipped program against this fake's config dir.
-        Nothing leaves the process: sending is captured."""
-        paths = micro_retry.Paths({"OCI_RETRY_CONFIG_DIR": str(self.config)})
+    @property
+    def timer_on(self):
+        return self.timer == "enabled" or self.timer_running
+
+    def program(self, name, stdin=None, arguments=None):
+        """The real root commands of the shipped program against this fake's /etc and /var/lib.
+        Nothing leaves the process: Telegram sending is captured, the clock is the fake's."""
+        paths = micro_retry.Paths({"OCI_RETRY_CONFIG_DIR": str(self.config),
+                                   "OCI_RETRY_STATE_DIR": str(self.state_dir)})
         out = io.StringIO()
 
         def capture(request, timeout):
@@ -315,12 +387,22 @@ class FakeMicro:
                 raise OSError("telegram down")
             self.telegram_messages.append(json.loads(request.data)["text"])
             return contextlib.nullcontext()
-        function = getattr(micro_retry, micro_retry.COMMANDS[name])
-        arguments = ({}, paths, io.StringIO((stdin or b"").decode())) \
-            if name in ("telegram-set", "telegram-verify") else ({}, paths)
-        with contextlib.redirect_stdout(out), patch.object(retry, "open_request", capture):
-            code = function(*arguments)
+        with contextlib.redirect_stdout(out), patch.object(retry, "open_request", capture), \
+                patch.object(retry, "utcnow", return_value=self.now):
+            if name == "approve":
+                code = micro_retry.command_approve({}, paths, arguments)
+            elif name in ("telegram-set", "telegram-verify"):
+                code = getattr(micro_retry, micro_retry.COMMANDS[name])(
+                    {}, paths, io.StringIO((stdin or b"").decode()))
+            else:
+                code = getattr(micro_retry, micro_retry.COMMANDS[name])({}, paths)
         return code, out.getvalue().encode()
+
+    def telegram(self, name, stdin):
+        return self.program(name, stdin)
+
+    def activation_state(self):
+        return self.program("activation-state")[1].decode().split(" · ")[1].strip()
 
     def check(self, command, stdin=None, timeout=600, ok=(0,)):
         code, output = self.run(command, stdin, timeout)

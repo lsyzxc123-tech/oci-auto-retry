@@ -117,12 +117,21 @@ class ShellTests(unittest.TestCase):
             if re.search(r"oci-retry\.timer", code):
                 self.assertNotRegex(code, r"\b(enable|start|disable|stop|restart|mask)\b", line)
 
-    def test_only_ctl_enable_turns_the_retry_timer_on(self):
+    def test_only_ctl_turns_the_retry_timer_on_and_only_in_two_steps(self):
         text = (DEPLOY / "oci-retryctl").read_text()
-        self.assertEqual(len(re.findall(r"enable --now oci-retry\.timer", text)), 1)
-        block = text.split("  enable)", 1)[1].split(";;", 1)[0]
-        self.assertIn('"${1:-}" != "--github-disabled"', block)
-        self.assertLess(block.index("validate-config"), block.index("enable --now"))
+        # started for this boot by `enable` (pending), made persistent only by confirm-activation
+        self.assertEqual(len(re.findall(r"systemctl start oci-retry\.timer", text)), 1)
+        self.assertEqual(len(re.findall(r"systemctl enable oci-retry\.timer", text)), 1)
+        self.assertNotIn("enable --now oci-retry.timer", text)
+        enable = text.split("  enable)", 1)[1].split(";;", 1)[0]
+        self.assertIn('"${1:-}" != "--github-disabled"', enable)
+        self.assertLess(enable.index("validate-config"), enable.index("activation-pending"))
+        self.assertLess(enable.index("activation-pending"), enable.index("systemctl start oci-retry.timer"))
+        self.assertIn("systemd-run", enable)
+        self.assertNotIn("systemctl enable", enable)
+        confirm = text.split("  confirm-activation)", 1)[1].split(";;", 1)[0]
+        self.assertLess(confirm.index("systemctl enable oci-retry.timer"),
+                        confirm.index("activation-confirm"))
 
 
 class HygieneTests(unittest.TestCase):
