@@ -435,12 +435,9 @@ class Probe:
             r.row(f"리소스 {kind}", ", ".join(sorted(kinds[kind])))
         for text in sources.values():
             for match in re.finditer(r'resource\s+"oci_core_instance"\s+"([\w-]+)"\s*\{', text):
-                body = text[match.end():match.end() + 4000]
-                shown = re.search(r'display_name\s*=\s*"([^"$]{1,128})"', body)
-                shape = re.search(r'shape\s*=\s*"([^"$]{1,64})"', body)
-                r.row(f"oci_core_instance.{match.group(1)}",
-                      f"display_name {shown.group(1) if shown else '변수/식'} · "
-                      f"shape {shape.group(1) if shape else '변수/식'}")
+                # A text scan cannot tell the instance's display_name from a nested block's,
+                # so only the address is shown; oci_deploy.py reads the real values from the Plan.
+                r.row(f"oci_core_instance.{match.group(1)}", "정확한 값은 배포 드라이런의 Plan 기준")
         for flag in ("provisioner", "remote-exec", "local-exec", "tls_private_key", "module "):
             if any(flag in text for text in sources.values()):
                 r.row("검토 필요 구문", flag.strip())

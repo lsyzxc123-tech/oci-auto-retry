@@ -38,6 +38,59 @@
 - 03:14 APPLY 실패 원인(용량 부족 추정)은 아직 확인하지 않았습니다. 사전 검증에서 Job 로그의 오류 분류만 읽습니다.
 - Oracle 문서의 A1 Always Free는 2 OCPU / 12 GB입니다. 목표 서버(2 OCPU / 12 GB / 100 GB)가 이 한도를 꽉 채웁니다.
 
+## 단계 A 결과: 배포 도구와 드라이런(2026-11-26 09:56 UTC)
+
+드라이런 5회(모두 읽기 전용, 생성·변경·삭제 요청 0건). 앞의 4회는 의도대로 **중단**했고, 원인을 고친 5회차가 **진행 가능**으로 끝났습니다.
+
+| 회차 | 결과 | 원인과 조치 |
+| --- | --- | --- |
+| 1 | 중단 3건 | 계정 API 2건 `UNKNOWN_ERROR`, ARM 목표 검증 실패. 오류 코드와 Plan 항목별 진단을 추가함 |
+| 2 | 중단 3건 | 계정 API: 응답이 목록이 아닌 collection(`items`)이라 생긴 **내 코드 오류**(TypeError). Plan: 공급자 주소가 `registry.terraform.io/hashicorp/oci` |
+| 3 | 중단 1건 | 계정 유형 확인 성공. 공급자 주소는 레거시 `hashicorp/oci`도 허용(그 외 주소는 계속 거부). Plan 검증이 여전히 실패 |
+| 4 | 중단 1건 | 원인 확정: 설정하지 않은 optional+computed 필드 8개가 "known after apply"(미정)로 표시됨 |
+| 5 | **진행 가능** | 미정 필드는 Plan의 `configuration`에 설정이 없을 때만 허용. 설정된 식이 만든 미정값이나 `configuration` 누락은 계속 거부 |
+
+공통 검증기(`scripts/oci_retry.py`) 수정 2건은 Micro 방식뿐 아니라 **PR #2의 GitHub 재시도에도 필요한 수정**입니다. 수정 전 검증기는 이 Stack의 실제 Plan을 항상 거부하므로, 첫 Plan에서 `PLAN_VALIDATION_FAILED`로 멈췄을 것입니다(안전한 쪽으로 실패하지만 동작은 하지 않음). 기존 테스트 113개는 파일 변경 없이 통과합니다.
+
+### 계정 유형·비용 판정
+
+| 항목 | 결과(실측) |
+| --- | --- |
+| OSP Gateway | `plan_type FREE_TIER`, `upgrade_state PROMO`, `account_type PERSONAL` |
+| Tenant Manager | `payment_model FREE_TRIAL`, `tier FREE_AND_TRIAL`, 프로모션(체험 크레딧) `ACTIVE`, 만료일은 API가 반환하지 않음 |
+| 판정 | **Free Tier 계정의 Free Trial(체험 크레딧 사용 가능) 기간**입니다. 이전 보고에서 A1 한도 41코어·VCN 4개를 근거로 "PAYG로 보인다"고 한 추정은 틀렸고, 큰 한도는 체험 기간 때문입니다 |
+| 이번 달 비용 | 청구 예정 0.00, 금액이 발생한 SKU 없음, A1 사용 0시간 |
+| 생성할 리소스 | E2.1.Micro 1대(Always Free 2대 중 1), 부트 50 GB, VPU 10, 임시 공인 IP. 예약 IP·추가 볼륨·백업 없음 |
+| 지속 무료 판정 | 계획된 리소스와 ARM 목표(2 OCPU / 12 GB / 100 GB)는 모두 Always Free Shape·용량 안입니다(스토리지 150 / 200 GB, A1은 무료 한도 전부). 체험 크레딧이 필요한 리소스는 만들지 않으므로 체험 종료 후에도 유지되는 것이 문서상 조건입니다 |
+| 남는 확인 | OCI가 실제로 Always Free로 분류했는지는 생성 후에만 확인할 수 있습니다. 단계 B 직후와 다음 날 Usage API 비용 0을 다시 확인하고, 0이 아니면 즉시 보고합니다 |
+
+### 확정된 입력값(마스킹)
+
+- Micro Subnet: Terraform 상태의 `oci_core_subnet.generated_oci_core_subnet` → `ai-media-subnet`(…xyiaeq, 10.0.0.0/24, VCN …lcmrpa). 공개 Subnet이며 상태의 Internet Gateway(…tewzwq)로 가는 기본 경로가 있습니다. 나머지 중복 VCN 3개는 사용하지 않습니다.
+- Micro 이미지: `Canonical-Ubuntu-24.04-Minimal-2026.11.05-0`(…q2rl4a, 플랫폼 이미지).
+- ARM 목표(저장된 Plan 2026-11-26 03:17 UTC 기준):
+  - 주소 `oci_core_instance.generated_oci_core_instance`, 표시 이름 `ai-media-group`. 이전 보고의 `ai-media-vnic`은 조사 도구가 VNIC 이름을 잘못 읽은 값이며, 해당 출력은 제거했습니다.
+  - VM.Standard.A1.Flex 2 OCPU / 12 GB / 부트 100 GB(VPU 10), 이미지 …ga34za
+  - `config_sha256 e9b29aed…7645`, `ssh_sha256 56c992e5…cbe6`
+- 최근 실패한 Apply(03:14 UTC): `CAPACITY_UNAVAILABLE`(용량 부족 확인).
+- **승인 대상 계획 해시: `plan_sha256 = 1590559d8784b297c0adb2243d9313d404e0b193ce6887ef42bb5d7963ac2bd0`**
+  - 이미지·Subnet·cloud-init·설치 코드·Policy 문장·ARM 목표 중 하나라도 바뀌면 해시가 바뀝니다. 그러면 단계 B는 거부하고, 새 드라이런과 재승인이 필요합니다.
+- Telegram Secret: **등록되어 있지 않습니다**. 이대로면 Micro의 성공·오류·생존 알림이 전송되지 않습니다.
+
+### 실패 시 복구 절차
+
+| 상황 | 결과 | 복구 |
+| --- | --- | --- |
+| 사전 검증 실패 | 아무것도 만들지 않음 | 원인 해결 후 새 드라이런 |
+| `LaunchInstance` 용량 부족·거부 | 리소스 없음 | 다시 실행 |
+| 생성 요청 후 Workflow 중단 | 인스턴스가 만들어졌을 수 있음 | 다시 실행하면 이름·태그로 찾아 재사용합니다. 24시간 안에는 같은 `opc-retry-token`을 OCI가 중복 처리하지 않습니다. 같은 이름이 2개 이상이면 중단합니다. **새 Micro를 또 만들지 않습니다** |
+| 사양 불일치(부트 크기·Subnet 등) | 중단, 삭제하지 않음 | 보고 후 사용자가 결정(종료는 별도 승인) |
+| SSH 설치 중 실패 | 서버는 남음 | 다시 실행하면 새 일회용 키를 사용자 지정 메타데이터 `oci-retry-ssh-keys`로 넣습니다. keysync가 5분 안에 반영하면 접속해 `install.sh`를 이어서 실행합니다(반복 안전) |
+| IAM 생성 중 실패 | 일부만 생성됐을 수 있음 | 다시 실행하면 같은 이름·내용은 재사용하고, 내용이 다르면 중단합니다 |
+| 읽기 전용 검증 실패(정책 반영 지연) | 서버·IAM 유지 | 검증만 다시 실행 |
+| 접속 수단 상실 | 서버 정상 | 관리자가 `UpdateInstance`로 `oci-retry-ssh-keys`에 공개 키를 넣으면 5분 안에 접속 가능. 비우면 회수 |
+| Micro 복구 불가 | ARM 목표와 Stack은 영향 없음 | 종료와 재배포(별도 승인). 재시도를 켜기 전이라 잃을 대기 요청이 없습니다 |
+
 ## 실행 계획(승인 대기)
 
 ### 단계 A. 배포 도구 구현과 드라이런(쓰기 없음)
@@ -52,6 +105,18 @@
 - Actions 사용량은 약 1분입니다.
 
 ### 단계 B. 실제 배포(드라이런 결과를 승인한 뒤 1회)
+
+구현 상태:
+
+- **구현·테스트 완료**(배선 안 함):
+  - 생성 요청 재사용 검사, 생성 후 사양 검증(부트 50 GB·VPU 10·Subnet·공인 IP)
+  - 복구 키 메타데이터 갱신, Dynamic Group·Policy 생성·재사용
+  - 승인 해시에 묶인 쓰기 허용 목록. 실제 SDK 요청으로 생성·변경·삭제가 차단되는지 테스트함
+- **남은 구현**(단계 B 승인 후, 실행 전에 별도 커밋과 테스트):
+  - SSH 설치 순서 처리: 일회용 키, cloud-init 완료 대기, 복사, `install.sh`, 설정 기록, 키 제거
+  - 11월 승인 기록: 배포 직전 사용량 재확인 후 `approve 2026-11 <실측> --reviewed`
+  - Workflow의 apply Job: `OCI_DEPLOY_STEP=B`와 승인 해시 필요
+- 현재 `scripts/oci_deploy.py`는 `dry-run` 외 모드를 거부합니다. Workflow에도 apply Job이 없습니다.
 
 | 순서 | 요청 | 내용 | 비용 |
 | --- | --- | --- | --- |

@@ -210,8 +210,8 @@ class ProbeRunTests(unittest.TestCase):
         self.assertNotIn("AAAAfixture", text)
         self.assertIn(hashlib.sha256(b"ssh-ed25519 AAAAfixture").hexdigest(), text)
         self.assertIn(f"config_sha256 · {retry.archived_digest(stack_zip())}", text)
-        self.assertIn("oci_core_instance.arm · display_name ai-media-arm · shape VM.Standard.A1.Flex",
-                      text)
+        self.assertIn("oci_core_instance.arm · 정확한 값은 배포 드라이런의 Plan 기준", text)
+        self.assertNotIn("ai-media-arm", text)
         self.assertIn("리소스 oci_core_vcn · main", text)
         self.assertNotIn("검토 필요 구문", text)
 
