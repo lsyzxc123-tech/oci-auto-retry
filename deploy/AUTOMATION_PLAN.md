@@ -125,6 +125,22 @@
   - 공통 검증기를 PR #2와 병합했고, README 보안 절을 고쳤습니다.
   - 요청에 `env`·`approve_month`를 넣고 Telegram 여부는 뺐습니다(배포와 분리).
 
+### 단계 B-2 실행 기록(2026-11-26, Actions run 45804031040)
+
+- 사전 검증과 승인 해시 `b48e2f32…08af2` 일치를 확인했습니다.
+- **Micro 1대 생성**(…e6roba). 사양 검증 통과: E2.1.Micro, 부트 50 GB / VPU 10, 계획 Subnet, 임시 공인 IP.
+- 이후 SSH 호스트 키 수집 단계에서 `CaptureConsoleHistory`가 **HTTP 400 LimitExceeded**로 실패해 중단했습니다(launch 후 약 15분).
+  - 그 전 캡처에서 호스트 키 블록을 찾지 못한 것으로 보입니다.
+  - 추정 원인(미검증): cloud-init의 패키지 업그레이드가 끝나기 전이라 키 출력(runcmd)이 아직 실행되지 않았고, 반복 캡처가 콘솔 기록 개수 한도에 걸렸습니다.
+- **수행되지 않은 단계**: SSH 접속, 프로그램 설치, `OCI_TARGET`, 11월 승인 기록, Dynamic Group·Policy, check·security, 키 회수 확인, 배포 후 비용 확인.
+- 직후 읽기 전용 조사(11:08 UTC):
+  - `oci-retry-micro` RUNNING, Micro 한도 사용 1 / 가용 1, 부트 50 GB, 예약 IP 0
+  - Dynamic Group 0, Policy는 기존 1개
+  - Stack 변경 없음, 비용 0.00
+- 남은 상태:
+  - 일회용 공개 키가 `ubuntu`의 authorized_keys에 남아 있습니다. 개인 키는 러너 종료와 함께 삭제되어 사용할 수 없습니다.
+  - 이 실행이 만든 콘솔 기록 객체가 여러 개 남아 있습니다(무료, 삭제하지 않음).
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
