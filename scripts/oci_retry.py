@@ -27,6 +27,7 @@ SHAPE = "VM.Standard.A1.Flex"
 STATE_BRANCH = "oci-auto-retry-state"
 STATE_PATH = "state.json"
 WORKFLOW_FILE = "oci-auto-retry.yml"
+OCI_PROVIDERS = {"registry.terraform.io/oracle/oci", "registry.terraform.io/hashicorp/oci"}
 NETWORK_TYPES = {"oci_core_vcn", "oci_core_subnet", "oci_core_internet_gateway",
                  "oci_core_default_route_table"}
 ACTIVE = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
@@ -109,6 +110,40 @@ def rows(module):
         yield from rows(child)
 
 
+KNOWN_FIELDS = ("display_name", "shape", "compartment_id", "availability_domain", "metadata")
+COMPUTED_FIELDS = ("extended_metadata", "capacity_reservation_id", "dedicated_vm_host_id",
+                   "compute_cluster_id", "instance_configuration_id", "launch_volume_attachments",
+                   "licensing_configs", "cluster_placement_group_id")
+KNOWN_NESTED = (
+    ("shape_config", ("ocpus", "memory_in_gbs"), ()),
+    ("source_details", ("source_type", "source_id", "boot_volume_size_in_gbs"),
+     ("boot_volume_vpus_per_gb", "kms_key_id")),
+    ("create_vnic_details", ("assign_public_ip", "subnet_id"), ("vlan_id",)),
+)
+
+
+def config_expressions(plan, address):
+    """Attributes the configuration sets for a root-module resource; None when not found."""
+    address = re.sub(r"\[[^\]]*\]$", "", str(address))
+    module = (plan.get("configuration") or {}).get("root_module") or {}
+    for resource in module.get("resources", []):
+        if resource.get("address") == address and resource.get("mode", "managed") == "managed":
+            return resource.get("expressions") or {}
+    return None
+
+
+def unset_in_config(expressions, field, block=None):
+    if expressions is None:
+        return False
+    if block is None:
+        return field not in expressions
+    blocks = expressions.get(block)
+    if not blocks:
+        return True
+    return (isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict)
+            and field not in blocks[0])
+
+
 def validate_plan(plan, target):
     require(str(plan.get("format_version", "")).split(".")[0] == "1")
     require(plan.get("errored", False) is False and plan.get("complete", True) is True)
@@ -128,8 +163,11 @@ def validate_plan(plan, target):
         creates.append(resource)
     require(len(creates) == 1)
     resource = creates[0]
-    require((resource.get("type"), resource.get("address"), resource.get("provider_name"))
-            == ("oci_core_instance", target["address"], "registry.terraform.io/oracle/oci"))
+    require((resource.get("type"), resource.get("address"))
+            == ("oci_core_instance", target["address"]))
+    # A configuration without required_providers resolves `oci` to the legacy hashicorp/oci
+    # address of Oracle's provider; Resource Manager supplies the provider binary either way.
+    require(resource.get("provider_name") in OCI_PROVIDERS)
     before = list(rows(plan["prior_state"]["values"]["root_module"]))
     require(NETWORK_TYPES <= {row["type"] for row in before if row.get("mode") == "managed"})
     require(not any(row["type"] == "oci_core_instance" and row.get("mode") == "managed"
@@ -164,21 +202,21 @@ def validate_plan(plan, target):
                   "cluster_placement_group_id", "ipv6_address_ipv6_subnet_cidr_pair_details"):
         require(not after.get(field))
     unknown = change.get("after_unknown", {})
-    for field in ("display_name", "shape", "compartment_id", "availability_domain", "metadata",
-                  "extended_metadata", "capacity_reservation_id", "dedicated_vm_host_id",
-                  "compute_cluster_id", "instance_configuration_id", "launch_volume_attachments",
-                  "licensing_configs", "cluster_placement_group_id"):
+    # Values that must be known now. Optional+computed attributes the configuration does not
+    # set appear as "known after apply"; those may stay unknown, but only when the Plan's own
+    # configuration shows they are unset, so no expression can feed them.
+    expressions = config_expressions(plan, resource["address"])
+    for field in KNOWN_FIELDS:
         require(not unknown.get(field))
-    for block, fields in (
-        ("shape_config", ("ocpus", "memory_in_gbs")),
-        ("source_details", ("source_type", "source_id", "boot_volume_size_in_gbs",
-                            "boot_volume_vpus_per_gb", "kms_key_id")),
-        ("create_vnic_details", ("assign_public_ip", "subnet_id", "vlan_id")),
-    ):
+    for field in COMPUTED_FIELDS:
+        require(not unknown.get(field) or unset_in_config(expressions, field))
+    for block, known, computed in KNOWN_NESTED:
         values = unknown.get(block)
         if values:
-            require(isinstance(values, list) and len(values) == 1)
-            require(not any(values[0].get(field) for field in fields))
+            require(isinstance(values, list) and len(values) == 1 and isinstance(values[0], dict))
+            require(not any(values[0].get(field) for field in known))
+            require(all(not values[0].get(field) or unset_in_config(expressions, field, block)
+                        for field in computed))
 
 
 def api_status(error):
