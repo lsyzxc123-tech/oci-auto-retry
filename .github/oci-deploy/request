@@ -1,3 +1,3 @@
-mode=dry-run
-plan=activate
-approved=2026-11-27 KST read-only dry-run for the activate plan hash
+mode=telegram-test
+plan_sha256=8ad2d4411fa464da3e3ab2c4460828a27e27303bc16a86207fd1c9c402e6ee00
+approved=2026-11-27 KST telegram-test on the existing Micro, one run
