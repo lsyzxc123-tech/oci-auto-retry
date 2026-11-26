@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Operator command for the OCI ARM retry runner on the AMD Micro server.
+# Every subcommand needs sudo. Only `enable` turns on automatic retries.
+set -euo pipefail
+
+PY=/opt/oci-retry/venv/bin/python
+APP=/opt/oci-retry/current/scripts/micro_retry.py
+ETC=/etc/oci-retry
+SVC=oci-retry
+SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { printf '오류: %s\n' "$*" >&2; exit 1; }
+[[ "$(id -u)" -eq 0 ]] || die "sudo oci-retryctl ${1:-help} 로 실행하세요"
+[[ -x "$PY" && -f "$APP" ]] || die "설치되지 않았습니다: sudo ./deploy/install.sh"
+
+stack_id() { sed -n 's/^OCI_STACK_ID=//p' "$ETC/env" | tail -n 1; }
+# Runs the Python helper as the service account with a minimal environment, so files it
+# writes keep the service ownership and no root environment leaks into it.
+as_service() { runuser -u "$SVC" -- env -i PATH="$SAFE_PATH" OCI_STACK_ID="$(stack_id)" "$PY" -I -B "$APP" "$@"; }
+show_unit_output() {
+  local id
+  id="$(systemctl show -p InvocationID --value "$1")"
+  [[ -n "$id" ]] && journalctl --no-pager -o cat "_SYSTEMD_INVOCATION_ID=$id"
+}
+
+usage() {
+  cat <<'EOF'
+sudo oci-retryctl <명령>
+  status                 상태 요약(로컬만, OCI 호출 없음)
+  check                  읽기 전용 OCI 점검(Job 생성·상태 변경 없음)
+  logs [N]               최근 재시도 로그 N줄(기본 40)
+  edit env|target        설정 편집 후 형식 확인
+  approve YYYY-MM <OCPU시간> <GB시간> --reviewed
+                         OCI Billing 확인 후 이번 달/다음 달 무료 사용량 승인 기록
+  validate               설정 형식만 확인
+  enable --github-disabled
+                         GitHub Actions 방식이 꺼진 것을 확인한 뒤 20분 타이머 활성화
+  disable                타이머 비활성화(진행 중 실행은 최대 15분 안에 종료)
+  stop-now               진행 중 실행 즉시 종료(사전 기록으로 다음 실행이 복구)
+  clear-halt --yes [--force]
+                         HALT 해제(SUCCESS는 --force 필요)
+  heartbeat              생존 알림 즉시 1회 전송
+  security               읽기 전용 보안 점검
+  probe-stack <OCID>     다른 Stack 읽기가 거부되는지 확인(IAM 범위 검증, 읽기 전용)
+EOF
+}
+
+command="${1:-help}"
+shift || true
+case "$command" in
+  status)
+    as_service status
+    echo
+    systemctl list-timers 'oci-retry*' --all --no-pager || true
+    ;;
+  check)
+    rc=0
+    systemctl start oci-retry-check.service || rc=$?
+    show_unit_output oci-retry-check.service
+    exit "$rc"
+    ;;
+  logs)
+    lines="${1:-40}"
+    [[ "$lines" =~ ^[0-9]{1,4}$ ]] || die "logs [숫자]"
+    journalctl -u oci-retry.service -n "$lines" --no-pager -o short-iso --utc
+    ;;
+  edit)
+    case "${1:-}" in
+      env) file="$ETC/env" ;;
+      target) file="$ETC/target.json" ;;
+      *) die "edit env|target (승인은 approve 명령 사용)" ;;
+    esac
+    "${EDITOR:-nano}" "$file"
+    chown root:root "$ETC/env" && chmod 0600 "$ETC/env"
+    [[ -e "$ETC/target.json" ]] && chown "root:$SVC" "$ETC/target.json" && chmod 0640 "$ETC/target.json"
+    as_service validate-config || true
+    ;;
+  approve)
+    env -i PATH="$SAFE_PATH" OCI_RETRY_GROUP="$SVC" "$PY" -I -B "$APP" approve "$@"
+    ;;
+  validate)
+    as_service validate-config
+    ;;
+  enable)
+    if [[ "${1:-}" != "--github-disabled" ]]; then
+      cat <<'EOF'
+먼저 GitHub Actions 방식을 끄세요(두 방식이 동시에 Apply하지 않도록):
+  1) 저장소 Settings → Secrets and variables → Actions → Variables: OCI_RETRY_ENABLED 삭제 또는 false
+  2) Actions → OCI ARM retry → ⋯ → Disable workflow
+확인했으면: sudo oci-retryctl enable --github-disabled
+EOF
+      exit 2
+    fi
+    as_service validate-config || die "설정을 먼저 고치세요"
+    tmp="$(mktemp "$ETC/.activation.XXXXXX")"
+    printf '{"activated_at": "%s", "github_disabled_confirmed": true}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" > "$tmp"
+    chown "root:$SVC" "$tmp" && chmod 0640 "$tmp"
+    mv -f "$tmp" "$ETC/activation.json"
+    systemctl enable --now oci-retry.timer
+    systemctl list-timers oci-retry.timer --no-pager
+    echo "활성화됨 · 이 시각 이후 GitHub Actions Job이 보이면 MODE_CONFLICT로 중단합니다"
+    ;;
+  disable)
+    systemctl disable --now oci-retry.timer
+    rm -f "$ETC/activation.json"
+    if systemctl is-active --quiet oci-retry.service; then
+      echo "진행 중 실행은 최대 15분 안에 끝납니다. 즉시 종료: sudo oci-retryctl stop-now"
+    fi
+    echo "비활성화됨 · 생존 알림은 계속됩니다"
+    ;;
+  stop-now)
+    systemctl stop oci-retry.service
+    echo "종료됨 · 이미 OCI에 접수된 Job은 OCI 콘솔 Resource Manager에서 확인하세요"
+    ;;
+  clear-halt)
+    as_service clear-halt "$@"
+    ;;
+  probe-stack)
+    as_service probe-stack "$@"
+    ;;
+  heartbeat)
+    rc=0
+    systemctl start oci-retry-heartbeat.service || rc=$?
+    show_unit_output oci-retry-heartbeat.service
+    exit "$rc"
+    ;;
+  security)
+    echo "## SSH (sshd -T)"
+    sshd -T 2>/dev/null | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication|maxauthtries) ' || echo "sshd -T 실패"
+    echo "## 파일 권한"
+    stat -c '%a %U:%G %n' "$ETC" "$ETC"/* /var/lib/oci-retry /var/lib/oci-retry/state.json 2>/dev/null || true
+    echo "## 다른 로컬 사용자의 인스턴스 메타데이터 접근(nobody)"
+    if runuser -u nobody -- "$PY" -I -c 'import urllib.request as u; u.urlopen(u.Request("http://169.254.169.254/opc/v2/instance/region", headers={"Authorization": "Bearer Oracle"}), timeout=3)' 2>/dev/null; then
+      echo "가능 · 이 서버의 모든 프로세스가 Instance Principal 토큰을 받을 수 있습니다(deploy/README.md 메타데이터 보호 참고)"
+    else
+      echo "차단됨 또는 응답 없음"
+    fi
+    echo "## 공개 키 이외 비밀 파일 권한"
+    find /home -path '*/.ssh/*' -type f ! -name '*.pub' ! -name 'known_hosts*' ! -name 'config' ! -name 'authorized_keys' -perm /077 -printf '권한 과다: %m %p\n' 2>/dev/null || true
+    echo "## 수신 대기 포트"
+    ss -tlnH 2>/dev/null | awk '{print $4}' | sort -u
+    echo "## systemd 격리 점수(낮을수록 안전)"
+    systemd-analyze security oci-retry.service --no-pager 2>/dev/null | tail -n 1 || true
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

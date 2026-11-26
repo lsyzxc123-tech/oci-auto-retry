@@ -1,0 +1,764 @@
+"""AMD Micro runner: one bounded Resource Manager retry per systemd timer tick.
+
+The OCI safety logic is shared with the GitHub Actions runner (oci_retry.Retry, validate_plan,
+Check, cost checks). This module replaces only what is specific to one always-on host:
+Instance Principal auth, LocalState with flock, a per-run limit of one Plan and one Apply,
+bounded HTTP 429 backoff, the mode interlock with GitHub Actions and Telegram operations.
+
+Commands: run | check | heartbeat | status | validate-config | approve | clear-halt | probe-stack
+"""
+
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.error import URLError
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import oci_retry as core  # noqa: E402
+from cost_guard import (approvals, month_key, next_month, oci_approved,  # noqa: E402
+                        reminder_due, select_approval)
+from local_state import Busy, LocalState, Lock, StateError, write_atomic  # noqa: E402
+
+MICRO_SHAPE = "VM.Standard.E2.1.Micro"
+# The systemd unit stops the process at 15 minutes. Waiting on OCI ends earlier so the run
+# always records its result itself; committed work (validate, submit) may use a bit more.
+WAIT_SECONDS = 11 * 60
+WORK_SECONDS = 13 * 60
+POLL_SECONDS = 15
+MIN_FREE_MB = 50
+AUTH_UNAVAILABLE_LIMIT = 3
+STREAK_ALERT = 3
+COOLDOWN_MINUTES = (20, 40, 80, 120)
+BACKOFF_DELAYS = (5, 20)
+STALE_MINUTES = 70
+CONFIG_LIMIT = 256 * 1024
+METADATA_URL = "http://169.254.169.254/opc/v2/instance/"
+
+REASONS = dict(core.REASONS, **{
+    "LOCKED": "다른 실행이 잠금을 보유 중이라 이번 실행은 건너뜁니다.",
+    "NOT_ACTIVATED": "활성화 기록이 없어 OCI를 호출하지 않습니다(sudo oci-retryctl enable).",
+    "APPROVAL_REQUIRED": "이번 달 OCI 무료 사용량 승인이 없어 OCI를 호출하지 않습니다.",
+    "CONFIG_INVALID": "/etc/oci-retry 설정 파일을 확인할 수 없어 OCI를 호출하지 않습니다.",
+    "DISK_LOW": "상태 디스크 여유 공간이 부족해 OCI를 호출하지 않습니다.",
+    "STATE_MISSING": "상태 파일이 없어 OCI를 호출하지 않습니다. 임의로 다시 만들지 마세요.",
+    "STATE_UNREADABLE": "상태 파일을 읽을 수 없어 OCI를 호출하지 않습니다(권한 확인).",
+    "STATE_CORRUPT": "상태 파일이 손상되어 OCI를 호출하지 않습니다. 파일을 보존하고 확인하세요.",
+    "STATE_UNWRITABLE": "상태 파일을 저장하지 못했습니다. 사전 기록된 요청만 다음 실행에서 조회합니다.",
+    "RATE_LIMITED": "OCI API 요청 한도(429)로 이번 실행을 중단하고 대기 시간을 늘렸습니다.",
+    "COOLDOWN": "429 이후 대기 시간이라 OCI를 호출하지 않습니다.",
+    "AUTH_UNAVAILABLE": "Instance Principal 인증서를 받지 못했습니다(메타데이터·네트워크).",
+    "TRANSIENT_ERROR": "일시적인 OCI 조회 오류입니다. 제출된 요청이 없어 다음 실행에서 다시 확인합니다.",
+})
+
+FAILURES = {"STATE_MISSING", "STATE_UNREADABLE", "STATE_CORRUPT", "STATE_UNWRITABLE",
+            "CONFIG_INVALID", "DISK_LOW", "CHECK_FAILED"}
+
+
+class RunLimit(Exception):
+    """A second Plan or Apply in the same run; raised before anything is recorded or sent."""
+
+
+class ConfigError(Exception):
+    pass
+
+
+class Paths:
+    def __init__(self, env):
+        self.config = Path(env.get("OCI_RETRY_CONFIG_DIR") or "/etc/oci-retry")
+        self.state = Path(env.get("STATE_DIRECTORY") or env.get("OCI_RETRY_STATE_DIR")
+                          or "/var/lib/oci-retry")
+        self.runtime = Path(env.get("RUNTIME_DIRECTORY") or env.get("OCI_RETRY_RUNTIME_DIR")
+                            or "/run/oci-retry")
+
+
+def read_json(path):
+    with open(path, "rb") as handle:
+        raw = handle.read(CONFIG_LIMIT + 1)
+    if len(raw) > CONFIG_LIMIT:
+        raise ValueError("too large")
+    return json.loads(raw.decode("utf-8"))
+
+
+def parse_time(value):
+    try:
+        moment = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo else None
+
+
+def load_target(paths, env):
+    try:
+        target = read_json(paths.config / "target.json")
+    except (OSError, ValueError):
+        raise ConfigError from None
+    if not isinstance(target, dict):
+        raise ConfigError
+    try:
+        core.validate_target(target)
+    except core.Halt:
+        raise ConfigError from None
+    if not str(env.get("OCI_STACK_ID", "")).startswith("ocid1.ormstack."):
+        raise ConfigError
+    return target
+
+
+def load_approvals(paths):
+    """A missing or malformed approval file means no approval, never a guessed one."""
+    try:
+        return approvals(read_json(paths.config / "approval.json"))
+    except (OSError, ValueError):
+        return []
+
+
+def activation(paths):
+    """When the operator enabled this mode after confirming GitHub Actions is off."""
+    try:
+        data = read_json(paths.config / "activation.json")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("github_disabled_confirmed") is not True:
+        return None
+    return parse_time(data.get("activated_at"))
+
+
+def free_mb(directory):
+    try:
+        return shutil.disk_usage(directory).free // (1024 * 1024)
+    except OSError:
+        return 0
+
+
+def min_free_mb(env):
+    try:
+        return max(MIN_FREE_MB, int(env.get("OCI_RETRY_MIN_FREE_MB", MIN_FREE_MB)))
+    except ValueError:
+        return MIN_FREE_MB
+
+
+def is_transient(error):
+    if isinstance(error, (TimeoutError, ConnectionError, URLError)):
+        return True
+    module = type(error).__module__
+    if module.startswith("oci.") and any(base.__name__ == "RequestException"
+                                         for base in type(error).__mro__):
+        return True
+    return module.startswith("oci.") and getattr(error, "status", None) in {
+        409, 429, 500, 502, 503, 504}
+
+
+class Backoff:
+    """Proxy for an OCI SDK client that retries read calls (get_/list_) on HTTP 429 only.
+
+    Job creation is never retried here: an unclear submission is handled by the write-ahead
+    record and is never sent twice.
+    """
+
+    def __init__(self, client, deadline, sleep=time.sleep, delays=BACKOFF_DELAYS):
+        self._client = client
+        self._deadline = deadline
+        self._sleep = sleep
+        self._delays = delays
+
+    def __getattr__(self, name):
+        attribute = getattr(self._client, name)
+        if not callable(attribute) or not name.startswith(("get_", "list_")):
+            return attribute
+
+        def call(*args, **kwargs):
+            for delay in (*self._delays, None):
+                try:
+                    return attribute(*args, **kwargs)
+                except Exception as error:
+                    if getattr(error, "status", None) != 429 or delay is None:
+                        raise
+                    pause = delay + random.uniform(0, delay / 4)
+                    if time.monotonic() + pause > self._deadline:
+                        raise
+                    self._sleep(pause)
+        return call
+
+
+def make_api(oci_env, deadline):
+    api = core.OCI(oci_env)
+    for name in ("rm", "identity", "compute", "storage", "network"):
+        setattr(api, name, Backoff(getattr(api, name), deadline))
+    return api
+
+
+class BoundedRetry(core.Retry):
+    """The shared Retry with Micro limits: at most one Plan and one Apply per run."""
+
+    job_prefix = core.MICRO_PREFIX
+    foreign_prefix = core.GITHUB_PREFIX
+    poll_seconds = POLL_SECONDS
+
+    def __init__(self, *args, foreign_since=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.foreign_since = foreign_since
+        self.submitted = set()
+
+    def submit(self, operation, plan_id=None):
+        # Checked before Retry.submit writes the pending record, so no phantom request remains.
+        if operation in self.submitted:
+            raise RunLimit(operation)
+        self.submitted.add(operation)
+        return super().submit(operation, plan_id)
+
+    def run(self):
+        try:
+            return super().run()
+        except RunLimit:
+            pending = self.state.get("pending") or {}
+            return ("CAPACITY_REPLANNED" if pending.get("operation") == "PLAN"
+                    else "CAPACITY_UNAVAILABLE")
+
+
+class Alerts:
+    """Once-per-period dedupe kept in tmpfs, usable when the state file is not."""
+
+    def __init__(self, directory):
+        self.path = Path(directory) / "alerts.json"
+
+    def due(self, key, now, every=timedelta(days=1)):
+        try:
+            data = read_json(self.path)
+            data = data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            data = {}
+        last = parse_time(data.get(key))
+        if last and now - last < every:
+            return False
+        data[key] = now.isoformat()
+        try:
+            write_atomic(self.path, json.dumps(data, sort_keys=True).encode())
+        except OSError:
+            pass
+        return True
+
+
+def send(env, text, state=None):
+    sent = core.notify(env, "[Micro] " + text)
+    if sent is False and state is not None:
+        state["notify_failures"] = state.get("notify_failures", 0) + 1
+    return sent
+
+
+def report(result, state=None, elapsed=None):
+    state = state or {}
+    pending = (state.get("pending") or {}).get("operation", "-")
+    parts = [f"result={result}", f"attempts={state.get('attempts', 0)}", f"pending={pending}"]
+    if elapsed is not None:
+        parts.append(f"elapsed={round(elapsed)}s")
+    print(" ".join(parts) + " | " + REASONS.get(result, ""))
+
+
+def success_text(server):
+    return (f"SUCCESS · ARM 서버 확보 · {server['name']} · 공인 IP {server['ip'] or '미할당'} · "
+            f"{server['ocpus']} OCPU / {server['ram_gb']} GB / {server['boot_gb']} GB · 생성 "
+            f"{core.time_pair(datetime.fromisoformat(server['created_at']))}\n"
+            "자동 재시도는 HALT 상태입니다. 타이머 정리: sudo oci-retryctl disable")
+
+
+def execute(env, store, target, approval, since, started):
+    """Returns (result, terminal, kind) where kind marks retryable error streaks."""
+    state = store.data
+    oci_env = {"OCI_AUTH": "instance_principal", "OCI_STACK_ID": env["OCI_STACK_ID"]}
+    try:
+        api = make_api(oci_env, started + WORK_SECONDS)
+        runner = BoundedRetry(store, api, target, approval, started + WAIT_SECONDS,
+                              started + WORK_SECONDS, foreign_since=since)
+        result = runner.run()
+        return result, result in core.TERMINAL, None
+    except core.Halt as error:
+        return error.args[0], True, None
+    except core.Ambiguous:
+        return "JOB_IN_PROGRESS", False, None
+    except core.AuthUnavailable:
+        count = state["auth_unavailable"] = state.get("auth_unavailable", 0) + 1
+        if count >= AUTH_UNAVAILABLE_LIMIT:
+            return "AUTH_ERROR", True, None
+        return "AUTH_UNAVAILABLE", False, "auth"
+    except StateError:
+        # A failed write-ahead save happens before the request it guards, so nothing was sent.
+        return "STATE_UNWRITABLE", False, None
+    except Exception as error:
+        if getattr(error, "status", None) == 429:
+            return "RATE_LIMITED", False, "rate"
+        if is_transient(error):
+            return ("JOB_IN_PROGRESS" if state.get("pending") else "TRANSIENT_ERROR"), False, \
+                "transient"
+        return core.api_status(error), True, None
+
+
+def state_failure(env, paths, code, now):
+    report(code)
+    if Alerts(paths.runtime).due(code, now):
+        send(env, f"{code} · {REASONS[code]}")
+    return 1
+
+
+def command_run(env, paths, clock=time.monotonic):
+    started = clock()
+    now = core.utcnow()
+    try:
+        # Proof that the timer fires, for the heartbeat, even when the run exits early.
+        write_atomic(paths.runtime / "tick.json", json.dumps({"at": now.isoformat()}).encode())
+    except OSError:
+        pass
+    try:
+        with Lock(paths.state):
+            return locked_run(env, paths, now, started, clock)
+    except Busy:
+        report("LOCKED")
+        return 0
+    except OSError:
+        return state_failure(env, paths, "STATE_UNREADABLE", now)
+
+
+def locked_run(env, paths, now, started, clock):
+    alerts = Alerts(paths.runtime)
+    try:
+        store = LocalState(paths.state, cleanup=True)
+    except StateError as error:
+        return state_failure(env, paths, error.code, now)
+    state = store.data
+    if state.get("halt") or state.get("paused"):
+        report("STOPPED", state)
+        return 0
+    since = activation(paths)
+    if since is None:
+        report("NOT_ACTIVATED", state)
+        return 0
+    try:
+        target = load_target(paths, env)
+    except ConfigError:
+        report("CONFIG_INVALID", state)
+        if alerts.due("CONFIG_INVALID", now):
+            send(env, "CONFIG_INVALID · " + REASONS["CONFIG_INVALID"])
+        return 1
+    if free_mb(paths.state) < min_free_mb(env):
+        report("DISK_LOW", state)
+        if alerts.due("DISK_LOW", now):
+            send(env, f"DISK_LOW · 여유 {free_mb(paths.state)} MB · " + REASONS["DISK_LOW"])
+        return 1
+    cooldown = parse_time((state.get("rate_limit") or {}).get("until"))
+    if cooldown and now < cooldown:
+        report("COOLDOWN", state)
+        return 0
+    choices = load_approvals(paths)
+    approval = select_approval(choices, now)
+    today = now.strftime("%Y-%m-%d")
+    if not oci_approved(approval, now):
+        state["last"] = "APPROVAL_REQUIRED"
+        if state.get("approval_missing_alert") != today:
+            state["approval_missing_alert"] = today
+            send(env, f"APPROVAL_REQUIRED · {month_key(now)} 승인 없음 · OCI 호출 없이 대기 중 · "
+                      f"sudo oci-retryctl approve {month_key(now)} <OCPU시간> <GB시간> --reviewed",
+                 state)
+        try:
+            store.save()
+        except StateError:
+            pass
+        report("APPROVAL_REQUIRED", state)
+        return 0
+
+    state["runs"] = state.get("runs", 0) + 1
+    state["last_started_at"] = now.isoformat()
+    try:
+        store.save()
+    except StateError:
+        return state_failure(env, paths, "STATE_UNWRITABLE", now)
+
+    result, terminal, kind = execute(env, store, target, approval, since, started)
+    finished = core.utcnow()
+
+    if kind != "auth":
+        state.pop("auth_unavailable", None)
+    if kind == "rate":
+        strikes = state.get("rate_limit", {}).get("strikes", 0) + 1
+        minutes = COOLDOWN_MINUTES[min(strikes, len(COOLDOWN_MINUTES)) - 1]
+        state["rate_limit"] = {"strikes": strikes,
+                               "until": (finished + timedelta(minutes=minutes)).isoformat()}
+    else:
+        state.pop("rate_limit", None)
+    streak = None
+    if kind == "transient":
+        streak = state["transient_streak"] = state.get("transient_streak", 0) + 1
+    else:
+        state.pop("transient_streak", None)
+
+    if terminal:
+        state["halt"] = result
+        state["halted_at"] = finished.isoformat()
+    state["last"] = result
+    state["last_finished_at"] = finished.isoformat()
+
+    if terminal and result == "SUCCESS" and state.get("server"):
+        send(env, success_text(state["server"]), state)
+    elif terminal:
+        send(env, f"{result} · {REASONS.get(result, '')} · 자동 재시도 HALT · "
+                  "확인: sudo oci-retryctl status", state)
+    elif kind == "rate" and state["rate_limit"]["strikes"] == STREAK_ALERT:
+        send(env, "RATE_LIMITED · 429가 연속되어 대기 시간을 늘렸습니다", state)
+    elif streak == STREAK_ALERT:
+        send(env, f"TRANSIENT_ERROR · OCI 조회 오류 {streak}회 연속 · 제출된 요청 없음", state)
+    if not terminal:
+        upcoming = reminder_due(choices, now)
+        if upcoming and state.get("approval_reminder") != today:
+            state["approval_reminder"] = today
+            send(env, f"{upcoming} 승인 등록 필요 · 현재 승인 만료 "
+                      f"{core.time_pair(core.approval_expiry(now))} · "
+                      f"sudo oci-retryctl approve {upcoming} 0 0 --reviewed", state)
+
+    try:
+        store.save()
+    except StateError:
+        report("STATE_UNWRITABLE", state, clock() - started)
+        if alerts.due("STATE_UNWRITABLE", finished):
+            send(env, "STATE_UNWRITABLE · 실행 결과를 저장하지 못했습니다 · " + result)
+        return 1
+    report(result, state, clock() - started)
+    return int((terminal and result != "SUCCESS") or result in FAILURES)
+
+
+# ---------------------------------------------------------------- read-only commands
+
+
+def instance_metadata(timeout=3):
+    request = core.Request(METADATA_URL, headers={"Authorization": "Bearer Oracle"})
+    with core.open_request(request, timeout) as response:
+        return json.loads(response.read(256 * 1024))
+
+
+def timer_state(unit="oci-retry.timer"):
+    try:
+        out = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True,
+                             timeout=5, check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return out or "unknown"
+
+
+def meminfo():
+    try:
+        text = Path("/proc/meminfo").read_text()
+        values = dict(re.findall(r"^(\w+):\s+(\d+) kB", text, re.M))
+        return int(values["MemAvailable"]) // 1024, int(values["MemTotal"]) // 1024
+    except (OSError, KeyError, ValueError):
+        return None, None
+
+
+def uptime_hours():
+    try:
+        return float(Path("/proc/uptime").read_text().split()[0]) / 3600
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def last_tick(paths):
+    try:
+        return parse_time(read_json(paths.runtime / "tick.json").get("at"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def status_lines(env, paths, now):
+    lines = [f"시각 · {core.time_pair(now)}"]
+    since = activation(paths)
+    active = timer_state()
+    try:
+        state = LocalState.read(paths.state)
+    except StateError as error:
+        state = None
+        lines.append(f"상태 파일 · {error.code} · {REASONS[error.code]}")
+    if state is not None:
+        halt = state.get("halt")
+        mode = (f"HALT {halt}" if halt else "수동 중단" if state.get("paused")
+                else "재시도 중" if since and active == "active" else "비활성")
+        lines.append(f"운영 · {mode}")
+    lines.append(f"재시도 타이머 · {active} · 활성화 기록 "
+                 f"{core.time_pair(since) if since else '없음'}")
+    if state is not None:
+        finished = parse_time(state.get("last_finished_at"))
+        lines.append(f"마지막 결과 · {state.get('last', '없음')}"
+                     + (f" · {core.time_pair(finished)}" if finished else ""))
+        lines.append(f"누적 실행 {state.get('runs', 0)}회 · Apply 시도 {state.get('attempts', 0)}회")
+        pending = state.get("pending")
+        lines.append("대기 요청 · " + (f"{pending.get('operation')} ({pending.get('time', '')[:16]} UTC)"
+                                    if pending else "없음"))
+        if state.get("server"):
+            server = state["server"]
+            lines.append(f"서버 · {server['name']} · {server['ip'] or '공인 IP 미할당'} · "
+                         f"{server['ocpus']} OCPU / {server['ram_gb']} GB / {server['boot_gb']} GB")
+        if state.get("halt") == "SUCCESS" and active == "active":
+            lines.append("안내 · 서버 확보 완료 · sudo oci-retryctl disable 로 타이머를 정리하세요")
+        seen = [moment for moment in (parse_time(state.get("last_started_at")), last_tick(paths))
+                if moment]
+        hours = uptime_hours()
+        booted_recently = hours is not None and hours * 60 < STALE_MINUTES
+        if (not state.get("halt") and since and active == "active" and not booted_recently
+                and (not seen or now - max(seen) > timedelta(minutes=STALE_MINUTES))):
+            lines.append(f"경고 · 최근 {STALE_MINUTES}분 동안 재시도 타이머 실행 기록이 없습니다")
+        if state.get("rate_limit"):
+            lines.append(f"429 대기 · {state['rate_limit'].get('until', '')[:16]} UTC까지")
+        if state.get("notify_failures"):
+            lines.append(f"Telegram 전송 실패 누적 · {state['notify_failures']}회")
+    choices = load_approvals(paths)
+    lines.append(f"승인 · {month_key(now)} "
+                 f"{'등록' if oci_approved(select_approval(choices, now), now) else '미등록'}")
+    upcoming = reminder_due(choices, now)
+    if upcoming:
+        lines.append(f"승인 · {upcoming} 미등록 · 만료 {core.time_pair(core.approval_expiry(now))}")
+    elif any(item.get("month") == next_month(now) for item in choices):
+        lines.append(f"승인 · {next_month(now)} 등록")
+    available, total = meminfo()
+    hours = uptime_hours()
+    lines.append(f"디스크 여유 · {free_mb(paths.state)} MB · 메모리 가용 "
+                 f"{available if available is not None else '?'} / {total or '?'} MB · 가동 "
+                 f"{f'{hours:.1f}시간' if hours is not None else '?'}")
+    return lines
+
+
+def command_status(env, paths):
+    print("\n".join(status_lines(env, paths, core.utcnow())))
+    return 0
+
+
+def command_heartbeat(env, paths):
+    """Daily liveness, independent of the retry timer and of HALT. Never calls OCI APIs."""
+    now = core.utcnow()
+    lines = status_lines(env, paths, now)
+    text = "\n".join(lines)
+    print(text)
+    sent = send(env, "생존 알림\n" + text)
+    try:
+        write_atomic(paths.runtime / "heartbeat.json",
+                     json.dumps({"at": now.isoformat(), "sent": sent}).encode())
+    except OSError:
+        pass
+    return 1 if sent is False else 0
+
+
+class MicroCheck(core.Check):
+    """The shared read-only check plus Micro host items. Never creates a job or writes state."""
+
+    def __init__(self, env, approval, now, since):
+        super().__init__(env, approval, now)
+        self.since = since
+
+    def run(self):
+        super().run()
+        if self.api is not None:
+            jobs = self.step("운영 방식 Job 흔적 조회", self.api.jobs)
+            if jobs is not None:
+                github = [job for job in jobs
+                          if str(job.display_name or "").startswith(core.GITHUB_PREFIX)]
+                latest = max((job.time_created for job in github
+                              if getattr(job, "time_created", None)), default=None)
+                self.info("GitHub Actions Job", f"{len(github)}건" + (
+                    f" · 최근 {core.time_pair(latest)}" if latest else ""))
+                if self.since and latest and latest >= self.since:
+                    self.items.append(("활성화 이후 GitHub Job", "MODE_CONFLICT", False))
+        return self.result()
+
+
+def command_check(env, paths):
+    """Read-only: no Resource Manager job, no state write, no HALT, no Telegram."""
+    now = core.utcnow()
+    items = []
+
+    def item(name, value, ok):
+        items.append((name, value, ok))
+
+    target = None
+    try:
+        target = load_target(paths, env)
+        item("설정 · target.json·OCI_STACK_ID", "PASS", True)
+    except ConfigError:
+        item("설정 · target.json·OCI_STACK_ID", "CONFIG_INVALID", False)
+    choices = load_approvals(paths)
+    approval = select_approval(choices, now)
+    item(f"승인 · {month_key(now)}", "등록" if oci_approved(approval, now) else "미등록", None)
+    since = activation(paths)
+    item("활성화 기록", core.time_pair(since) if since else "없음", None)
+    try:
+        state = LocalState.read(paths.state)
+        item("상태 파일", "PASS", True)
+        item("상태 · HALT", state.get("halt") or "없음", None)
+        item("상태 · 대기 요청", (state.get("pending") or {}).get("operation", "없음"), None)
+    except StateError as error:
+        item("상태 파일", error.code, False)
+    space = free_mb(paths.state)
+    item("디스크 여유", f"{space} MB", space >= min_free_mb(env))
+    try:
+        data = instance_metadata()
+        item("자동화 서버 Shape", data.get("shape", "?"), data.get("shape") == MICRO_SHAPE)
+        item("자동화 서버 리전", data.get("canonicalRegionName", "?"),
+             data.get("canonicalRegionName") == core.REGION)
+        item("자동화 서버 OCID(Dynamic Group 규칙용)", data.get("id", "?"), None)
+    except Exception:
+        item("인스턴스 메타데이터", "조회 실패", False)
+    if target is not None:
+        oci_env = {"OCI_AUTH": "instance_principal", "OCI_STACK_ID": env["OCI_STACK_ID"],
+                   "OCI_TARGET": json.dumps(target)}
+        check = MicroCheck(oci_env, approval, now, since)
+        check.run()
+        items.extend(check.items)
+    failed = any(ok is False for _, _, ok in items)
+    print(f"## 읽기 전용 점검 · {core.time_pair(now)} · OCI Job 생성 없음")
+    for name, value, ok in items:
+        mark = {True: "통과", False: "실패", None: "정보"}[ok]
+        print(f"- {mark} · {name}" + ("" if value == "PASS" else f" · {value}"))
+    print("CHECK_FAILED" if failed else "CHECK_PASSED")
+    return int(failed)
+
+
+def command_validate(env, paths):
+    """Local-only validation used before enabling the timer."""
+    problems = []
+    try:
+        load_target(paths, env)
+    except ConfigError:
+        problems.append("target.json 또는 OCI_STACK_ID 형식")
+    now = core.utcnow()
+    if not oci_approved(select_approval(load_approvals(paths), now), now):
+        problems.append(f"{month_key(now)} 승인(approval.json)")
+    try:
+        state = LocalState.read(paths.state)
+        if state.get("halt"):
+            problems.append(f"HALT {state['halt']} 기록(sudo oci-retryctl clear-halt)")
+    except StateError as error:
+        problems.append(error.code)
+    for problem in problems:
+        print(f"- 확인 필요 · {problem}")
+    print("CONFIG_OK" if not problems else "CONFIG_INVALID")
+    return int(bool(problems))
+
+
+def command_approve(env, paths, args):
+    """Record this or next UTC month's Always Free review after checking OCI Billing."""
+    usage = "approve YYYY-MM <이번 달 A1 OCPU시간> <이번 달 A1 GB시간> --reviewed"
+    values = [arg for arg in args if arg != "--reviewed"]
+    if "--reviewed" not in args or len(values) != 3:
+        print(usage)
+        return 2
+    month, cpu, ram = values
+    now = core.utcnow()
+    if month not in (month_key(now), next_month(now)) or not all(
+            re.fullmatch(r"\d{1,6}", value) for value in (cpu, ram)):
+        print("이번 달 또는 다음 달(UTC)과 0 이상의 정수만 받습니다.\n" + usage)
+        return 2
+    keep = [item for item in load_approvals(paths)
+            if item.get("month") in (month_key(now), next_month(now)) and item.get("month") != month]
+    keep.append({"month": month, "oci_free_reviewed": True,
+                 "oci_ocpu_hours": int(cpu), "oci_gb_hours": int(ram)})
+    keep.sort(key=lambda item: item["month"])
+    path = paths.config / "approval.json"
+    write_atomic(path, (json.dumps(keep, indent=1) + "\n").encode(), mode=0o640)
+    if os.geteuid() == 0:
+        try:
+            shutil.chown(path, user="root", group=env.get("OCI_RETRY_GROUP", "oci-retry"))
+        except (LookupError, OSError):
+            pass
+    print(f"승인 기록 · {month} · OCPU {cpu}시간 · GB {ram}시간")
+    return 0
+
+
+def command_clear_halt(env, paths, args):
+    if "--yes" not in args:
+        print("clear-halt --yes  (SUCCESS는 --force 추가)")
+        return 2
+    now = core.utcnow()
+    try:
+        with Lock(paths.state):
+            store = LocalState(paths.state, cleanup=True)
+            halt = store.data.get("halt")
+            if not halt:
+                print("HALT 기록 없음")
+                return 0
+            if halt == "SUCCESS" and "--force" not in args:
+                print("SUCCESS HALT입니다. 서버가 이미 있으므로 해제하지 않습니다(--force로만).")
+                return 1
+            history = store.data.get("halt_history", [])[-19:]
+            store.data["halt_history"] = history + [{"halt": halt, "cleared_at": now.isoformat()}]
+            store.data.pop("halt")
+            store.data.pop("halted_at", None)
+            store.save()
+            pending = store.data.get("pending")
+    except Busy:
+        print("실행 중입니다. 끝난 뒤 다시 시도하세요.")
+        return 1
+    except StateError as error:
+        print(error.code)
+        return 1
+    print(f"HALT {halt} 해제" + (f" · 대기 요청 {pending.get('operation')} 유지" if pending else ""))
+    return 0
+
+
+def command_probe_stack(env, paths, args):
+    """Read-only IAM scope probe: a GET on a different Stack must be refused."""
+    if len(args) != 1 or not args[0].startswith("ocid1.ormstack."):
+        print("probe-stack <대상이 아닌 다른 Stack OCID>")
+        return 2
+    if args[0] == env.get("OCI_STACK_ID"):
+        print("대상 Stack이 아닌 다른 Stack OCID를 넣으세요")
+        return 2
+    try:
+        api = core.OCI({"OCI_AUTH": "instance_principal",
+                        "OCI_STACK_ID": env.get("OCI_STACK_ID", "")}, read_only=True)
+        api.rm.get_stack(args[0])
+    except core.AuthUnavailable:
+        print("AUTH_UNAVAILABLE · 판단 불가")
+        return 1
+    except core.Halt as error:
+        print(f"{error.args[0]} · 판단 불가")
+        return 1
+    except Exception as error:
+        status = core.api_status(error)
+        if status == "PERMISSION_ERROR":
+            print("PERMISSION_ERROR · 다른 Stack 조회 거부됨 · Stack 범위 제한이 동작합니다")
+            return 0
+        print(f"{status} · 판단 불가")
+        return 1
+    print("허용됨 · 다른 Stack을 읽을 수 있습니다 · 정책의 target.stack.id 조건을 확인하세요")
+    return 1
+
+
+COMMANDS = {"run": "command_run", "check": "command_check", "heartbeat": "command_heartbeat",
+            "status": "command_status", "validate-config": "command_validate"}
+
+
+def main(argv=None, env=None):
+    argv = sys.argv[1:] if argv is None else argv
+    env = os.environ if env is None else env
+    paths = Paths(env)
+    command = argv[0] if argv else "status"
+    try:
+        if command == "approve":
+            return command_approve(env, paths, argv[1:])
+        if command == "clear-halt":
+            return command_clear_halt(env, paths, argv[1:])
+        if command == "probe-stack":
+            return command_probe_stack(env, paths, argv[1:])
+        if command not in COMMANDS:
+            print("usage: micro_retry.py "
+                  + " | ".join([*COMMANDS, "approve", "clear-halt", "probe-stack"]))
+            return 2
+        return globals()[COMMANDS[command]](env, paths)
+    except Exception as error:
+        # Never print exception text: it may echo request URLs or responses.
+        print(f"UNKNOWN_ERROR · {type(error).__name__}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

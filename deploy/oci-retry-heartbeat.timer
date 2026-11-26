@@ -1,0 +1,13 @@
+[Unit]
+Description=OCI ARM retry daily liveness report at 09:05 KST
+Documentation=file:/opt/oci-retry/current/deploy/README.md
+
+[Timer]
+# Separate from the retry timer so it keeps running while the retry is HALTed or disabled.
+OnCalendar=*-*-* 00:05:00 UTC
+RandomizedDelaySec=120
+Persistent=true
+Unit=oci-retry-heartbeat.service
+
+[Install]
+WantedBy=timers.target

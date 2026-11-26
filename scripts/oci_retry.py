@@ -32,7 +32,12 @@ NETWORK_TYPES = {"oci_core_vcn", "oci_core_subnet", "oci_core_internet_gateway",
 ACTIVE = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
 REPLAN_SECONDS = 30
 TERMINAL = {"SUCCESS", "AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR",
-            "PLAN_VALIDATION_FAILED", "UNKNOWN_ERROR", "ALREADY_EXISTS"}
+            "PLAN_VALIDATION_FAILED", "UNKNOWN_ERROR", "ALREADY_EXISTS", "MODE_CONFLICT"}
+# Resource Manager job display-name prefixes. Each operating mode refuses to submit while it
+# sees jobs of the other mode, so GitHub Actions and the AMD Micro runner never both Apply.
+GITHUB_PREFIX = "oci-retry-"
+MICRO_PREFIX = "oci-micro-"
+FOREIGN_WINDOW = timedelta(hours=24)
 SECRETS = ("OCI_USER", "OCI_FINGERPRINT", "OCI_TENANCY", "OCI_REGION",
            "OCI_PRIVATE_KEY", "OCI_STACK_ID")
 
@@ -56,6 +61,10 @@ class Ambiguous(Exception):
 
 class StateUnwritable(Exception):
     """The ledger could not be written, so this run must not reach OCI or record a halt."""
+
+
+class AuthUnavailable(Exception):
+    """Instance Principal credentials could not be obtained; nothing was sent to OCI APIs."""
 
 
 def require(condition, status="PLAN_VALIDATION_FAILED"):
@@ -216,7 +225,24 @@ def job_failure(log):
     return "UNKNOWN_ERROR"
 
 
+def instance_principal_config(oci, env):
+    """Instance Principal signer for the AMD Micro runner: no API key is stored on the host."""
+    require(env.get("OCI_STACK_ID"), "AUTH_ERROR")
+    try:
+        signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner(log_requests=False)
+        region, tenancy = signer.region, signer.tenancy_id
+    except Exception:
+        # The metadata or federation endpoint was unreachable: no Resource Manager request was
+        # made, so the caller may count this and try again on a later run.
+        raise AuthUnavailable from None
+    require(region == REGION, "PLAN_VALIDATION_FAILED")
+    require(isinstance(tenancy, str) and tenancy.startswith("ocid1.tenancy."), "AUTH_ERROR")
+    return {"region": region, "tenancy": tenancy, "log_requests": False}, signer
+
+
 def auth_config(oci, env):
+    if env.get("OCI_AUTH") == "instance_principal":
+        return instance_principal_config(oci, env)
     require(all(env.get(key) for key in SECRETS), "AUTH_ERROR")
     require(env["OCI_REGION"] == REGION, "PLAN_VALIDATION_FAILED")
     config = {"user": env["OCI_USER"], "fingerprint": env["OCI_FINGERPRINT"],
@@ -449,6 +475,12 @@ def validate_target(target):
 
 
 class Retry:
+    job_prefix = GITHUB_PREFIX
+    # Jobs whose names start with this prefix belong to the other operating mode.
+    foreign_prefix = None
+    foreign_since = None
+    poll_seconds = 7
+
     def __init__(self, store, api, target, approval, deadline, work_deadline=None):
         self.store = store
         self.state = store.data
@@ -465,7 +497,7 @@ class Retry:
         return time.monotonic() + seconds < limit
 
     def submit(self, operation, plan_id=None):
-        name = "oci-retry-" + str(uuid.uuid4())
+        name = self.job_prefix + str(uuid.uuid4())
         pending = {"name": name, "operation": operation, "time": timestamp()}
         if plan_id:
             pending["plan_id"] = plan_id
@@ -487,10 +519,21 @@ class Retry:
         return job
 
     def poll(self, job):
-        while job.lifecycle_state in ACTIVE and self.available(18):
-            time.sleep(7)
+        while job.lifecycle_state in ACTIVE and self.available(self.poll_seconds + 11):
+            time.sleep(self.poll_seconds)
             job = self.api.job(job.id)
         return job
+
+    def check_foreign(self, jobs):
+        """Stop when the other operating mode created Stack jobs inside the guarded window."""
+        if not self.foreign_prefix:
+            return
+        for job in jobs:
+            if not str(getattr(job, "display_name", "") or "").startswith(self.foreign_prefix):
+                continue
+            created = getattr(job, "time_created", None)
+            if self.foreign_since is None or created is None or created >= self.foreign_since:
+                raise Halt("MODE_CONFLICT")
 
     def finish_instance(self, instances):
         require(len(instances) == 1, "ALREADY_EXISTS")
@@ -528,6 +571,7 @@ class Retry:
         inventory = self.api.inspect(self.target)
         instances = inventory[0]
         jobs = self.api.jobs()
+        self.check_foreign(jobs)
         pending = self.state.get("pending")
         active = [job for job in jobs if job.lifecycle_state in ACTIVE]
         # Observe previously unknown (including manually launched) jobs, without submitting.
@@ -597,7 +641,9 @@ class Retry:
         inventory = self.api.inspect(self.target)
         if inventory[0]:
             return self.finish_instance(inventory[0])
-        if any(current.lifecycle_state in ACTIVE for current in self.api.jobs()):
+        current_jobs = self.api.jobs()
+        self.check_foreign(current_jobs)
+        if any(current.lifecycle_state in ACTIVE for current in current_jobs):
             return "JOB_IN_PROGRESS"
         self.api.check_cost(self.target, self.approval, inventory, utcnow())
         if not self.available(20, work=True):
@@ -631,12 +677,13 @@ class Retry:
 
 
 def notify(env, text):
+    """Send a Telegram message. Returns None when not configured, else whether it was sent."""
     token = env.get("TELEGRAM_BOT_TOKEN")
     chat = env.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
-        return
+        return None
     if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
-        return
+        return None
     payload = json.dumps({"chat_id": chat, "text": f"OCI auto retry: {text}"}).encode()
     try:
         request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
@@ -645,6 +692,8 @@ def notify(env, text):
             pass
     except Exception:
         print("Telegram delivery could not be confirmed.")
+        return False
+    return True
 
 
 def time_pair(moment):
@@ -667,6 +716,7 @@ REASONS = {
     "CHECK_PASSED": "읽기 전용 점검 항목을 모두 통과했습니다. OCI Job은 만들지 않았습니다.",
     "CHECK_FAILED": "읽기 전용 점검에서 실패한 항목이 있습니다. OCI Job은 만들지 않았습니다.",
     "UNKNOWN_ERROR": "예상치 못한 오류입니다. 원본 응답은 출력하지 않습니다.",
+    "MODE_CONFLICT": "다른 운영 방식(GitHub Actions/AMD Micro)의 Stack Job이 확인되어 중단했습니다.",
 }
 
 
@@ -704,12 +754,16 @@ class Check:
         self.approval = approval
         self.now = now
         self.items = []
+        self.api = None
 
     def step(self, name, action):
         try:
             value = action()
         except Halt as error:
             self.items.append((name, error.args[0], False))
+            return None
+        except AuthUnavailable:
+            self.items.append((name, "AUTH_UNAVAILABLE", False))
             return None
         except Exception as error:
             self.items.append((name, api_status(error), False))
@@ -725,7 +779,7 @@ class Check:
         if self.step("OCI_TARGET 형식", lambda: validate_target(target)) is None and \
                 self.items[-1][2] is False:
             return self.result()
-        api = self.step("OCI 인증 정보와 서명 키", lambda: OCI(self.env, read_only=True))
+        api = self.api = self.step("OCI 인증 정보와 서명 키", lambda: OCI(self.env, read_only=True))
         if api is None:
             return self.result()
         inventory = self.step("Stack·홈 리전·AD·구획·인스턴스 조회", lambda: api.inspect(target))
@@ -907,7 +961,10 @@ def main(env=None, phase="all"):
             wait, work = script_budgets(env.get("JOB_STARTED_AT"), int(time.time()))
             api = OCI(env)
             clock = time.monotonic()
-            result = Retry(store, api, target, approval, clock + wait, clock + work).run()
+            runner = Retry(store, api, target, approval, clock + wait, clock + work)
+            # Mode interlock: AMD Micro jobs from the last day block GitHub Actions submissions.
+            runner.foreign_prefix, runner.foreign_since = MICRO_PREFIX, now - FOREIGN_WINDOW
+            result = runner.run()
             terminal_now = result in TERMINAL
     except StateUnwritable:
         result = "UNKNOWN_ERROR"

@@ -1,0 +1,54 @@
+[Unit]
+Description=OCI ARM capacity retry (one bounded run)
+Documentation=file:/opt/oci-retry/current/deploy/README.md
+Wants=network-online.target
+After=network-online.target time-sync.target
+# Second guard besides the timer: without the activation record the unit does not start.
+ConditionPathExists=/etc/oci-retry/activation.json
+
+[Service]
+Type=oneshot
+User=oci-retry
+Group=oci-retry
+EnvironmentFile=/etc/oci-retry/env
+ExecStart=/opt/oci-retry/venv/bin/python -I -B /opt/oci-retry/current/scripts/micro_retry.py run
+# Hard stop at 15 minutes. The script finishes waiting at 11 and committed work at 13.
+TimeoutStartSec=15min
+TimeoutStopSec=30s
+KillMode=mixed
+StateDirectory=oci-retry
+StateDirectoryMode=0700
+RuntimeDirectory=oci-retry
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+SyslogIdentifier=oci-retry
+Nice=10
+MemoryHigh=300M
+MemoryMax=400M
+TasksMax=32
+# Hardening: no privileges, read-only system, only the state directory is writable.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+# No core dumps: process memory can hold the Telegram token and OCI session token.
+LimitCORE=0

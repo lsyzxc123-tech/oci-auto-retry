@@ -1,0 +1,47 @@
+[Unit]
+Description=OCI ARM retry daily liveness report (local only, no OCI calls)
+Documentation=file:/opt/oci-retry/current/deploy/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=oci-retry
+Group=oci-retry
+EnvironmentFile=/etc/oci-retry/env
+ExecStart=/opt/oci-retry/venv/bin/python -I -B /opt/oci-retry/current/scripts/micro_retry.py heartbeat
+TimeoutStartSec=2min
+# Reads the state read-only (ProtectSystem=strict); writes only the tmpfs runtime directory.
+RuntimeDirectory=oci-retry
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+SyslogIdentifier=oci-retry-heartbeat
+Nice=10
+MemoryMax=120M
+TasksMax=16
+# Hardening: no privileges, read-only system, only the state directory is writable.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+# No core dumps: process memory can hold the Telegram token and OCI session token.
+LimitCORE=0

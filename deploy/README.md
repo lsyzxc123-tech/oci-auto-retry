@@ -1,0 +1,248 @@
+# AMD Micro 서버 운영 방식
+
+OCI Always Free AMD Micro 서버(`VM.Standard.E2.1.Micro`)에서 20분마다 오사카 ARM 서버(`VM.Standard.A1.Flex` 2 OCPU / 12 GB / 100 GB) 확보를 재시도합니다. GitHub Actions 사용 시간은 쓰지 않습니다. OCI 안전 검증 코드(`scripts/oci_retry.py`의 Plan JSON 검증, 무료 한도 검사, 요청 사전 기록, 재계획 규칙)는 GitHub Actions 방식과 **같은 코드**를 사용합니다.
+
+> 이 문서의 절차는 실제 Micro 서버에서 아직 실행해 보지 않았습니다. 저장소의 Mock 테스트와 `systemd-analyze verify`, shellcheck만 통과한 상태입니다. 서버를 확보한 뒤 [읽기 전용 검증](#5-읽기-전용-검증)부터 진행하세요.
+
+## 1. 구성
+
+| 항목 | 위치 | 권한 |
+| --- | --- | --- |
+| 코드(릴리스별, 내용 해시) | `/opt/oci-retry/releases/<id>`, `current` 링크 | root 0755, 읽기 전용 |
+| Python 가상환경 | `/opt/oci-retry/venvs/<id>`, `venv` 링크 | root 0755 |
+| 환경 파일(Stack OCID, Telegram) | `/etc/oci-retry/env` | root:root 0600, systemd만 읽음 |
+| 대상·승인·활성화 기록 | `/etc/oci-retry/{target,approval,activation}.json` | root:oci-retry 0640 |
+| 상태(사전 기록) | `/var/lib/oci-retry/state.json`, `lock` | oci-retry 0600 |
+| 알림 중복 방지 | `/run/oci-retry/` (tmpfs) | oci-retry 0700 |
+| 운영 명령 | `/usr/local/sbin/oci-retryctl` | root 0755 |
+
+systemd 단위:
+
+| 단위 | 역할 | 설치 시 |
+| --- | --- | --- |
+| `oci-retry.timer` → `oci-retry.service` | 20분마다(UTC :00/:20/:40, 최대 60초 분산) 1회 실행, 최대 15분 | **꺼진 상태** |
+| `oci-retry-heartbeat.timer` → `.service` | 매일 09:05 KST 생존 알림. OCI를 호출하지 않음. HALT·비활성 중에도 동작 | 켜짐 |
+| `oci-retry-check.service` | 읽기 전용 점검(수동). 상태 디렉터리를 쓸 수 없게 격리 | 수동 실행 |
+
+## 2. 실행 1회의 동작
+
+1. `flock`으로 잠금을 잡습니다. 다른 실행이 잡고 있으면 `LOCKED`로 바로 끝납니다. 설치 스크립트도 같은 잠금을 잡습니다.
+2. 상태 파일을 읽습니다. 없거나(`STATE_MISSING`) 읽을 수 없거나(`STATE_UNREADABLE`) 손상되었으면(`STATE_CORRUPT`) OCI를 호출하지 않고 끝납니다. 상태 파일을 자동으로 다시 만들지 않습니다. 사전 기록된 Apply 요청이 사라지면 중복 Apply 위험이 생기기 때문입니다.
+3. 다음 중 하나면 OCI를 호출하지 않고 끝납니다.
+   - `halt` 기록 있음(`STOPPED`). 서버 확보 성공도 `halt=SUCCESS`입니다.
+   - 활성화 기록 없음(`NOT_ACTIVATED`). systemd 단위도 같은 파일이 없으면 시작하지 않습니다.
+   - 설정 오류(`CONFIG_INVALID`), 디스크 여유 50 MB 미만(`DISK_LOW`), 429 대기 시간 중(`COOLDOWN`).
+   - 이번 달(UTC) OCI 무료 사용량 승인 없음(`APPROVAL_REQUIRED`). Telegram으로 하루 한 번 알립니다.
+4. 실행 기록을 먼저 저장합니다. 저장에 실패하면 OCI를 호출하지 않습니다.
+5. Instance Principal로 인증하고 공통 `Retry` 로직을 실행합니다. 이 방식에서만 추가되는 제한:
+   - **Plan 최대 1회, Apply 최대 1회**. 두 번째 제출은 요청 사전 기록 *전에* 막으므로 기록만 남은 가짜 요청이 생기지 않습니다.
+   - OCI Job 대기는 시작 후 11분까지, 검증·제출은 13분까지입니다. systemd가 15분에 강제 종료합니다.
+   - Job 상태 조회 간격은 15초입니다.
+   - 읽기 API(`get_*`, `list_*`)가 HTTP 429를 받으면 5초, 20초(지터 포함) 후 최대 2회 다시 시도합니다. Job 생성(`create_job`)은 다시 보내지 않습니다.
+6. 결과를 기록합니다.
+
+| 결과 | 처리 |
+| --- | --- |
+| `SUCCESS` | `halt=SUCCESS` 기록, Telegram에 서버 이름·공인 IP·사양 전송. 이후 실행은 OCI를 호출하지 않음 |
+| 치명적 오류(`AUTH_ERROR`, `PERMISSION_ERROR`, `QUOTA_ERROR`, `PLAN_VALIDATION_FAILED`, `COST_LIMIT_REACHED`, `ALREADY_EXISTS`, `UNKNOWN_ERROR`, `MODE_CONFLICT`) | `halt` 기록, Telegram 알림, 이후 자동 중단 |
+| `CAPACITY_UNAVAILABLE`, `CAPACITY_REPLANNED`, `JOB_IN_PROGRESS`, `INSTANCE_PROVISIONING` | 다음 실행에서 계속 |
+| `AUTH_UNAVAILABLE`(메타데이터·인증서 수신 실패) | 계속. 3회 연속이면 `AUTH_ERROR`로 중단 |
+| `RATE_LIMITED`(재시도 후에도 429) | 대기 시간을 20→40→80→120분으로 늘림. 3회째 Telegram 알림. 429가 아닌 실행이 끝나면 초기화 |
+| `TRANSIENT_ERROR`(제출 요청이 없는 상태의 일시 오류) | 계속. 3회 연속이면 Telegram 한 번 |
+| `STATE_UNWRITABLE` | 중단 기록 없이 끝남. 이미 제출된 요청은 사전 기록된 이름으로 다음 실행이 찾음 |
+
+강제 종료나 재부팅이 있어도 상태 파일은 이전 내용이나 새 내용 중 하나로 남습니다(같은 디렉터리의 임시 파일 → `fsync` → 원자적 교체 → 디렉터리 `fsync`). 잠금은 프로세스가 죽으면 커널이 풀어 줍니다. 제출 중에 끊긴 Apply는 다음 실행이 이름으로 찾아 기다리며, 끝내 목록에 나타나지 않으면 24시간 후 `UNKNOWN_ERROR`로 중단해 운영자 확인을 받습니다.
+
+## 3. GitHub Actions 방식과의 전환 안전장치
+
+두 방식은 상태 저장소가 달라 서로의 사전 기록을 볼 수 없습니다. 그래서 OCI에서 보이는 흔적으로 서로를 막습니다.
+
+- Job 이름 접두사가 다릅니다. GitHub Actions는 `oci-retry-`, AMD Micro는 `oci-micro-`.
+- AMD Micro는 활성화(`oci-retryctl enable`) 시각 이후에 만들어진 `oci-retry-` Job을 보면 `MODE_CONFLICT`로 중단합니다. 활성화 이전의 GitHub 기록은 무시합니다.
+- 이 브랜치의 GitHub Actions 코드는 최근 24시간 안의 `oci-micro-` Job을 보면 `MODE_CONFLICT`로 중단합니다. **현재 `main`에 병합된 이전 버전 Workflow에는 이 검사가 없습니다.** 그러니 GitHub 쪽 끄기가 1차 안전장치입니다.
+- 두 검사는 Plan 제출 전과 Apply 제출 직전에 모두 실행됩니다. 진행 중인 다른 Job이 있으면 공통 로직이 기다립니다.
+- `enable`은 `--github-disabled`를 붙여야 실행되며, 이 플래그는 아래 1–2를 사람이 확인했다는 기록입니다.
+
+전환 순서(GitHub → Micro):
+
+1. GitHub 저장소 **Settings → Secrets and variables → Actions → Variables**에서 `OCI_RETRY_ENABLED`를 삭제하거나 `false`로 저장합니다.
+2. **Actions → OCI ARM retry → ⋯ → Disable workflow**를 누르고, 진행 중 실행이 없는지 확인합니다.
+3. OCI 콘솔 **Resource Manager → Stacks → ai-media-group → Jobs**에 진행 중 Job이 없는지 확인합니다.
+4. Micro에서 `sudo oci-retryctl enable --github-disabled`.
+
+되돌리기(Micro → GitHub, 백업 운영): `sudo oci-retryctl disable` → 마지막 `oci-micro-` Job 후 24시간이 지난 뒤 GitHub 변수 `OCI_RETRY_ENABLED=true`와 **Enable workflow**.
+
+`MODE_CONFLICT`가 났다면: 두 방식 중 하나를 끄고, Stack Job 목록을 확인하고, `sudo oci-retryctl clear-halt --yes` 후 `sudo oci-retryctl enable --github-disabled`로 활성화 시각을 새로 기록합니다.
+
+## 4. 설치(모바일 SSH 기준)
+
+### 4.1 Micro 서버 만들기(별도 승인 후, 사람이 직접)
+
+모바일 Chrome의 **데스크톱 사이트**로 OCI 콘솔을 엽니다. **Compute → Instances → Create instance**:
+
+- Name `oci-retry-micro`, 구획은 대상과 같은 곳, AD `AP-OSAKA-1-AD-1`.
+- Image **Canonical Ubuntu 24.04 Minimal**(x86_64), Shape **VM.Standard.E2.1.Micro**(Always Free 표시 확인).
+- Network: 기존 `ai-media-group` VCN의 공개 Subnet, 공인 IPv4 할당.
+- SSH 키: 모바일 SSH 앱(Termius 등)에서 만든 **공개 키**를 붙여 넣습니다.
+- Boot volume: 기본 크기(약 47 GB)를 **늘리지 마세요**. 무료 블록 스토리지 200 GB에 포함되며 ARM 100 GB와 합쳐 약 147 GB입니다. 다른 볼륨이 53 GB를 넘으면 ARM Apply는 `COST_LIMIT_REACHED`로 막힙니다.
+- **Show advanced options → Management**: Instance metadata service를 **Version 2 only**로 두고, cloud-init 입력란에 [`cloud-init.yaml`](cloud-init.yaml) 내용을 붙여 넣습니다. 이 파일에는 비밀값이 없고 저장소를 내려받거나 타이머를 켜지 않습니다.
+
+### 4.2 접속
+
+- 모바일 SSH 앱: 호스트 = 공인 IP, 사용자 `ubuntu`, 위에서 등록한 키. 처음 몇 분은 cloud-init이 패키지를 설치합니다(`cloud-init status --wait`).
+- 대안: OCI 콘솔 상단 **Cloud Shell**에서 `ssh ubuntu@<공인 IP>`(Cloud Shell에 개인 키가 필요).
+
+### 4.3 읽기 전용 Deploy Key로 내려받기
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/oci-retry-deploy -N "" -C oci-retry-micro
+cat ~/.ssh/oci-retry-deploy.pub
+```
+
+GitHub(모바일 Chrome 데스크톱 사이트) **저장소 Settings → Deploy keys → Add deploy key**에 붙여 넣습니다. **Allow write access는 체크하지 않습니다.** 이 키는 이 저장소 하나만 읽을 수 있으므로 저장소에 비밀값을 넣지 마세요.
+
+```bash
+printf 'Host github-oci-retry\n  HostName github.com\n  User git\n  IdentityFile ~/.ssh/oci-retry-deploy\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+chmod 600 ~/.ssh/config
+git clone --branch <검토한 브랜치> git@github-oci-retry:lsyzxc123-tech/oci-auto-retry.git
+cd oci-auto-retry && git log -1 --format=%H   # 검토한 커밋과 같은지 확인
+sudo ./deploy/install.sh
+```
+
+cloud-init이 `/etc/ssh/ssh_known_hosts`에 GitHub의 공개 호스트 키를 넣습니다. 첫 접속 지문이 GitHub 문서의 `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`와 다르면 중단하세요.
+
+설치 스크립트는 반복 실행해도 안전합니다. 같은 내용이면 아무것도 바꾸지 않고, 기존 설정·상태 파일(손상된 것 포함)을 덮어쓰지 않으며, 파일 권한만 원래대로 맞춥니다. **재시도 타이머는 켜지도 끄지도 않습니다.** 재시도 실행 중에는 설치를 거부합니다. 코드 업데이트는 `git pull && sudo ./deploy/install.sh`입니다. 이전 릴리스 2개는 롤백용으로 남습니다.
+
+### 4.4 설정
+
+```bash
+sudo oci-retryctl edit env       # OCI_STACK_ID, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+sudo oci-retryctl edit target    # GitHub의 OCI_TARGET과 같은 JSON(../README.md 3단계)
+sudo oci-retryctl approve 2026-12 0 0 --reviewed   # 아래 승인 설명 참고
+sudo oci-retryctl heartbeat      # Telegram 수신 확인
+```
+
+**월별 승인**: OCI Billing에서 이번 달(UTC) A1 누적 사용량을 확인한 뒤 `approve <YYYY-MM> <OCPU시간> <GB시간> --reviewed`로 기록합니다. GitHub 분 예산 항목은 필요 없습니다. 이번 달과 다음 달만 받습니다. UTC 기준 그달 마지막 3일에 다음 달 승인이 없으면 하루 한 번 알립니다. 승인이 없는 달에는 OCI를 호출하지 않고 기다립니다(타이머는 꺼지지 않음).
+
+## 5. IAM 정책 최종 초안
+
+**아직 등록하지 않았습니다.** 실제 동작은 서버 확보 후 아래 읽기 전용 검증으로 확인합니다. `<…>`는 실제 값으로 바꿉니다.
+
+**Dynamic Group** `oci-retry-micro` (Identity → Domains → Default → Dynamic groups). 인스턴스 하나만 맞도록 OCID로 지정합니다. 구획 조건(`instance.compartment.id`)은 같은 구획의 다른 인스턴스까지 포함하므로 쓰지 않습니다.
+
+```text
+ALL {instance.id = '<MICRO_INSTANCE_OCID>'}
+```
+
+**Policy** `oci-retry-micro` (루트 구획). 무료 한도는 테넌시 전체에 적용되므로 인벤토리 조회만 테넌시 범위이고 나머지는 구획·Stack으로 제한합니다.
+
+```text
+# A. 테넌시 전체 인벤토리(목록 조회만): 홈 리전, 구획, A1 인스턴스, 부트·블록 볼륨 합계
+Allow dynamic-group oci-retry-micro to inspect tenancies in tenancy
+Allow dynamic-group oci-retry-micro to inspect compartments in tenancy
+Allow dynamic-group oci-retry-micro to inspect instances in tenancy
+Allow dynamic-group oci-retry-micro to inspect volumes in tenancy
+
+# B. 대상 구획 읽기: 이미지·부트 볼륨·VNIC 연결 확인, Plan 시 기존 네트워크 refresh
+Allow dynamic-group oci-retry-micro to read instance-family in compartment <TARGET_COMPARTMENT>
+Allow dynamic-group oci-retry-micro to read volumes in compartment <TARGET_COMPARTMENT>
+Allow dynamic-group oci-retry-micro to read virtual-network-family in compartment <NETWORK_COMPARTMENT>
+
+# C. Resource Manager: 대상 Stack만, PLAN·APPLY Job 생성만
+Allow dynamic-group oci-retry-micro to read orm-stacks in compartment <STACK_COMPARTMENT> where target.stack.id = '<STACK_OCID>'
+Allow dynamic-group oci-retry-micro to read orm-jobs in compartment <STACK_COMPARTMENT> where target.stack.id = '<STACK_OCID>'
+Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where all {target.stack.id = '<STACK_OCID>', request.permission = 'ORM_JOB_CREATE', any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}}
+
+# D. Apply가 인스턴스 하나를 만드는 데 필요한 최소 권한(삭제·변경 없음)
+Allow dynamic-group oci-retry-micro to manage instances in compartment <TARGET_COMPARTMENT> where any {request.permission = 'INSTANCE_CREATE', request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}
+Allow dynamic-group oci-retry-micro to use subnets in compartment <NETWORK_COMPARTMENT>
+Allow dynamic-group oci-retry-micro to use vnics in compartment <TARGET_COMPARTMENT>
+# 기존 구성이 NSG를 쓰는 경우에만:
+# Allow dynamic-group oci-retry-micro to use network-security-groups in compartment <NETWORK_COMPARTMENT>
+```
+
+의도적으로 **주지 않는** 권한: `INSTANCE_DELETE`와 인스턴스 변경, `manage instance-family`, 네트워크·볼륨 생성·변경·삭제(`manage virtual-network-family`, `manage volume-family`), Stack 수정·삭제·구성 변경(`manage orm-stacks`), `DESTROY`·`IMPORT_TF_STATE` 등 다른 Job, IAM·Vault·Object Storage 등 다른 모든 서비스. 정책에 `Allow … to manage all-resources`가 없어야 합니다.
+
+검토 결과와 확인이 필요한 점(문서·테스트로 확정하지 못함):
+
+1. **Apply Job 안의 Terraform 권한**: Resource Manager Job은 Job을 만든 주체의 권한으로 Terraform을 실행하는 것으로 알려져 있습니다. 그래서 D가 필요합니다. Instance Principal이 만든 Job에서도 같게 동작하는지는 실제 Plan으로만 확인됩니다. 권한이 부족하면 Plan이 실패해 `PERMISSION_ERROR`로 중단되며 리소스는 생기지 않습니다.
+2. **조건 변수**: `target.stack.id`, `target.job.operation`, `request.permission`의 지원 범위는 OCI 정책 문서로 다시 확인하세요. 목록 API(`list_jobs`)는 대상 변수가 비어 조건식 때문에 거부될 수 있습니다. 그 경우 C의 두 번째 줄만 조건 없이 Stack 구획으로 바꾸는 것을 검토합니다(읽기 전용).
+3. **Stack 범위 실제 확인**: `sudo oci-retryctl probe-stack <다른 Stack OCID>`가 `PERMISSION_ERROR`를 내면 C가 대상 Stack으로 제한된 것입니다. 다른 Stack이 없으면 이 항목은 확인할 수 없습니다.
+4. **조회 범위 트레이드오프**: A의 `inspect`는 이름·상태·Shape 같은 메타데이터 목록만 허용합니다. 이 기능은 무료 한도 확인에 꼭 필요하지만, 테넌시 전체 인스턴스 이름이 이 서버에 노출됩니다.
+5. **Terraform 상태 읽기**: 성공 확인 시 Stack의 Terraform 상태를 내려받습니다(기존 설계). 상태에 비밀값을 만드는 리소스(예: `tls_private_key`)가 있으면 그것도 이 서버에서 읽을 수 있게 됩니다. 구성 검토 때 함께 확인하세요.
+
+## 6. 읽기 전용 검증
+
+```bash
+sudo oci-retryctl check
+```
+
+Job 생성, 상태 변경, HALT, Telegram 전송이 없습니다. systemd가 이 단위의 상태 디렉터리를 쓰기 금지로 격리합니다. 확인하는 항목:
+
+- 로컬: 설정 형식, 승인, 활성화 기록, 상태 파일, 디스크 여유, 자동화 서버 Shape·리전(메타데이터), 이 서버의 OCID(Dynamic Group 규칙에 쓰는 값).
+- OCI(공통 점검): Instance Principal 인증, Stack 이름·상태, 홈 리전·AD·구획, 같은 이름 인스턴스와 A1 인스턴스, 볼륨 합계, 승인 기준 무료 한도, Stack Job, 검토한 구성 해시, Subnet·이미지 조건.
+- 전환 안전장치: GitHub Actions Job 수와 최근 시각, 활성화 이후 GitHub Job 여부.
+
+`PERMISSION_ERROR`가 난 항목은 위 정책 A–C 중 해당 줄을 확인합니다. 정책 반영에는 몇 분이 걸릴 수 있습니다. 정책 D(생성 권한)는 읽기 전용으로 확인할 수 없으며, 활성화 후 첫 Plan에서 확인됩니다.
+
+추가 읽기 전용 점검:
+
+```bash
+sudo oci-retryctl probe-stack <다른 Stack OCID>   # Stack 범위 제한 확인
+sudo oci-retryctl security                        # SSH 설정, 파일 권한, 메타데이터 노출, 열린 포트, systemd 격리 점수
+sudo oci-retryctl status                          # 상태 요약
+```
+
+## 7. 활성화와 중단
+
+| 하려는 일 | 명령 |
+| --- | --- |
+| 자동 재시도 시작(별도 승인 후) | `sudo oci-retryctl enable --github-disabled` |
+| 자동 재시도 중지 | `sudo oci-retryctl disable` (진행 중 실행은 최대 15분 안에 끝남) |
+| 진행 중 실행 즉시 종료 | `sudo oci-retryctl stop-now` (사전 기록으로 다음 실행이 복구. 이미 접수된 OCI Job은 콘솔에서 확인) |
+| 상태 보기 | `sudo oci-retryctl status`, `sudo oci-retryctl logs 60` |
+| HALT 해제(원인 해결 후) | `sudo oci-retryctl clear-halt --yes` (SUCCESS는 `--force` 필요) |
+
+서버 확보에 성공하면 `halt=SUCCESS`가 기록되어 이후 실행은 OCI를 호출하지 않습니다. 타이머는 스스로 꺼지지 않으므로(서비스 계정에 systemd 권한이 없음) 생존 알림의 안내대로 `sudo oci-retryctl disable`을 실행하세요. 이후 Micro를 계속 둘지(생존 알림), 종료해 부트 볼륨 47 GB를 돌려받을지 결정합니다.
+
+## 8. 보안
+
+- **API 개인 키 없음**: Instance Principal은 메타데이터 서비스에서 받은 단기 인증서를 씁니다. `/etc/oci-retry/env`에는 Stack OCID와 Telegram 값만 있으며 root만 읽습니다.
+- **비밀값 출력 금지**: 오류는 유형 코드만 출력하고 예외 메시지·원본 응답을 출력하지 않습니다. core dump를 끕니다(`LimitCORE=0`). 테스트가 토큰 문자열이 출력·상태 파일에 없음을 확인합니다.
+- **systemd 격리**: 전용 계정 `oci-retry`(로그인 불가), `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, 권한 없음, `MemoryMax=400M`.
+- **SSH**: 키 인증만, root 로그인 금지, `MaxAuthTries 3`(cloud-init). 모바일 통신사 IP는 자주 바뀌므로 22번 포트를 특정 IP로 막기 어렵습니다. 가능하면 이 서버에 NSG를 따로 붙여 22번만 허용하고, ARM 서버와 같은 Security List 규칙을 넓히지 마세요.
+- **메타데이터 접근 위험**: 이 서버의 **모든 로컬 프로세스**가 메타데이터 서비스에서 Instance Principal 인증서를 받을 수 있습니다. 즉 서버 침해 = 위 정책 권한 노출입니다. 그래서 정책에 삭제 권한이 없고, 서버에 다른 서비스를 올리지 않습니다. `sudo oci-retryctl security`로 노출 여부를 확인하고, 필요하면 서버에서 아래 규칙을 검토 후 적용합니다(자동 적용하지 않음, 미검증).
+
+  ```bash
+  sudo iptables -N OCI_RETRY_IMDS
+  sudo iptables -A OCI_RETRY_IMDS -m owner --uid-owner 0 -j RETURN
+  sudo iptables -A OCI_RETRY_IMDS -m owner --uid-owner oci-retry -j RETURN
+  sudo iptables -A OCI_RETRY_IMDS -j REJECT
+  sudo iptables -I OUTPUT 1 -d 169.254.169.254/32 -p tcp --dport 80 -j OCI_RETRY_IMDS
+  ```
+
+  OCI 이미지의 기존 `/etc/iptables/rules.v4` 규칙과 순서를 확인한 뒤 `netfilter-persistent save`로 영구 저장합니다. 다른 계정으로 도는 OCI 에이전트가 있으면 동작이 멈출 수 있습니다.
+- **cloud-init user-data에 비밀값 금지**: user-data는 메타데이터로 다시 읽힙니다.
+
+## 9. 비용과 자원
+
+| 항목 | 예상 | 근거·조건 |
+| --- | --- | --- |
+| Micro 인스턴스 | 0원 | Always Free E2.1.Micro(테넌시당 2개, 홈 리전) |
+| Micro 부트 볼륨 약 47 GB | 0원 | 무료 블록 스토리지 200 GB 안(ARM 100 GB 포함 약 147 GB) |
+| 네트워크 | 0원 | OCI API·Telegram·apt·git 전송은 무료 외부 전송 한도 대비 매우 작음 |
+| Dynamic Group·Policy·Resource Manager | 0원 | 별도 요금 없음 |
+| GitHub Actions | 0분 | Workflow를 실행하지 않음. Deploy Key `git pull`은 Actions 사용 시간이 아님 |
+
+0원은 계정이 Always Free 대상이고 Shape·볼륨 크기를 위 표대로 둔 경우의 **예상치**입니다. 공인 IPv4 요금 정책과 계정 유형은 OCI 콘솔에서 확인하세요.
+
+메모리(측정, Mock 실행): 재시도 실행 최대 약 80–95 MB(OCI SDK 로딩과 클라이언트 생성 약 76 MB, 5 MB Plan JSON 파싱 시 약 93 MB), 생존 알림·상태 약 18 MB. 1 GB RAM에서 Ubuntu Minimal 기본 사용량을 더해도 여유가 있으며, 설치(pip) 중 부족을 막기 위해 cloud-init이 1 GB 스왑을 만듭니다. 실제 서버에서의 값은 `systemctl status oci-retry.service`의 `Memory:` 줄로 확인하세요.
+
+## 10. 남은 위험
+
+- 실제 Micro 서버에서 설치·Instance Principal 인증·IAM 정책·systemd 동작·Telegram 전송을 아직 실행하지 않았습니다.
+- Apply Job의 Terraform이 Instance Principal 권한으로 인스턴스를 만들 수 있는지(5장 1번)는 첫 Plan 전에는 알 수 없습니다.
+- 현재 `main`의 이전 GitHub Workflow에는 `MODE_CONFLICT` 검사가 없습니다. GitHub 쪽 끄기를 반드시 먼저 합니다.
+- Free Tier(유료 전환 전) 계정은 7일간 CPU 사용률이 낮은 Always Free 인스턴스를 회수할 수 있습니다. 이 Micro는 대부분 유휴 상태입니다. 생존 알림이 오지 않으면 콘솔에서 인스턴스 상태를 확인하세요.
+- 생존 알림은 "오지 않음"을 스스로 알릴 수 없습니다. 하루 알림이 빠졌는지 사람이 알아차려야 합니다.
+- Telegram 전송 실패는 기록·재시도하지 않으며 다음 알림에 실패 횟수만 표시합니다.

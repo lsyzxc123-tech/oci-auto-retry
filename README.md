@@ -2,6 +2,15 @@
 
 기존 Resource Manager Stack `ai-media-group`의 상태를 사용합니다. GitHub Actions가 오사카 `ap-osaka-1` AD-1에서 `VM.Standard.A1.Flex` 2 OCPU, 12 GB RAM, 100 GB 부트 볼륨, Ubuntu 24.04 Minimal ARM64, 공인 IPv4와 기존 SSH 공개 키를 확인합니다. 배포 시 기본값은 비활성입니다. 승인 후에도 계정 검토나 JSON Plan 검증이 실패하면 Apply 전에 멈춥니다.
 
+## 운영 방식
+
+| 방식 | 상태 | 문서 |
+| --- | --- | --- |
+| **AMD Micro 서버**(Always Free `VM.Standard.E2.1.Micro`, systemd 20분 타이머, Instance Principal) | 주 운영 방식(서버 확보·별도 승인 후 활성화) | [deploy/README.md](deploy/README.md) |
+| GitHub Actions(이 문서) | 백업 운영 수단으로 보존 | 아래 |
+
+두 방식은 OCI 안전 검증 코드를 공유합니다. 동시에 Apply하지 않도록 Job 이름 접두사(`oci-retry-` / `oci-micro-`)로 서로의 Stack Job을 감지해 `MODE_CONFLICT`로 중단합니다. 전환 순서는 [deploy/README.md 3장](deploy/README.md#3-github-actions-방식과의-전환-안전장치)을 따릅니다.
+
 ## 동작
 
 - 기본 간격은 **60분**입니다. 매시간 17분(UTC)에 실행되고, 저장소 변수 `OCI_RETRY_FAST`가 정확히 `true`일 때만 37·57분 실행이 더해져 **20분** 간격이 됩니다. 변수가 없거나 `false`·`TRUE` 등 다른 값이면 60분입니다. 37·57분 예약은 Job 조건에서 건너뛰므로 Runner가 할당되지 않고 과금되지 않습니다. 이것은 GitHub의 건너뛴 Job 동작에 따른 것이며 저장소 테스트는 조건식만 검증합니다. 예약은 기본 브랜치에서만 작동하며 지연 또는 누락될 수 있습니다. 같은 concurrency 그룹에서 진행 중인 실행은 취소하지 않으며, GitHub는 대기 중인 실행을 교체할 수 있습니다. [스케줄 문서](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
@@ -132,6 +141,17 @@ python -m pip install -r requirements.txt PyYAML==6.0.3
 python -m unittest discover -s tests -v
 actionlint
 ```
+
+| 테스트 파일 | 범위 |
+| --- | --- |
+| `tests/test_oci_retry.py` | 공통 OCI 안전성(`PlanTests`, `AuthenticationTests`, `OrchestrationTests`, `ReadOnlyCheckTests`)과 GitHub 전용(`EntryPoint`, `ScheduleAndReminder`, `LedgerAndStop`, `GitHubRoundTrip`, `ScheduleExpression`, `Workflow`) |
+| `tests/test_cost_guard.py` | 월 승인·원장·무료 한도 |
+| `tests/test_micro_oci_safety.py` | 공통 `OrchestrationTests`를 AMD Micro 실행기로 재실행, 실행당 Plan·Apply 1회 제한, 전환 안전장치, Instance Principal, 429 backoff |
+| `tests/test_local_state.py` | LocalState 전용: 원자적 저장·fsync, 손상, 디스크 부족, SIGKILL, flock |
+| `tests/test_micro_retry.py` | AMD Micro 실행기 전체 흐름(실제 상태 파일, 가짜 OCI·Telegram) |
+| `tests/test_deploy.py` | systemd 단위(`systemd-analyze verify`), 설치 스크립트 반복 실행, cloud-init, shellcheck |
+
+`systemd-analyze`·`shellcheck`가 없으면 해당 테스트는 건너뜁니다. 설치 스크립트 테스트는 root가 필요하며, 실제 가상환경 생성 테스트는 `OCI_RETRY_INSTALL_VENV_TEST=1`일 때만 실행됩니다.
 
 - Resource Manager SDK `get_stack`, `list_jobs`, `get_job`, `create_job`, `get_stack_tf_config`, `get_job_tf_config`, `get_job_tf_plan`, `get_job_logs_content`, `get_stack_tf_state`. Apply는 `ApplyJobOperationDetails(execution_plan_strategy="FROM_PLAN_JOB_ID", execution_plan_job_id=…)`를 사용합니다. [Resource Manager SDK](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/resource_manager/client/oci.resource_manager.ResourceManagerClient.html)
 - Identity `list_region_subscriptions`, `list_availability_domains`, `list_compartments`. Compute `list_instances`, `get_image`, `list_boot_volume_attachments`, `list_vnic_attachments`. Block Storage `list_volumes`, `list_boot_volumes`, `get_boot_volume`. Virtual Network `get_subnet`, `get_vnic`.

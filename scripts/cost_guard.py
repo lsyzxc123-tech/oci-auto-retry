@@ -157,15 +157,21 @@ def reserve(state, approval, now: datetime):
     return True, limit - ledger["minutes"]
 
 
-def oci_headroom(approval, current_a1, storage_gb, now: datetime):
-    """Review prior usage plus a conservative full remaining calendar month."""
+def oci_approved(approval, now: datetime):
+    """This UTC month's OCI Always Free review, independent of any GitHub minute budget."""
     cpu = approval.get("oci_ocpu_hours")
     ram = approval.get("oci_gb_hours")
-    if (approval.get("oci_free_reviewed") is not True
-            or approval.get("month") != month_key(now)
-            or type(cpu) is not int or type(ram) is not int
-            or min(cpu, ram) < 0):
+    return (approval.get("oci_free_reviewed") is True
+            and approval.get("month") == month_key(now)
+            and type(cpu) is int and type(ram) is int and min(cpu, ram) >= 0)
+
+
+def oci_headroom(approval, current_a1, storage_gb, now: datetime):
+    """Review prior usage plus a conservative full remaining calendar month."""
+    if not oci_approved(approval, now):
         return False
+    cpu = approval["oci_ocpu_hours"]
+    ram = approval["oci_gb_hours"]
     hours = (monthrange(now.year, now.month)[1] - now.day + 1) * 24
     # The target fills the conservative simultaneous A1 allowance.
     return (not current_a1 and storage_gb + 100 <= 200
