@@ -1,2 +1,2 @@
 mode=console-cleanup
-approved=2026-11-26 Step B-2 recovery: delete only the B-2 console histories (ownership proven), one capture to read cloud-init, deleted after
+approved=2026-11-26 Step B-2 recovery: one more capture to read the console tail (cloud-init deadlock check), deleted after

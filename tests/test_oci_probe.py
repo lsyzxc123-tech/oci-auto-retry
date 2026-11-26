@@ -236,6 +236,16 @@ class ProbeRunTests(unittest.TestCase):
         self.assertIn("기존 A1 인스턴스 없음 · 아니오", verdict)
         self.assertIn("250 / 200 GB", text)
 
+    def test_own_micro_boot_volume_is_counted_once(self):
+        p = fake_probe()
+        p.compute.list_instances.return_value = page(NS(
+            display_name=probe.MICRO_NAME, shape=probe.MICRO_SHAPE, lifecycle_state="RUNNING",
+            availability_domain=AD, shape_config=NS(ocpus=1, memory_in_gbs=1)))
+        p.storage.list_boot_volumes.return_value = page(NS(size_in_gbs=50, lifecycle_state="AVAILABLE"))
+        text = p.run().text()
+        self.assertIn("ARM 100 GB 추가 후(oci-retry-micro 50 GB는 현재 합계에 포함) · 150 / 200 GB", text)
+        self.assertNotIn("200 / 200 GB", text)
+
     def test_failures_are_codes_not_messages(self):
         p = fake_probe()
         p.identity.list_policies.side_effect = base.FakeServiceError(404, "NotAuthorizedOrNotFound")

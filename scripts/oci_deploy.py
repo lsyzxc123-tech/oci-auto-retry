@@ -326,18 +326,26 @@ class Deploy:
         self.osp = oci.osp_gateway.SubscriptionServiceClient(config, **o)
         self.stack_id = env.get("OCI_STACK_ID", "")
         self.lines, self.stops, self.facts = [], [], {}
+        self.out = None  # set to a callable to stream each line as it is written
 
     # ------------------------------------------------------------------ report helpers
 
+    def emit(self, line):
+        """Record a report line; when streaming, also print it at once with a UTC time."""
+        self.lines.append(line)
+        if self.out is not None:
+            stamp = core.utcnow().strftime("%H:%M:%S")
+            self.out(f"[{stamp}] {line.strip()}" if line.strip() else "")
+
     def section(self, title):
-        self.lines.append(f"\n### {title}")
+        self.emit(f"\n### {title}")
 
     def row(self, name, value):
-        self.lines.append(f"- {name} · {value}")
+        self.emit(f"- {name} · {value}")
 
     def stop(self, reason):
         self.stops.append(reason)
-        self.lines.append(f"- **중단 사유** · {reason}")
+        self.emit(f"- **중단 사유** · {reason}")
 
     def read(self, name, action):
         """A failed read is never treated as a pass: it stops the deployment."""
@@ -348,7 +356,7 @@ class Deploy:
         except Stop as error:
             self.stop(f"{name} · {error}")
             for detail in error.details:
-                self.lines.append(f"- {detail}")
+                self.emit(f"- {detail}")
         except Exception as error:
             self.stop(f"{name} · 조회 실패 {core.api_status(error)} ({error_detail(error)})")
         return None
@@ -913,7 +921,7 @@ def owned_b2(deploy, instance, histories):
     return [h for h in histories if ch.owned(h, instance, ch.B2_WINDOW, names=(ch.HOSTKEYS_NAME,))]
 
 
-def report_console(d, content):
+def report_console(d, content, tail=True):
     facts = ch.console_facts(content)
     keys = parse_host_keys(content)
     seconds = facts["last_kernel_seconds"]
@@ -929,6 +937,9 @@ def report_console(d, content):
         d.row("호스트 키 지문", f"{kind} {ch.fingerprint(blob)}")
     for line in facts["failures"]:
         d.row("실패 표시 줄", IP_RE.sub(r"\1.x.x", masked(line)))
+    if tail:
+        d.emit("- 콘솔 마지막 줄(OCID·IP 마스킹):\n```\n" + "\n".join(
+            IP_RE.sub(r"\1.x.x", masked(line)) for line in ch.tail_lines(content)) + "\n```")
     return facts, keys
 
 

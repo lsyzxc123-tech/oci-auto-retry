@@ -56,6 +56,15 @@ def read_content(get, history_id, chunk=CHUNK, limit=MAX_CONTENT):
     return data
 
 
+CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def tail_lines(content, count=25, width=160):
+    """Last non-empty console lines without control sequences (caller masks addresses)."""
+    lines = [CONTROL.sub("", line).strip() for line in text_of(content).splitlines()]
+    return [line[:width] for line in lines if line][-count:]
+
+
 def console_facts(content):
     """What the console says about boot progress. Never returns raw console text."""
     text = text_of(content)
