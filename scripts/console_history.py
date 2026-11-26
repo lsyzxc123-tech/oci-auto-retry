@@ -6,6 +6,8 @@ client: parsing console text, reading content in bounded chunks, and deciding wh
 history objects this tool created (only those may ever be deleted).
 """
 
+import base64
+import hashlib
 import re
 from datetime import datetime, timezone
 
@@ -28,8 +30,12 @@ CLOUD_END = "-----END SSH HOST KEY KEYS-----"
 FINISHED = re.compile(r"Cloud-init v\. (\S+) finished at (.+?)\. Datasource .*?Up ([0-9.]+) seconds")
 FINAL_START = re.compile(r"Cloud-init v\. \S+ running 'modules:final'")
 KERNEL_TIME = re.compile(r"^\[\s*([0-9]+\.[0-9]+)\]", re.M)
-FAILURE = re.compile(r"(?i)(cloud-init.*(fail|error|traceback)|Failed to start .*)")
-APT_STEP = re.compile(r"^(Setting up|Unpacking|Get:\d+) ", re.M)
+# cloud-init's own failure wording; package names such as liberror-perl must not match.
+FAILURE = re.compile(r"(Traceback \(most recent call last\)|Failed to run module|"
+                     r"\bWARNING\]?:? .*cloud-init|cloud-init.*\b(ERROR|CRITICAL)\b|"
+                     r"Failed to start [A-Za-z0-9 ._-]+)")
+APT_STEP = re.compile(r"(?:^|: )(Setting up|Unpacking|Get:\d+) ", re.M)
+STAGE = re.compile(r"Cloud-init v\. \S+ running '([a-z:-]+)'")
 
 
 def text_of(content):
@@ -61,11 +67,18 @@ def console_facts(content):
         "ours_block": OURS_BEGIN in text,
         "cloud_block": CLOUD_BEGIN in text and CLOUD_END in text,
         "final_started": bool(FINAL_START.search(text)),
+        "stages": STAGE.findall(text),
         "finished": finished[-1] if finished else None,
         "apt_steps": len(APT_STEP.findall(text)),
         "last_kernel_seconds": float(times[-1]) if times else None,
         "failures": failures[-5:],
     }
+
+
+def fingerprint(blob):
+    """OpenSSH SHA256 fingerprint of a public key blob (public data)."""
+    digest = hashlib.sha256(base64.b64decode(blob)).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
 def owned(history, instance, window, names=OWN_NAMES):

@@ -28,6 +28,7 @@ ARM_BOOT_GB = 100
 FREE_BACKUPS = 5
 FREE_VCNS = 2
 DG_NAME = "oci-retry-micro"
+MICRO_NAME = "oci-retry-micro"
 LIMITS = (
     ("compute", "vm-standard-e2-1-micro-count", True),
     ("compute", "standard-e2-micro-core-count", True),
@@ -263,6 +264,8 @@ class Probe:
         if complete:
             self.facts["micro_count"] = sum(i.shape == MICRO_SHAPE for i in instances)
             self.facts["a1_count"] = sum(i.shape == A1_SHAPE for i in instances)
+        # The deployment's own Micro already holds its 50 GB boot volume: count it once.
+        ours = any(i.display_name == MICRO_NAME and i.shape == MICRO_SHAPE for i in instances)
         before = r.failures
         r.section("블록 스토리지(무료 200 GB, 백업 5개)")
         boot = block = backups = 0
@@ -283,11 +286,15 @@ class Probe:
         if r.failures != before or not self.domains:
             r.row("볼륨 합계", "일부 조회 실패 · 합계를 판정하지 않음")
             return
-        planned = boot + block + MICRO_BOOT_GB + ARM_BOOT_GB
+        planned = boot + block + (0 if ours else MICRO_BOOT_GB) + ARM_BOOT_GB
         r.row("부트 볼륨 합계", f"{boot} GB")
         r.row("블록 볼륨 합계", f"{block} GB")
         r.row("백업 수", f"{backups} / {FREE_BACKUPS}")
-        r.row("Micro 50 GB + ARM 100 GB 추가 후", f"{planned} / {FREE_STORAGE_GB} GB")
+        if ours:
+            r.row(f"ARM 100 GB 추가 후({MICRO_NAME} 50 GB는 현재 합계에 포함)",
+                  f"{planned} / {FREE_STORAGE_GB} GB")
+        else:
+            r.row("Micro 50 GB + ARM 100 GB 추가 후", f"{planned} / {FREE_STORAGE_GB} GB")
         self.facts["storage_after"] = planned
         self.facts["backups"] = backups
 

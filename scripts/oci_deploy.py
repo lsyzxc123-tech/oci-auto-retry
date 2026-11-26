@@ -801,22 +801,179 @@ def inspect(deploy):
         d.compute.get_console_history_content, latest.id))
     if content is None:
         return 1
+    d.row("읽은 기록", f"{mask(latest.id)} · {core.time_pair(latest.time_created)}")
+    report_console(d, content)
+    return 0
+
+
+# ---------------------------------------------------------------------- console history
+
+class Console:
+    """Console captures on the Micro, bounded. Each capture this run makes is deleted again.
+
+    OCI keeps at most 10 console histories per instance (Step B-2: the 11th capture was refused
+    with HTTP 400 LimitExceeded while 10 were stored), so a capture is read and deleted before
+    the next one, and an instance close to the cap is never captured.
+    """
+
+    MAX_STORED = 10
+    WAIT = 120
+    POLL = 5
+
+    def __init__(self, deploy, instance, sleep=time.sleep, deletable=None):
+        self.d, self.instance, self.sleep = deploy, instance, sleep
+        self.created, self.deleted = [], set()
+        # Ids the write guard lets this run delete: proven-owned ones plus its own captures.
+        self.deletable = deletable if deletable is not None else set()
+        self.log = deploy.row
+
+    def histories(self):
+        return [h for h in pages(self.d.compute.list_console_histories, self.d.tenancy,
+                                 availability_domain=self.instance.availability_domain,
+                                 instance_id=self.instance.id, sort_by="TIMECREATED",
+                                 sort_order="ASC")
+                if h.lifecycle_state not in ("DELETED", "DELETING")]
+
+    def wait(self, history_id, done, limit=None):
+        deadline = time.monotonic() + (limit or self.WAIT)
+        while True:
+            try:
+                state = self.d.compute.get_console_history(history_id).data.lifecycle_state
+            except Exception as error:
+                if getattr(error, "status", None) == 404 and "DELETED" in done:
+                    return "DELETED"
+                raise
+            if state in done or state == "FAILED" or time.monotonic() > deadline:
+                return state
+            self.sleep(self.POLL)
+
+    def capture(self, name):
+        """One capture, read in chunks and deleted again. No retry here."""
+        models = self.d.oci.core.models
+        try:
+            history = self.d.compute.capture_console_history(models.CaptureConsoleHistoryDetails(
+                instance_id=self.instance.id, display_name=name)).data
+        except Exception as error:
+            if getattr(error, "code", None) == "LimitExceeded":
+                raise Stop(f"콘솔 캡처 거부 · {error_detail(error)} · {error_message(error)}")
+            raise
+        self.created.append(history.id)
+        self.deletable.add(history.id)
+        try:
+            state = self.wait(history.id, ("SUCCEEDED",))
+            if state != "SUCCEEDED":
+                raise Stop(f"콘솔 캡처 상태 {state}")
+            return ch.read_content(self.d.compute.get_console_history_content, history.id)
+        finally:
+            self.delete(history.id)
+
+    def delete(self, history_id):
+        if history_id in self.deleted:
+            return True
+        try:
+            self.d.compute.delete_console_history(history_id)
+            state = self.wait(history_id, ("DELETED",), limit=60)
+        except Exception as error:
+            self.log(f"콘솔 기록 {mask(history_id)} 삭제", f"실패 · {error_detail(error)}")
+            return False
+        self.deleted.add(history_id)
+        if state != "DELETED":
+            self.log(f"콘솔 기록 {mask(history_id)} 삭제", f"요청됨 · 상태 {state}")
+        return True
+
+    def cleanup(self):
+        """Delete every capture this run made that is still there. Returns those left."""
+        return [h for h in self.created if not self.delete(h)]
+
+
+def console_allowlist(oci, instance_ids, deletable, captures):
+    """Writes for console work: captures of our Micro with our names (at most `captures`),
+    and deletes of console histories proven to be ours (`deletable`, a live set)."""
+    count = [0]
+
+    def own_capture(kwargs):
+        body = body_dict(oci, kwargs.get("body"))
+        if not (body.get("instance_id") in instance_ids and body.get("display_name") in ch.OWN_NAMES
+                and set(body) <= {"instance_id", "display_name"} and count[0] < captures):
+            return False
+        count[0] += 1
+        return True
+
+    def own_delete(kwargs):
+        return (kwargs.get("path_params") or {}).get("instanceConsoleHistoryId") in deletable
+
+    return {"capture_console_history": own_capture, "delete_console_history": own_delete}
+
+
+def owned_b2(deploy, instance, histories):
+    """Step B-2's own console histories: our tagged Micro, created by B-2, our name, B-2 window."""
+    if instance.display_name != MICRO_NAME or (instance.freeform_tags or {}) != TAGS \
+            or not ch.created_in(instance, ch.B2_WINDOW):
+        return []
+    return [h for h in histories if ch.owned(h, instance, ch.B2_WINDOW, names=(ch.HOSTKEYS_NAME,))]
+
+
+def report_console(d, content):
     facts = ch.console_facts(content)
     keys = parse_host_keys(content)
-    d.row("읽은 기록", f"{mask(latest.id)} · {core.time_pair(latest.time_created)} · "
-                   f"{facts['bytes']} bytes")
-    d.row("커널 경과 시간", f"{facts['last_kernel_seconds']}초" if facts["last_kernel_seconds"]
-          is not None else "표시 없음")
-    d.row("apt 진행 줄", f"{facts['apt_steps']}줄(패키지 업그레이드 진행 흔적)")
-    d.row("cloud-init final 시작", "예" if facts["final_started"] else "아니오")
+    seconds = facts["last_kernel_seconds"]
+    d.row("콘솔 내용", f"{facts['bytes']} bytes · 마지막 커널 시각 "
+                   f"{'%.0f초' % seconds if seconds is not None else '표시 없음'} · "
+                   f"apt 진행 줄 {facts['apt_steps']}")
+    d.row("cloud-init 단계", " → ".join(facts["stages"]) or "표시 없음")
     d.row("cloud-init 완료 표시", "Cloud-init v. %s finished · Up %s초" % (
         facts["finished"][0], facts["finished"][2]) if facts["finished"] else "없음")
     d.row("호스트 키 블록", f"oci-retry {'있음' if facts['ours_block'] else '없음'} · "
-                      f"cloud-init {'있음' if facts['cloud_block'] else '없음'} · "
-                      f"파싱된 키 {len(keys)}개")
+                      f"cloud-init {'있음' if facts['cloud_block'] else '없음'}")
+    for kind, blob in keys:
+        d.row("호스트 키 지문", f"{kind} {ch.fingerprint(blob)}")
     for line in facts["failures"]:
         d.row("실패 표시 줄", IP_RE.sub(r"\1.x.x", masked(line)))
-    return 0
+    return facts, keys
+
+
+def console_cleanup(deploy, oci, sleep=time.sleep):
+    """Delete Step B-2's 10 console histories (ownership proven), then capture once to read
+    cloud-init's state, and delete that capture too. Nothing else is written."""
+    d = deploy
+    d.inventory()
+    micro = d.facts.get("existing_micro") or []
+    d.section("콘솔 기록 정리(B-2 소유분만)")
+    if len(micro) != 1:
+        d.stop(f"{MICRO_NAME}를 1대로 확인할 수 없습니다")
+        return 1
+    instance = d.read("인스턴스", lambda: d.compute.get_instance(micro[0].id).data)
+    if instance is None:
+        return 1
+    console = Console(d, instance, sleep)
+    histories = d.read("콘솔 기록 목록", console.histories)
+    if histories is None:
+        return 1
+    mine = owned_b2(d, instance, histories)
+    others = [h for h in histories if h not in mine]
+    d.row("현재", f"{len(histories)}개 · B-2 소유 확인 {len(mine)}개 · 그 밖 {len(others)}개(삭제 안 함)")
+    console.deletable.update(h.id for h in mine)
+    write_guard(oci, console_allowlist(oci, {instance.id}, console.deletable, captures=1))
+    failed = [h for h in mine if not console.delete(h.id)]
+    d.row("B-2 기록 삭제", f"{len(mine) - len(failed)}개 완료 · 실패 {len(failed)}개")
+    left = d.read("정리 후 목록", console.histories)
+    if left is None:
+        return 1
+    d.row("정리 후", f"{len(left)}개")
+    if failed or len(left) >= Console.MAX_STORED:
+        d.stop("콘솔 기록을 줄이지 못해 확인용 캡처를 하지 않습니다")
+        return 1
+    d.section("cloud-init 확인용 캡처(1회, 읽은 뒤 삭제)")
+    content = d.read("확인용 캡처", lambda: console.capture(ch.INSPECT_NAME))
+    left = console.cleanup()
+    d.row("확인용 캡처 삭제", "완료" if not left else f"남음 {len(left)}개")
+    if content is None:
+        return 1
+    report_console(d, content)
+    final = d.read("최종 목록", console.histories)
+    if final is not None:
+        d.row("최종 콘솔 기록", f"{len(final)}개")
+    return 1 if d.stops or left else 0
 
 
 # ---------------------------------------------------------------------- Step B
@@ -1231,7 +1388,7 @@ def main(argv=None, env=None):
     mode = request["mode"]
     now = core.utcnow()
     header = f"## AMD Micro 배포 · {mode} · {core.time_pair(now)}\n"
-    if mode not in ("dry-run", "apply", "inspect"):
+    if mode not in ("dry-run", "apply", "inspect", "console-cleanup"):
         print(header + f"- 거부 · 알 수 없는 모드 {mode}")
         return 2
     approved = request.get("plan_sha256", "")
@@ -1251,6 +1408,14 @@ def main(argv=None, env=None):
             deploy.billing()
             code = 1 if code or deploy.stops else 0
             lines = ["- 모드 · 읽기 전용 점검(쓰기 요청은 보내기 전에 차단)"] + deploy.lines
+        elif mode == "console-cleanup":
+            write_guard(oci, {})
+            config, signer = core.auth_config(oci, env)
+            deploy = Deploy(oci, config, signer, env, now)
+            code = console_cleanup(deploy, oci)
+            deploy.billing()
+            code = 1 if code or deploy.stops else 0
+            lines = ["- 모드 · 콘솔 기록 정리(B-2 소유분 삭제·확인용 캡처 1회만 허용)"] + deploy.lines
         elif mode == "dry-run":
             install_guard(oci)
             if not guard_active(oci):

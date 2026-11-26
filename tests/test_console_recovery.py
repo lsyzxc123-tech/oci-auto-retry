@@ -5,17 +5,20 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
 import console_history as ch  # noqa: E402
 import oci_deploy as deploy  # noqa: E402
+import oci_probe as probe  # noqa: E402
+import oci_retry as retry  # noqa: E402
 from deploy_remote import parse_host_keys  # noqa: E402
 from test_oci_deploy import fake, page, text  # noqa: E402
 
 ED = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "B" * 43
-EC = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBB" + "C" * 88
+EC = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBB" + "C" * 87
 CLOUD_BLOCK = (f"-----BEGIN SSH HOST KEY KEYS-----\n{EC} root@oci-retry-micro\n"
                f"{ED} root@oci-retry-micro\n-----END SSH HOST KEY KEYS-----\n")
 FINISHED = ("Cloud-init v. 25.1.4-0ubuntu0~24.04.1 finished at Thu, 26 Nov 2026 11:21:07 +0000. "
@@ -101,7 +104,8 @@ class InspectTests(unittest.TestCase):
         report = text(d)
         self.assertIn("3개 · FAILED 1, SUCCEEDED 2", report)
         self.assertIn("정리 대상(B-2 소유 확인) · 3개 / 전체 3개", report)
-        self.assertIn("cloud-init 있음 · 파싱된 키 2개", report)
+        self.assertIn("oci-retry 없음 · cloud-init 있음", report)
+        self.assertEqual(report.count("호스트 키 지문"), 2)
         self.assertIn("finished · Up 2201.53초", report)
         self.assertIn("oci-retry-onetime-45804031040", report)
         self.assertIn("현재 deploy/cloud-init.yaml과 같음", report)
@@ -118,6 +122,128 @@ class InspectTests(unittest.TestCase):
         d = fake()
         self.assertEqual(deploy.inspect(d), 1)
         self.assertIn("1대로 확인할 수 없습니다", text(d))
+
+
+class ConsoleGuardTests(unittest.TestCase):
+    """Console writes checked against real SDK request construction."""
+
+    def setUp(self):
+        import oci
+
+        self.oci = oci
+        self.sent = Mock(return_value=NS(data=NS(id="new-capture", lifecycle_state="SUCCEEDED")))
+        sent = self.sent
+        patcher = patch.object(oci.base_client.BaseClient, "call_api",
+                               lambda client, *a, **k: sent(*a, **k))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.deletable = {"b2-history"}
+        deploy.write_guard(oci, deploy.console_allowlist(oci, {MICRO.id}, self.deletable, captures=1))
+        signer = Mock(spec=oci.auth.signers.SecurityTokenSigner)
+        self.compute = oci.core.ComputeClient({"region": retry.REGION}, signer=signer,
+                                              retry_strategy=oci.retry.NoneRetryStrategy())
+
+    def capture(self, instance=MICRO.id, name=ch.INSPECT_NAME):
+        return self.compute.capture_console_history(self.oci.core.models.CaptureConsoleHistoryDetails(
+            instance_id=instance, display_name=name))
+
+    def test_one_capture_of_our_micro_and_owned_deletes_only(self):
+        self.compute.delete_console_history("b2-history")
+        self.capture()
+        for write in (self.capture,  # second capture: over the per-run limit
+                      lambda: self.compute.delete_console_history("someone-elses-history"),
+                      lambda: self.compute.terminate_instance(MICRO.id),
+                      lambda: self.compute.launch_instance(self.oci.core.models.LaunchInstanceDetails(
+                          shape=deploy.MICRO_SHAPE))):
+            with self.assertRaises(probe.ReadOnlyViolation):
+                write()
+        self.assertEqual([c.kwargs["operation_name"] for c in self.sent.call_args_list],
+                         ["delete_console_history", "capture_console_history"])
+
+    def test_capture_of_other_instance_or_name_is_refused(self):
+        for kwargs in ({"instance": "ocid1.instance.oc1..other"}, {"name": "by-hand"}):
+            with self.assertRaises(probe.ReadOnlyViolation):
+                self.capture(**kwargs)
+        self.sent.assert_not_called()
+
+
+class FakeConsole:
+    """compute client double: histories, capture, delete, content."""
+
+    def __init__(self, stored, content=b"", refuse=None):
+        self.stored = {h.id: h for h in stored}
+        self.content, self.refuse = content, refuse
+        self.calls = []
+
+    def list_console_histories(self, *args, **kwargs):
+        return page(*self.stored.values())
+
+    def get_console_history(self, history_id):
+        if history_id not in self.stored:
+            raise type("E", (Exception,), {"status": 404})()
+        return NS(data=self.stored[history_id])
+
+    def capture_console_history(self, details):
+        self.calls.append(("capture", details.display_name))
+        if self.refuse:
+            raise self.refuse
+        item = history(99, 0, name=details.display_name, hour=11)
+        self.stored[item.id] = item
+        return NS(data=NS(id=item.id, lifecycle_state="REQUESTED"))
+
+    def delete_console_history(self, history_id):
+        self.calls.append(("delete", history_id))
+        self.stored.pop(history_id)
+
+    def get_console_history_content(self, history_id, offset, length):
+        return NS(data=self.content[offset:offset + length])
+
+
+class CleanupTests(unittest.TestCase):
+    def run_cleanup(self, stored, content=b"", refuse=None):
+        import oci
+
+        d = InspectTests.micro_fake(self, [])
+        d.oci = oci  # real request models, fake clients
+        console = FakeConsole(stored, content, refuse)
+        for name in ("list_console_histories", "get_console_history", "capture_console_history",
+                     "delete_console_history", "get_console_history_content"):
+            setattr(d.compute, name, getattr(console, name))
+        with patch.object(deploy, "write_guard") as guard:
+            code = deploy.console_cleanup(d, Mock(), sleep=lambda s: None)
+        return d, console, code, guard
+
+    def test_deletes_b2_histories_then_captures_once_and_deletes_it(self):
+        b2 = [history(i, 45 + i) for i in range(10)]
+        hand = history(50, 30, name="by-hand", hour=11)
+        d, console, code, guard = self.run_cleanup(b2 + [hand], CLOUD_BLOCK.encode() + FINISHED.encode())
+        self.assertEqual(code, 0, text(d))
+        deletes = [h for op, h in console.calls if op == "delete"]
+        self.assertEqual(deletes[:10], [h.id for h in b2])
+        self.assertEqual(len(deletes), 11)  # plus the inspection capture itself
+        self.assertEqual([c for c in console.calls if c[0] == "capture"], [("capture", ch.INSPECT_NAME)])
+        self.assertEqual(list(console.stored), [hand.id])
+        allowed = guard.call_args.args[1]
+        self.assertEqual(set(allowed), {"capture_console_history", "delete_console_history"})
+        report = text(d)
+        self.assertIn("B-2 소유 확인 10개 · 그 밖 1개(삭제 안 함)", report)
+        self.assertIn("호스트 키 지문 · ssh-ed25519 SHA256:", report)
+        self.assertIn("최종 콘솔 기록 · 1개", report)
+
+    def test_limit_exceeded_is_reported_once_without_retry(self):
+        error = type("ServiceError", (Exception,), {"status": 400, "code": "LimitExceeded",
+                                                    "message": "Too many console histories"})()
+        d, console, code, _ = self.run_cleanup([history(1, 50)], refuse=error)
+        self.assertEqual(code, 1)
+        self.assertEqual([c for c in console.calls if c[0] == "capture"], [("capture", ch.INSPECT_NAME)])
+        self.assertIn("HTTP 400 LimitExceeded · Too many console histories", text(d))
+
+    def test_micro_not_created_by_b2_is_never_cleaned(self):
+        d = InspectTests.micro_fake(self, [])
+        old = NS(**{**vars(MICRO), "time_created": at(9, 0)})
+        self.assertEqual(deploy.owned_b2(d, old, [history(1, 50)]), [])
+        other = NS(**{**vars(MICRO), "freeform_tags": {}})
+        self.assertEqual(deploy.owned_b2(d, other, [history(1, 50)]), [])
 
 
 class HostKeyParseTests(unittest.TestCase):

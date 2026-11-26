@@ -1,2 +1,2 @@
-mode=inspect
-approved=2026-11-26 Step B-2 recovery, read-only console and cloud-init inspection
+mode=console-cleanup
+approved=2026-11-26 Step B-2 recovery: delete only the B-2 console histories (ownership proven), one capture to read cloud-init, deleted after
