@@ -1,3 +1,2 @@
-mode=apply
-plan_sha256=b48e2f32c7221448512afd31f4a53816e7ae5ea4fb6ce1a30950bc2b08508af2
-approved=2026-11-26 Step B-2, one run
+mode=inspect
+approved=2026-11-26 Step B-2 recovery, read-only console and cloud-init inspection

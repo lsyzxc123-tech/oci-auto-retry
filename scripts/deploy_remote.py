@@ -26,20 +26,41 @@ class RemoteError(Exception):
     """A remote step failed. The message never contains remote output."""
 
 
-def parse_host_keys(console):
-    """Host keys from the most recent complete block on the serial console."""
-    text = console.decode("utf-8", errors="replace") if isinstance(console, bytes) else console
-    end = text.rfind(END)
-    if end < 0:
-        return []
-    start = text.rfind(BEGIN, 0, end)
+# cloud-init's keys_to_console module prints the same public keys in its own block.
+CLOUD_BEGIN = "-----BEGIN SSH HOST KEY KEYS-----"
+CLOUD_END = "-----END SSH HOST KEY KEYS-----"
+
+
+def last_block(text, begin, end):
+    """(position, keys) of the last complete begin/end block, or None."""
+    stop = text.rfind(end)
+    if stop < 0:
+        return None
+    start = text.rfind(begin, 0, stop)
     if start < 0:
-        return []
+        return None
     keys = []
-    for kind, blob in HOST_KEY.findall(text[start:end]):
+    for kind, blob in HOST_KEY.findall(text[start:stop]):
         if (kind, blob) not in keys:
             keys.append((kind, blob))
-    return keys if any(kind == "ssh-ed25519" for kind, _ in keys) else []
+    return start, keys
+
+
+def parse_host_keys(console):
+    """Host keys from the most recent complete block on the serial console.
+
+    Both the oci-retry block and cloud-init's own block are accepted. When both are present
+    their ed25519 keys must be identical, otherwise nothing is trusted.
+    """
+    text = console.decode("utf-8", errors="replace") if isinstance(console, bytes) else console
+    blocks = [b for b in (last_block(text, BEGIN, END), last_block(text, CLOUD_BEGIN, CLOUD_END))
+              if b is not None and any(kind == "ssh-ed25519" for kind, _ in b[1])]
+    if not blocks:
+        return []
+    ed25519 = [{blob for kind, blob in keys if kind == "ssh-ed25519"} for _, keys in blocks]
+    if any(found != ed25519[0] for found in ed25519):
+        return []
+    return max(blocks)[1]
 
 
 class OneTimeKey:

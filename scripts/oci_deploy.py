@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oci_retry as core  # noqa: E402
 from deploy_remote import (OneTimeKey, Remote, RemoteError, bundle,  # noqa: E402
                            parse_host_keys, parse_sha256sum)
+import console_history as ch  # noqa: E402
 from oci_probe import (ReadOnlyViolation, guard_active, install_guard, mask,  # noqa: E402
                        pages)
 
@@ -74,6 +75,15 @@ def error_detail(error):
     if status is not None or code is not None:
         return f"HTTP {status} {code}"
     return type(error).__name__
+
+
+IP_RE = re.compile(r"\b(\d+\.\d+)\.\d+\.\d+\b")
+
+
+def error_message(error):
+    """OCI's own error message with OCIDs and IP addresses masked (no request data)."""
+    text = str(getattr(error, "message", "") or "")
+    return IP_RE.sub(r"\1.x.x", masked(text))[:300]
 
 
 def plan_diagnosis(plan, target):
@@ -721,6 +731,94 @@ class Deploy:
         return 0, digest
 
 
+# ---------------------------------------------------------------------- inspection
+
+def key_comments(value):
+    """Comments of authorized keys (the part after the key), never the keys themselves."""
+    return [line.split(None, 2)[2] if len(line.split(None, 2)) == 3 else "(주석 없음)"
+            for line in str(value or "").splitlines() if line.strip()]
+
+
+def inspect(deploy):
+    """Read-only state of the Micro's console history and boot (Step B-2 recovery)."""
+    d = deploy
+    d.inventory()
+    micro = d.facts.get("existing_micro") or []
+    d.section("Micro·cloud-init")
+    if len(micro) != 1:
+        d.stop(f"{MICRO_NAME}를 1대로 확인할 수 없습니다")
+        return 1
+    instance = d.read("인스턴스", lambda: d.compute.get_instance(micro[0].id).data)
+    if instance is None:
+        return 1
+    metadata = instance.metadata or {}
+    d.row("인스턴스", f"{mask(instance.id)} · {instance.lifecycle_state} · 생성 "
+                   f"{core.time_pair(instance.time_created)} · B-2 실행 중 생성 "
+                   f"{'예' if ch.created_in(instance, ch.B2_WINDOW) else '아니오'}")
+    d.row("메타데이터 키", ", ".join(sorted(metadata)) or "없음")
+    d.row("user_data", "현재 deploy/cloud-init.yaml과 같음" if metadata.get("user_data") == user_data()
+          else "현재 cloud-init.yaml과 다름")
+    d.row("ssh_authorized_keys 주석", ", ".join(key_comments(metadata.get("ssh_authorized_keys")))
+          or "없음")
+    d.row(f"복구 키({KEY_METADATA})", f"{len(key_comments(metadata.get(KEY_METADATA)))}개")
+
+    d.section("콘솔 기록 한도")
+    definitions = d.read("한도 정의", lambda: [x for x in pages(
+        d.limits.list_limit_definitions, d.tenancy, service_name="compute")
+        if "console" in str(x.name).lower() or "history" in str(x.name).lower()])
+    for item in definitions or []:
+        values = d.read(f"한도 값 {item.name}", lambda: list(pages(
+            d.limits.list_limit_values, d.tenancy, "compute", name=item.name)))
+        d.row(f"compute/{item.name}", f"scope {item.scope_type} · 값 "
+              + (", ".join(str(v.value) for v in values or []) or "?"))
+    if definitions == []:
+        d.row("compute 한도 정의", "콘솔 기록 관련 항목 없음(문서화된 서비스 한도 아님)")
+
+    d.section("콘솔 기록")
+    histories = d.read("콘솔 기록 목록", lambda: list(pages(
+        d.compute.list_console_histories, d.tenancy, availability_domain=instance.availability_domain,
+        instance_id=instance.id, sort_by="TIMECREATED", sort_order="ASC")))
+    if histories is None:
+        return 1
+    states = {}
+    for item in histories:
+        states[item.lifecycle_state] = states.get(item.lifecycle_state, 0) + 1
+    d.row("개수", f"{len(histories)}개 · " + (", ".join(f"{k} {v}" for k, v in sorted(states.items()))
+                                            or "없음"))
+    own = 0
+    for item in histories:
+        mine = ch.owned(item, instance, ch.B2_WINDOW) and ch.created_in(instance, ch.B2_WINDOW)
+        own += mine
+        d.row(f"{mask(item.id)}", f"{item.display_name} · {item.lifecycle_state} · "
+              f"{core.time_pair(item.time_created)} · B-2 소유 {'확인' if mine else '아님'}")
+    d.row("정리 대상(B-2 소유 확인)", f"{own}개 / 전체 {len(histories)}개")
+    done = [item for item in histories if item.lifecycle_state == "SUCCEEDED"]
+    if not done:
+        d.row("콘솔 내용", "SUCCEEDED 기록 없음")
+        return 0
+    latest = done[-1]
+    content = d.read("콘솔 내용", lambda: ch.read_content(
+        d.compute.get_console_history_content, latest.id))
+    if content is None:
+        return 1
+    facts = ch.console_facts(content)
+    keys = parse_host_keys(content)
+    d.row("읽은 기록", f"{mask(latest.id)} · {core.time_pair(latest.time_created)} · "
+                   f"{facts['bytes']} bytes")
+    d.row("커널 경과 시간", f"{facts['last_kernel_seconds']}초" if facts["last_kernel_seconds"]
+          is not None else "표시 없음")
+    d.row("apt 진행 줄", f"{facts['apt_steps']}줄(패키지 업그레이드 진행 흔적)")
+    d.row("cloud-init final 시작", "예" if facts["final_started"] else "아니오")
+    d.row("cloud-init 완료 표시", "Cloud-init v. %s finished · Up %s초" % (
+        facts["finished"][0], facts["finished"][2]) if facts["finished"] else "없음")
+    d.row("호스트 키 블록", f"oci-retry {'있음' if facts['ours_block'] else '없음'} · "
+                      f"cloud-init {'있음' if facts['cloud_block'] else '없음'} · "
+                      f"파싱된 키 {len(keys)}개")
+    for line in facts["failures"]:
+        d.row("실패 표시 줄", IP_RE.sub(r"\1.x.x", masked(line)))
+    return 0
+
+
 # ---------------------------------------------------------------------- Step B
 
 def write_guard(oci, allowed):
@@ -1133,7 +1231,7 @@ def main(argv=None, env=None):
     mode = request["mode"]
     now = core.utcnow()
     header = f"## AMD Micro 배포 · {mode} · {core.time_pair(now)}\n"
-    if mode not in ("dry-run", "apply"):
+    if mode not in ("dry-run", "apply", "inspect"):
         print(header + f"- 거부 · 알 수 없는 모드 {mode}")
         return 2
     approved = request.get("plan_sha256", "")
@@ -1143,7 +1241,17 @@ def main(argv=None, env=None):
     try:
         import oci
 
-        if mode == "dry-run":
+        if mode == "inspect":
+            install_guard(oci)
+            if not guard_active(oci):
+                raise ReadOnlyViolation("guard not active")
+            config, signer = core.auth_config(oci, env)
+            deploy = Deploy(oci, config, signer, env, now)
+            code = inspect(deploy)
+            deploy.billing()
+            code = 1 if code or deploy.stops else 0
+            lines = ["- 모드 · 읽기 전용 점검(쓰기 요청은 보내기 전에 차단)"] + deploy.lines
+        elif mode == "dry-run":
             install_guard(oci)
             if not guard_active(oci):
                 raise ReadOnlyViolation("guard not active")
