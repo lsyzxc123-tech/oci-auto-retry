@@ -865,6 +865,34 @@ def inspect(deploy):
           or "없음")
     d.row(f"복구 키({KEY_METADATA})", f"{len(key_comments(metadata.get(KEY_METADATA)))}개")
 
+    d.section("IAM(읽기 전용)")
+    policies = d.read("Policy", lambda: [p for p in pages(
+        d.identity.list_policies, d.tenancy) if p.name == POLICY_NAME])
+    for policy in policies or []:
+        same = policy.statements == policy_statements(d.stack_id)
+        d.row(f"Policy {POLICY_NAME}", f"{policy.lifecycle_state} · 등록 "
+              f"{core.time_pair(policy.time_created)} · 문장 {len(policy.statements)}개 · "
+              f"계획과 {'같음' if same else '다름'}")
+    if policies == []:
+        d.row(f"Policy {POLICY_NAME}", "없음")
+    domains = d.read("Identity Domain", lambda: [x for x in pages(
+        d.identity.list_domains, d.tenancy) if x.display_name == "Default"])
+    if domains:
+        client = d.oci.identity_domains.IdentityDomainsClient(
+            d.config, service_endpoint=domains[0].url, **d.options)
+        groups = d.read("Dynamic Group", lambda: client.list_dynamic_resource_groups(
+            filter=f'displayName eq "{DG_NAME}"',
+            attributes="displayName,matchingRule,meta").data.resources or [])
+        for group in groups or []:
+            rule = group.matching_rule == f"ALL {{instance.id = '{instance.id}'}}"
+            created = getattr(getattr(group, "meta", None), "created", None)
+            d.row(f"Dynamic Group {DG_NAME}", f"등록 {created or '?'} · 규칙이 이 Micro와 "
+                  f"{'일치' if rule else '불일치'}")
+        if groups == []:
+            d.row(f"Dynamic Group {DG_NAME}", "없음")
+    d.row("GitHub OCI_RETRY_ENABLED", d.env.get("OCI_RETRY_ENABLED", "") or "없음(자동 재시도 꺼짐)")
+    d.row("Micro의 재시도 타이머", "API로는 볼 수 없음 · 마지막 확인은 Resume 로그(타이머 꺼짐·활성화 기록 없음)")
+
     d.section("콘솔 기록 한도")
     definitions = d.read("한도 정의", lambda: [x for x in pages(
         d.limits.list_limit_definitions, d.tenancy, service_name="compute")
