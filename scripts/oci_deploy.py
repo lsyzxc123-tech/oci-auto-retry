@@ -3,10 +3,17 @@
 dry-run   Runs every pre-check with the read-only guard (GET/HEAD and the usage query only),
           derives the exact requests Step B would send, and prints them with OCIDs masked
           together with a plan hash. Any unclear or paid outcome stops with a reason.
-apply     Step B. Refused unless OCI_DEPLOY_STEP=B and OCI_DEPLOY_APPROVED_PLAN equals the plan
-          hash recomputed in the same run. Writes pass only through an allowlist that checks
-          each request body against the approved plan: one LaunchInstance, the custom SSH-key
-          metadata update, one dynamic group and one policy. Nothing is ever deleted.
+apply     Step B for a tenancy without our Micro. Refused unless plan_sha256 equals the plan hash
+          recomputed in the same run. Writes pass only through an allowlist that checks each
+          request body against the approved plan: one LaunchInstance, the custom SSH-key
+          metadata update, bounded console captures (each deleted after reading), one dynamic
+          group and one policy.
+resume    Step B continued on the existing Micro. The plan names that instance; LaunchInstance
+          is not in the allowlist at all. Adds at most one SOFTRESET of the same Micro, only when
+          the console shows cloud-init blocked without host keys.
+inspect   Read-only state of the Micro's console history and boot.
+console-cleanup  Deletes Step B-2's own console histories (ownership proven) and reads the
+          console once (that capture is deleted too).
 
 Existing VCNs, subnets and the Stack are only read. The Micro is placed in the subnet recorded
 in the Stack's Terraform state.
@@ -19,6 +26,7 @@ import json
 import math
 import os
 import re
+import signal
 import sys
 import time
 from datetime import timedelta
@@ -52,6 +60,20 @@ USER_DATA_LIMIT = 32000
 # The month whose Always Free usage review the operator approved (2026-11-26). Step B records
 # it with values measured in the same run; other months need their own approval.
 APPROVED_USAGE_MONTH = "2026-11"
+STALE_KEY_PREFIX = "oci-retry-onetime-"
+# Console captures per run, waits in seconds before each. Every capture is deleted after it is
+# read, so at most one of ours is stored at a time (OCI keeps at most 10 per instance).
+LAUNCH_CONSOLE = {"name": "oci-retry-hostkeys", "first_after_launch_s": 600,
+                  "waits_s": [0, 240, 240, 300, 300, 300, 300, 300], "max_stored_before": 8,
+                  "delete_after_read": True}
+RESUME_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 120, 240, 240, 300],
+                  "max_stored_before": 8, "delete_after_read": True}
+# Step B-2 left cloud-init blocked in runcmd (oci-retry-hostkeys.service is ordered after
+# cloud-final.service but was started synchronously from inside it), so the host keys are never
+# printed. One soft reboot of the same Micro releases it; nothing is recreated.
+RESUME_RECOVER = {"action": "SOFTRESET", "max": 1, "after_reboot_wait_s": 150,
+                  "only_if": "no host-key block, cloud-init final started and not finished, "
+                             "instance older than 20 minutes"}
 UNIT_FILES = ("deploy/oci-retry.service", "deploy/oci-retry.timer", "deploy/oci-retry-check.service",
               "deploy/oci-retry-heartbeat.service", "deploy/oci-retry-heartbeat.timer")
 REMOTE_SRC = "oci-retry-src"
@@ -208,6 +230,7 @@ INSTALL_FILES = APP_FILES + UNIT_FILES + ("deploy/install.sh", "deploy/env.examp
 # Everything that decides what Step B does: shipped code and configuration, the deployment code
 # itself, cloud-init and the workflow. Their digests are part of the approved plan hash.
 CODE_FILES = INSTALL_FILES + ("deploy/cloud-init.yaml", "scripts/oci_deploy.py",
+                              "scripts/console_history.py",
                               "scripts/deploy_remote.py", "scripts/oci_probe.py",
                               ".github/workflows/oci-deploy.yml")
 
@@ -309,6 +332,8 @@ def target_from_plan(plan, config_digest):
 
 
 class Deploy:
+    out = None  # set to a callable to stream each line as it is written
+
     def __init__(self, oci, config, signer, env, now):
         self.oci, self.env, self.now = oci, env, now
         self.config, self.tenancy = config, config["tenancy"]
@@ -326,7 +351,6 @@ class Deploy:
         self.osp = oci.osp_gateway.SubscriptionServiceClient(config, **o)
         self.stack_id = env.get("OCI_STACK_ID", "")
         self.lines, self.stops, self.facts = [], [], {}
-        self.out = None  # set to a callable to stream each line as it is written
 
     # ------------------------------------------------------------------ report helpers
 
@@ -672,11 +696,39 @@ class Deploy:
     # ------------------------------------------------------------------ plan
 
     def requests(self):
+        """The exact plan. With our Micro present it is a resume plan that never launches."""
         f = self.facts
         size = len(user_data())
         if size > USER_DATA_LIMIT:
             raise Stop(f"cloud-init이 user-data 한도를 넘습니다({size} bytes)")
+        micro = f.get("existing_micro") or []
+        common = {
+            "dynamic_group": {"display_name": DG_NAME, "schemas": [DG_SCHEMA],
+                              "description": "AMD Micro runner for oci-auto-retry",
+                              "matching_rule": f"ALL {{instance.id = '{MICRO_ID}'}}"},
+            "policy": {"compartment_id": self.tenancy, "name": POLICY_NAME,
+                       "description": "AMD Micro runner for oci-auto-retry (no delete rights)",
+                       "statements": policy_statements(self.stack_id)},
+            "micro_config": {"target": f["target"], "release": release_id(),
+                             "env": {"OCI_STACK_ID": self.stack_id},
+                             "approve_month": APPROVED_USAGE_MONTH},
+            "code": code_digests(),
+        }
+        if micro:
+            return {
+                "mode": "resume",
+                "instance": {"id": micro[0].id, "display_name": MICRO_NAME, "shape": MICRO_SHAPE,
+                             "availability_domain": f["ad"], "subnet_id": f["subnet_id"],
+                             "boot_volume_size_in_gbs": MICRO_BOOT_GB,
+                             "boot_volume_vpus_per_gb": MICRO_VPUS, "freeform_tags": TAGS},
+                "access": {"metadata_key": KEY_METADATA, "public_key": ONE_TIME_KEY,
+                           "remove_stale_comments": STALE_KEY_PREFIX},
+                "console": dict(RESUME_CONSOLE),
+                "recover": dict(RESUME_RECOVER),
+                **common,
+            }
         return {
+            "mode": "apply",
             "launch_instance": {
                 "availability_domain": f["ad"], "compartment_id": self.tenancy,
                 "display_name": MICRO_NAME, "shape": MICRO_SHAPE,
@@ -689,16 +741,8 @@ class Deploy:
                 "instance_options": {"are_legacy_imds_endpoints_disabled": True},
                 "freeform_tags": TAGS,
             },
-            "dynamic_group": {"display_name": DG_NAME, "schemas": [DG_SCHEMA],
-                              "description": "AMD Micro runner for oci-auto-retry",
-                              "matching_rule": f"ALL {{instance.id = '{MICRO_ID}'}}"},
-            "policy": {"compartment_id": self.tenancy, "name": POLICY_NAME,
-                       "description": "AMD Micro runner for oci-auto-retry (no delete rights)",
-                       "statements": policy_statements(self.stack_id)},
-            "micro_config": {"target": f["target"], "release": release_id(),
-                             "env": {"OCI_STACK_ID": self.stack_id},
-                             "approve_month": APPROVED_USAGE_MONTH},
-            "code": code_digests(),
+            "console": dict(LAUNCH_CONSOLE),
+            **common,
         }
 
     def gather(self):
@@ -735,6 +779,16 @@ class Deploy:
             self.row(name, value[:16])
         self.section("판정")
         self.row("결과", "진행 가능 · 유료 리소스 없음 · 기존 VCN·Subnet·Stack 변경 없음")
+        if requests["mode"] == "resume":
+            self.row("모드", f"resume · 기존 Micro {mask(requests['instance']['id'])} 재사용 · "
+                           "LaunchInstance는 허용 목록에 없음(보내기 전에 차단)")
+            self.row("조건부 복구", "cloud-init 교착이 콘솔로 확인될 때만 같은 Micro를 소프트 재부팅 "
+                                f"최대 {requests['recover']['max']}회")
+        else:
+            self.row("모드", "apply · Micro 1대 신규 생성")
+        self.row("콘솔 캡처", f"최대 {len(requests['console']['waits_s'])}회 · 대기 "
+                          f"{'/'.join(str(w) for w in requests['console']['waits_s'])}초 · "
+                          "읽은 뒤 즉시 삭제")
         self.row("plan_sha256", digest)
         return 0, digest
 
@@ -1033,6 +1087,14 @@ class StepB:
     def __init__(self, deploy, requests, one_time_key, sleep=time.sleep):
         self.d, self.r, self.key, self.sleep = deploy, requests, one_time_key, sleep
         self.oci = deploy.oci
+        self.resume = requests.get("mode") == "resume"
+
+    def spec(self):
+        """(availability domain, subnet) the Micro must have, for either plan."""
+        if self.resume:
+            return self.r["instance"]["availability_domain"], self.r["instance"]["subnet_id"]
+        b = self.r["launch_instance"]
+        return b["availability_domain"], b["create_vnic_details"]["subnet_id"]
 
     def launch_body(self):
         body = copy.deepcopy(self.r["launch_instance"])
@@ -1041,8 +1103,13 @@ class StepB:
 
     def ensure_instance(self, retry_token):
         existing = self.d.facts.get("existing_micro") or []
-        if existing:
+        if self.resume:
+            # Resume never creates: the approved plan names the one Micro to continue with.
+            if len(existing) != 1 or existing[0].id != self.r["instance"]["id"]:
+                raise Stop("재개 대상 Micro가 승인한 계획과 다릅니다(신규 생성 없음)")
             return existing[0].id, False
+        if existing:
+            raise Stop("기존 Micro가 있습니다 · 신규 배포 대신 resume 계획을 승인받아야 합니다")
         m = self.oci.core.models
         b = self.launch_body()
         details = m.LaunchInstanceDetails(
@@ -1061,17 +1128,16 @@ class StepB:
             instance = self.d.compute.get_instance(instance_id).data
             if instance.lifecycle_state == "RUNNING":
                 return instance
-            if instance.lifecycle_state not in ("PROVISIONING", "STARTING") \
+            if instance.lifecycle_state not in ("PROVISIONING", "STARTING", "STOPPING") \
                     or time.monotonic() > deadline:
                 raise Stop(f"인스턴스 상태 {instance.lifecycle_state}")
             self.sleep(self.POLL)
 
     def verify_instance(self, instance):
-        b = self.r["launch_instance"]
+        ad, subnet = self.spec()
         if (instance.shape, instance.availability_domain, instance.display_name) != (
-                MICRO_SHAPE, b["availability_domain"], MICRO_NAME) or \
-                (instance.freeform_tags or {}) != TAGS:
-            raise Stop("생성된 인스턴스 사양이 계획과 다릅니다")
+                MICRO_SHAPE, ad, MICRO_NAME) or (instance.freeform_tags or {}) != TAGS:
+            raise Stop("인스턴스 사양이 계획과 다릅니다")
         attachments = [a for a in pages(self.d.compute.list_boot_volume_attachments,
                                         instance.availability_domain, instance.compartment_id,
                                         instance_id=instance.id)
@@ -1086,7 +1152,7 @@ class StepB:
         if len(vnics) != 1:
             raise Stop("VNIC를 확인할 수 없습니다")
         vnic = self.d.network.get_vnic(vnics[0].vnic_id).data
-        if vnic.subnet_id != b["create_vnic_details"]["subnet_id"] or not vnic.public_ip:
+        if vnic.subnet_id != subnet or not vnic.public_ip:
             raise Stop("VNIC Subnet 또는 공인 IP가 계획과 다릅니다")
         return vnic.public_ip
 
@@ -1099,6 +1165,9 @@ class StepB:
             metadata.pop(KEY_METADATA, None)
         details = self.oci.core.models.UpdateInstanceDetails(metadata=metadata)
         return self.d.compute.update_instance(instance.id, details).data
+
+    def soft_reset(self, instance_id):
+        return self.d.compute.instance_action(instance_id, "SOFTRESET").data
 
     def ensure_dynamic_group(self, instance_id, client):
         rule = f"ALL {{instance.id = '{instance_id}'}}"
@@ -1124,12 +1193,14 @@ class StepB:
         return True
 
 
-def step_b_allowlist(oci, requests, one_time_key, instance_ids):
-    """Validators binding each write to the approved plan."""
-    launch = copy.deepcopy(requests["launch_instance"])
-    launch["metadata"]["ssh_authorized_keys"] = one_time_key
+def step_b_allowlist(oci, requests, one_time_key, instance_ids, deletable=None):
+    """Validators binding each write to the approved plan. A resume plan has no launch."""
+    resume = requests.get("mode") == "resume"
+    deletable = deletable if deletable is not None else set()
 
     def same_launch(kwargs):
+        launch = copy.deepcopy(requests["launch_instance"])
+        launch["metadata"]["ssh_authorized_keys"] = one_time_key
         body = body_dict(oci, kwargs.get("body"))
         vnic = body.get("create_vnic_details", {})
         return (set(body) == LAUNCH_FIELDS
@@ -1154,7 +1225,8 @@ def step_b_allowlist(oci, requests, one_time_key, instance_ids):
         target = (kwargs.get("path_params") or {}).get("instanceId")
         metadata = body.get("metadata")
         return (target in instance_ids and set(body) == {"metadata"} and isinstance(metadata, dict)
-                and set(metadata) <= {"ssh_authorized_keys", "user_data", KEY_METADATA})
+                and set(metadata) <= {"ssh_authorized_keys", "user_data", KEY_METADATA}
+                and metadata.get(KEY_METADATA, one_time_key) == one_time_key)
 
     def same_group(kwargs):
         body = body_dict(oci, kwargs.get("body"))
@@ -1167,68 +1239,165 @@ def step_b_allowlist(oci, requests, one_time_key, instance_ids):
             requests["policy"]["statements"] and body.get("compartment_id") == \
             requests["policy"]["compartment_id"]
 
-    def own_console(kwargs):
-        body = body_dict(oci, kwargs.get("body"))
-        return body.get("instance_id") in instance_ids and set(body) <= {"instance_id", "display_name"}
+    allowed = {"update_instance": keys_only, "create_dynamic_resource_group": same_group,
+               "create_policy": same_policy}
+    allowed.update(console_allowlist(oci, instance_ids, deletable,
+                                     captures=len(requests["console"]["waits_s"])))
+    if resume:
+        resets = [0]
 
-    return {"launch_instance": same_launch, "update_instance": keys_only,
-            "create_dynamic_resource_group": same_group, "create_policy": same_policy,
-            "capture_console_history": own_console}
+        def one_soft_reset(kwargs):
+            query = kwargs.get("query_params") or {}
+            target = (kwargs.get("path_params") or {}).get("instanceId")
+            if target in instance_ids and query.get("action") == "SOFTRESET" \
+                    and resets[0] < requests["recover"]["max"]:
+                resets[0] += 1
+                return True
+            return False
+        allowed["instance_action"] = one_soft_reset
+    else:
+        allowed["launch_instance"] = same_launch
+    return allowed
+
+
+def cloud_init_blocked(facts, keys, instance, now):
+    """The Step B-2 signature: final stage started, never finished, no host keys, old enough."""
+    created = getattr(instance, "time_created", None)
+    old = created is not None and (now - created).total_seconds() > 20 * 60
+    return bool(facts["final_started"] and not facts["finished"] and not keys and old)
 
 
 class Deployment:
     """Step B in order. Each step is safe to repeat; OCI and the Micro are the only records."""
 
-    CONSOLE_ATTEMPTS = 15
-    CONSOLE_INTERVAL = 90
     CHECK_LIMIT = 900
+    # Stop well before the workflow's 90 minute job limit so the cleanup always runs.
+    TIME_LIMIT = 70 * 60
 
     def __init__(self, deploy, requests, digest, key, remote=Remote, sleep=time.sleep,
-                 instance_ids=None):
+                 instance_ids=None, deletable=None, clock=None):
         self.d, self.r, self.digest, self.key = deploy, requests, digest, key
         self.sleep, self.remote_class = sleep, remote
+        self.clock = clock or core.utcnow
         self.step = StepB(deploy, requests, key.public, sleep)
+        self.resume = self.step.resume
         self.ids = instance_ids if instance_ids is not None else set()
+        self.deletable = deletable if deletable is not None else set()
         self.failures = []
+        self.instance = self.remote = self.console = None
+        self.metadata_set = self.connected = False
+        self.reset_done = False
+        self.started = time.monotonic()
 
     def log(self, name, value):
         self.d.row(name, value)
 
+    def stage(self, name):
+        elapsed = int(time.monotonic() - self.started)
+        if elapsed > self.TIME_LIMIT:
+            raise Stop(f"실행 시간 한도 {self.TIME_LIMIT // 60}분을 넘어 중단합니다(정리는 진행)")
+        self.d.section(f"단계 · {name} · 경과 {elapsed // 60}분 {elapsed % 60}초")
+
     def show(self, name, output):
         text = masked(output.decode("utf-8", errors="replace") if isinstance(output, bytes)
                       else str(output))
-        self.d.lines.append(f"- {name}:\n```\n{text[-3000:].strip()}\n```")
+        self.d.emit(f"- {name}:\n```\n{text[-3000:].strip()}\n```")
 
     def warn(self, reason):
         self.failures.append(reason)
-        self.d.lines.append(f"- **확인 필요** · {reason}")
+        self.d.emit(f"- **확인 필요** · {reason}")
 
     # -------------------------------------------------------------- steps
 
-    def host_keys(self, instance_id):
-        models = self.d.oci.core.models
-        for _ in range(self.CONSOLE_ATTEMPTS):
-            history = self.d.compute.capture_console_history(models.CaptureConsoleHistoryDetails(
-                instance_id=instance_id, display_name="oci-retry-hostkeys")).data
-            state = history.lifecycle_state
-            for _ in range(24):
-                if state in ("SUCCEEDED", "FAILED"):
-                    break
-                self.sleep(5)
-                state = self.d.compute.get_console_history(history.id).data.lifecycle_state
-            if state == "SUCCEEDED":
-                keys = parse_host_keys(self.d.compute.get_console_history_content(
-                    history.id, length=1024 * 1024).data)
-                if keys:
-                    return keys
-            self.sleep(self.CONSOLE_INTERVAL)
+    def host_keys(self, instance):
+        """Bounded captures with growing waits; each capture is deleted after it is read."""
+        plan = self.r["console"]
+        console = self.console = Console(self.d, instance, self.sleep, deletable=self.deletable)
+        stored = console.histories()
+        self.log("콘솔 기록(캡처 전)", f"{len(stored)}개 · 한도 {Console.MAX_STORED}")
+        if len(stored) > plan["max_stored_before"]:
+            raise Stop(f"콘솔 기록이 {len(stored)}개라 캡처 여유가 없습니다(소유가 확인된 것만 "
+                       "정리할 수 있으므로 중단)")
+        waits = list(plan["waits_s"])
+        if "first_after_launch_s" in plan and instance.time_created is not None:
+            age = (self.clock() - instance.time_created).total_seconds()
+            waits[0] = max(0, int(plan["first_after_launch_s"] - age))
+        for attempt, wait in enumerate(waits, 1):
+            if wait:
+                self.log(f"콘솔 캡처 {attempt}/{len(waits)}", f"{wait}초 대기 후 시도")
+                self.sleep(wait)
+            content = console.capture(plan["name"])
+            facts = ch.console_facts(content)
+            keys = parse_host_keys(content)
+            self.log(f"콘솔 캡처 {attempt}/{len(waits)}",
+                     f"cloud-init {' → '.join(facts['stages'][-1:]) or '?'} · "
+                     f"완료 {'예' if facts['finished'] else '아니오'} · 호스트 키 {len(keys)}개 · "
+                     "읽은 뒤 삭제")
+            if keys:
+                for kind, blob in keys:
+                    self.log("호스트 키 지문", f"{kind} {ch.fingerprint(blob)}")
+                return keys
+            if self.resume and not self.reset_done and \
+                    cloud_init_blocked(facts, keys, instance, self.clock()):
+                self.recover(instance)
         raise Stop("직렬 콘솔에서 SSH 호스트 키를 확인하지 못했습니다(검증 없이 접속하지 않음)")
 
-    def install(self, remote):
-        code, output = remote.check("cloud-init status --wait", timeout=2700, ok=(0, 2))
+    def recover(self, instance):
+        """One soft reboot of the same Micro to release the blocked cloud-init final stage."""
+        recover = self.r["recover"]
+        self.log("cloud-init 교착", "final 단계 시작 후 미완료 · 호스트 키 없음 → 소프트 재부팅 1회")
+        self.reset_done = True
+        self.step.soft_reset(instance.id)
+        self.sleep(30)
+        self.step.wait_running(instance.id)
+        self.log("소프트 재부팅", f"RUNNING 복귀 · {recover['after_reboot_wait_s']}초 대기 후 캡처")
+        self.sleep(recover["after_reboot_wait_s"])
+
+    def access_check(self, remote):
+        """The new key works only through the keysync file; the stale B-2 key is removed."""
+        _, out = remote.check("stat -c '%U:%G %a' /etc/ssh/oci-retry-keys /etc/ssh/oci-retry-keys/ubuntu")
+        modes = out.decode(errors="replace").split()
+        if modes != ["root:root", "755", "root:root", "644"]:
+            raise Stop("복구 키 파일의 소유자·권한이 예상과 다릅니다")
+        _, out = remote.check("ssh-keygen -lf /etc/ssh/oci-retry-keys/ubuntu")
+        lines = [line for line in out.decode(errors="replace").splitlines() if line.strip()]
+        mine = ch.fingerprint(self.key.public.split()[1])
+        if len(lines) != 1 or mine not in lines[0]:
+            raise Stop("복구 키 파일에 이번 실행의 키 1개만 있어야 합니다")
+        _, out = remote.check("sudo -n sshd -T | grep -iE '^(authorizedkeysfile|passwordauthentication|"
+                              "permitrootlogin) '")
+        self.show("sshd 유효 설정", out)
+        code, out = remote.run(f"grep -c ' {STALE_KEY_PREFIX}' ~/.ssh/authorized_keys")
+        stale = int(out.strip() or 0) if out.strip().isdigit() else 0
+        remote.check(f"sed -i '/ {STALE_KEY_PREFIX}[A-Za-z0-9_-]*$/d' ~/.ssh/authorized_keys")
+        code, out = remote.run(f"grep -c ' {STALE_KEY_PREFIX}' ~/.ssh/authorized_keys")
+        if out.strip() != b"0":
+            raise Stop("~/.ssh/authorized_keys에 일회용 키가 남아 있습니다")
+        self.log("접속 키", f"keysync 파일(root:root 644)에 이번 키 1개 · 지문 {mine} · "
+                         f"이전 일회용 키 {stale}개 제거")
+
+    def boot_state(self, remote):
+        """cloud-init result, dpkg state and the security-update path on the Micro."""
+        code, output = remote.check("cloud-init status --wait --long", timeout=2700, ok=(0, 2))
         self.log("cloud-init", "완료" if code == 0 else "완료(복구 가능한 경고 포함)")
         if code == 2:
             self.show("cloud-init status", output)
+        _, audit = remote.check("dpkg --audit")
+        if audit.strip():
+            remote.check("sudo -n dpkg --configure -a", timeout=1800)
+            self.log("dpkg", "중단된 설정을 마무리함(dpkg --configure -a)")
+        remote.check("dpkg-query -W git python3-venv ca-certificates unattended-upgrades")
+        code, _ = remote.run("systemctl is-enabled --quiet unattended-upgrades.service")
+        if code != 0:
+            remote.check("sudo -n systemctl enable --now unattended-upgrades.service")
+        _, timers = remote.check("systemctl is-enabled apt-daily.timer apt-daily-upgrade.timer "
+                                 "unattended-upgrades.service")
+        _, pending = remote.check("apt-get -s -o Debug::NoLocking=1 upgrade | grep -c '^Inst' || true")
+        self.log("보안 업데이트", f"unattended-upgrades·apt 타이머 "
+                             f"{' / '.join(timers.decode(errors='replace').split())} · "
+                             f"대기 중 업그레이드 {pending.decode(errors='replace').strip()}개")
+
+    def install(self, remote):
         data, digests = bundle(ROOT, INSTALL_FILES)
         remote.check(f"rm -rf ~/{REMOTE_SRC} && mkdir -p ~/{REMOTE_SRC} && "
                      f"tar -xzf - -C ~/{REMOTE_SRC}", stdin=data, timeout=300)
@@ -1302,88 +1471,152 @@ class Deployment:
         _, output = remote.run("sudo -n oci-retryctl status", timeout=120)
         self.show("oci-retryctl status", output)
 
-    def revoke(self, remote, instance_id, via_metadata):
-        """Remove the one-time key from the Micro and prove it no longer works."""
-        steps = []
-        code, _ = remote.run(f"sed -i '/ {self.key.comment}$/d' ~/.ssh/authorized_keys")
-        steps.append(code == 0)
-        if via_metadata:
-            current = self.d.compute.get_instance(instance_id).data
-            self.step.set_access_keys(current, [])
-            code, _ = remote.run("sudo -n systemctl start oci-retry-keysync.service")
-            steps.append(code == 0)
-        code, _ = remote.run("true", timeout=60)
-        revoked = code == 255
-        self.log("일회용 키 회수", "완료 · 같은 키로 재접속 거부 확인" if revoked and all(steps)
-                 else "확인 필요")
-        if not revoked:
-            self.warn("일회용 키로 아직 접속됩니다(개인 키는 실행 종료와 함께 삭제됨)")
+    # -------------------------------------------------------------- cleanup
 
-    def run(self, now):
-        self.d.section("Step B 실행")
-        token = "oci-retry-micro-" + self.digest[:32]
-        instance_id, created = self.step.ensure_instance(token)
-        self.ids.add(instance_id)
-        self.log("인스턴스", f"{'생성 요청' if created else '기존 인스턴스 재사용(중복 생성 없음)'} · "
-                           f"{mask(instance_id)}")
-        instance = self.step.wait_running(instance_id)
-        ip = self.step.verify_instance(instance)
-        self.log("사양", f"{MICRO_SHAPE} · 부트 {MICRO_BOOT_GB} GB / VPU {MICRO_VPUS} · 계획 Subnet · "
-                       f"공인 IP {mask(ip)}")
-        via_metadata = not created
-        if via_metadata:
-            self.step.set_access_keys(instance, [self.key.public])
-            self.log("일회용 키", "복구 메타데이터로 전달(재개 경로, keysync 5분 주기)")
-        keys = self.host_keys(instance_id)
-        self.key.pin(ip, keys)
-        self.log("호스트 키", f"직렬 콘솔에서 {len(keys)}개 확인 · StrictHostKeyChecking=yes")
-        remote = self.remote_class(ip, self.key, sleep=self.sleep)
-        try:
-            remote.wait_ready()
-            self.install(remote)
-            self.configure(remote, now)
-            self.iam(instance_id)
-            self.verify(remote)
-        finally:
+    def clear_metadata_key(self, instance_id):
+        """Through the OCI API, so it works whether or not SSH ever connected."""
+        current = self.d.compute.get_instance(instance_id).data
+        if KEY_METADATA in (current.metadata or {}):
+            self.step.set_access_keys(current, [])
+        after = self.d.compute.get_instance(instance_id).data
+        return KEY_METADATA not in (after.metadata or {})
+
+    def revoke_on_micro(self, remote):
+        """Remove one-time keys from both key files and prove the key no longer logs in."""
+        remote.run(f"sed -i '/ {STALE_KEY_PREFIX}[A-Za-z0-9_-]*$/d' ~/.ssh/authorized_keys")
+        counts = b""
+        for _ in range(3):
+            remote.run("sudo -n systemctl start oci-retry-keysync.service")
+            _, counts = remote.run(f"cat ~/.ssh/authorized_keys /etc/ssh/oci-retry-keys/ubuntu "
+                                   f"2>/dev/null | grep -c ' {STALE_KEY_PREFIX}' || true")
+            if counts.strip() == b"0":
+                break
+            self.sleep(20)
+        code, _ = remote.run("true", timeout=60)
+        return counts.strip() == b"0", code == 255
+
+    def cleanup(self):
+        """Runs on success and on every failure: metadata key, key files, console captures."""
+        self.d.section("정리(정상·비정상 종료 공통)")
+        instance_id = self.instance.id if self.instance is not None else None
+        if self.metadata_set and instance_id:
             try:
-                self.revoke(remote, instance_id, via_metadata)
+                ok = self.clear_metadata_key(instance_id)
+                self.log("복구 메타데이터 키", "제거 확인(OCI API)" if ok else "남아 있음")
+                if not ok:
+                    self.warn("복구 메타데이터 키가 남아 있습니다")
+            except Exception as error:
+                self.warn(f"복구 메타데이터 키 제거 실패 · {error_detail(error)}")
+        if self.connected:
+            try:
+                removed, refused = self.revoke_on_micro(self.remote)
+                self.log("Micro의 일회용 키", ("두 키 파일에서 제거 확인" if removed else "확인 필요")
+                         + (" · 같은 키로 재접속 거부 확인" if refused else " · 재접속 거부 미확인"))
+                if not (removed and refused):
+                    self.warn("일회용 키 회수를 확인하지 못했습니다(개인 키는 실행 종료와 함께 삭제)")
             except Exception as error:
                 self.warn(f"일회용 키 회수 중 오류 · {error_detail(error)}")
-        self.d.section("배포 후 비용 재확인")
+        else:
+            self.log("Micro의 일회용 키", "SSH 연결 전 종료 · " + (
+                "메타데이터에서 제거했으므로 Micro keysync(5분 주기)가 파일에서도 삭제"
+                if self.metadata_set else "Micro에 전달된 키 없음"))
+        if self.console is not None:
+            left = self.console.cleanup()
+            self.log("이번 실행의 콘솔 캡처", f"{len(self.console.created)}개 생성 · "
+                                         f"{len(self.console.created) - len(left)}개 삭제")
+            if left:
+                self.warn(f"콘솔 캡처 {len(left)}개를 삭제하지 못했습니다")
+
+    def run(self, now):
+        self.d.section("Step B 실행 · " + ("재개(기존 Micro, 신규 생성 없음)" if self.resume
+                                         else "신규 Micro"))
+        try:
+            self.stage("1 인스턴스")
+            token = "oci-retry-micro-" + self.digest[:32]
+            instance_id, created = self.step.ensure_instance(token)
+            self.ids.add(instance_id)
+            self.log("인스턴스", f"{'생성 요청' if created else '기존 인스턴스 재사용(중복 생성 없음)'} · "
+                               f"{mask(instance_id)}")
+            instance = self.instance = self.step.wait_running(instance_id)
+            ip = self.step.verify_instance(instance)
+            self.log("사양", f"{MICRO_SHAPE} · 부트 {MICRO_BOOT_GB} GB / VPU {MICRO_VPUS} · "
+                           f"계획 Subnet · 공인 IP {mask(ip)}")
+            if self.resume:
+                self.stage("2 새 일회용 키 등록(복구 메타데이터)")
+                self.metadata_set = True
+                self.step.set_access_keys(instance, [self.key.public])
+                self.log("일회용 키", "oci-retry-ssh-keys에 공개키 1개 · Micro keysync가 5분 안에 반영")
+            self.stage("3 호스트 키(직렬 콘솔)")
+            keys = self.host_keys(instance)
+            self.key.pin(ip, keys)
+            self.log("호스트 키", f"{len(keys)}개 고정 · StrictHostKeyChecking=yes")
+            self.stage("4 SSH 접속")
+            self.remote = self.remote_class(ip, self.key, sleep=self.sleep)
+            self.remote.wait_ready()
+            self.connected = True
+            self.log("SSH", "검증된 호스트 키로 접속")
+            if self.resume:
+                self.access_check(self.remote)
+            self.stage("5 부팅 상태·보안 업데이트")
+            self.boot_state(self.remote)
+            self.stage("6 설치")
+            self.install(self.remote)
+            self.stage("7 설정")
+            self.configure(self.remote, now)
+            self.stage("8 IAM")
+            self.iam(instance_id)
+            self.stage("9 점검")
+            self.verify(self.remote)
+        finally:
+            self.cleanup()
+        self.d.section("배포 후 비용 재확인(청구 데이터는 최대 하루 늦게 반영)")
         self.d.billing()
         return 1 if self.failures or self.d.stops else 0
 
 
-def run_apply(oci, env, now, approved, header, remote=Remote, sleep=time.sleep):
+def run_apply(oci, env, now, approved, header, mode="apply", remote=Remote, sleep=time.sleep,
+              out=None):
     """Step B. Writes stay blocked until the plan hash recomputed here equals the approval."""
-    ids = set()
+    ids, deletable = set(), set()
     write_guard(oci, {})  # all writes refused during the pre-checks
     config, signer = core.auth_config(oci, env)
     deploy = Deploy(oci, config, signer, env, now)
+    deploy.out = out
     requests = deploy.gather()
     if requests is None:
-        return 1, deploy.lines + ["- 결과 · 사전 검증 중단 · 아무것도 만들지 않음"]
+        deploy.emit("- 결과 · 사전 검증 중단 · 아무것도 만들지 않음")
+        return 1, deploy.lines
     digest = plan_hash(requests)
+    if requests["mode"] != mode:
+        deploy.emit(f"- 결과 · 거부 · 현재 상태의 계획은 {requests['mode']}입니다(요청 {mode}) · "
+                    "아무것도 바꾸지 않음")
+        return 1, deploy.lines
     if digest != approved:
-        return 1, deploy.lines + [f"- 결과 · 거부 · 계획 해시 {digest}가 승인 해시와 다릅니다 · "
-                                  "아무것도 만들지 않음"]
-    key = OneTimeKey(f"oci-retry-onetime-{env.get('GITHUB_RUN_ID', 'local')}")
+        deploy.emit(f"- 결과 · 거부 · 계획 해시 {digest}가 승인 해시와 다릅니다 · 아무것도 바꾸지 않음")
+        return 1, deploy.lines
+    if mode == "resume":
+        ids.add(requests["instance"]["id"])
+    key = OneTimeKey(f"{STALE_KEY_PREFIX}{env.get('GITHUB_RUN_ID', 'local')}")
     try:
-        write_guard(oci, step_b_allowlist(oci, requests, key.public, ids))
+        write_guard(oci, step_b_allowlist(oci, requests, key.public, ids, deletable))
         deployment = Deployment(deploy, requests, digest, key, remote=remote, sleep=sleep,
-                                instance_ids=ids)
+                                instance_ids=ids, deletable=deletable)
         try:
             code = deployment.run(now)
         except (Stop, RemoteError) as error:
             deploy.stop(f"Step B · {error}")
             code = 1
         except Exception as error:
-            deploy.stop(f"Step B · {error_detail(error)}")
+            deploy.stop(f"Step B · {error_detail(error)} · {error_message(error)}")
             code = 1
     finally:
         key.close()
-    verdict = "완료" if code == 0 else "중단 · 다시 실행하면 이어서 진행(중복 생성 없음)"
-    return code, deploy.lines + [f"\n### 결과\n- {verdict} · plan_sha256 {digest}"]
+        gone = not Path(key.directory).exists()
+        deploy.row("러너의 일회용 개인 키", "임시 디렉터리째 삭제 확인" if gone else "삭제 확인 실패")
+        write_guard(oci, {})
+    verdict = "완료" if code == 0 else "중단 · 같은 계획으로 다시 실행하면 이어서 진행(중복 생성 없음)"
+    deploy.emit(f"\n### 결과\n- {verdict} · plan_sha256 {digest}")
+    return code, deploy.lines
 
 
 def main(argv=None, env=None):
@@ -1399,13 +1632,22 @@ def main(argv=None, env=None):
     mode = request["mode"]
     now = core.utcnow()
     header = f"## AMD Micro 배포 · {mode} · {core.time_pair(now)}\n"
-    if mode not in ("dry-run", "apply", "inspect", "console-cleanup"):
+    if mode not in ("dry-run", "apply", "resume", "inspect", "console-cleanup"):
         print(header + f"- 거부 · 알 수 없는 모드 {mode}")
         return 2
     approved = request.get("plan_sha256", "")
-    if mode == "apply" and not re.fullmatch(r"[0-9a-f]{64}", approved):
-        print(header + "- 거부 · apply에는 승인한 plan_sha256이 필요합니다")
+    if mode in ("apply", "resume") and not re.fullmatch(r"[0-9a-f]{64}", approved):
+        print(header + f"- 거부 · {mode}에는 승인한 plan_sha256이 필요합니다")
         return 2
+    streamed = mode in ("apply", "resume")
+    if streamed:
+        # A cancelled workflow sends SIGTERM: raise inside the run so every finally (key
+        # removal, console cleanup) runs before the runner is gone.
+        def terminate(signum, frame):
+            raise SystemExit(f"signal {signum}")
+        signal.signal(signal.SIGTERM, terminate)
+        print(header + "- 모드 · 실제 배포(승인 해시와 허용 목록 밖의 쓰기는 차단) · 진행 로그는 "
+              "단계마다 바로 출력", flush=True)
     try:
         import oci
 
@@ -1436,14 +1678,16 @@ def main(argv=None, env=None):
             code, _ = deploy.dry_run()
             lines = ["- 모드 · 읽기 전용(생성·변경·삭제 요청은 보내기 전에 차단)"] + deploy.lines
         else:
-            code, lines = run_apply(oci, env, now, approved, header)
+            code, lines = run_apply(oci, env, now, approved, header, mode=mode,
+                                    out=lambda line: print(line, flush=True))
             lines = ["- 모드 · 실제 배포(승인 해시와 허용 목록 밖의 쓰기는 차단)"] + lines
         text = header + "\n".join(lines).strip() + "\n"
     except core.Halt as error:
         text, code = header + f"- 인증 설정 · {error.args[0]}\n", 1
     except Exception as error:
         text, code = header + f"- 중단 · {type(error).__name__}\n", 1
-    print(text)
+    if not streamed or not text.startswith(header + "- 모드 · 실제 배포"):
+        print(text)
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
             out.write(text)

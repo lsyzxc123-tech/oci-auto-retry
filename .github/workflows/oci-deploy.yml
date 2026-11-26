@@ -2,9 +2,13 @@ name: OCI Micro deploy
 
 # Runs only when .github/oci-deploy/request changes on this development branch.
 #   mode=dry-run (or no mode): read-only; every OCI request is GET/HEAD plus the usage query.
-#   mode=apply + plan_sha256=<approved hash>: Step B. The script recomputes the plan hash,
-#   including every deployment file, and refuses unless it equals the approved hash; writes
-#   outside the plan's allowlist are blocked before they are sent.
+#   mode=apply + plan_sha256=<approved hash>: Step B for a tenancy without our Micro.
+#   mode=resume + plan_sha256=<approved hash>: Step B continued on the existing Micro; no
+#   LaunchInstance is possible. Both recompute the plan hash, including every deployment
+#   file, and refuse unless it equals the approved hash; writes outside the plan's allowlist
+#   are blocked before they are sent.
+#   mode=inspect: read-only console/boot state. mode=console-cleanup: Step B-2's own console
+#   histories only.
 # No schedule: nothing runs unless a request is committed.
 on:
   push:
@@ -24,7 +28,8 @@ jobs:
   deploy:
     if: ${{ github.repository == 'lsyzxc123-tech/oci-auto-retry' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # The deployment stops itself after 70 minutes and cleans up; this is the hard limit.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -36,7 +41,7 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install pinned OCI SDK
         run: python -m pip install --disable-pip-version-check --quiet -r requirements.txt
-      - name: Deployment request (dry-run or approved apply)
+      - name: Deployment request (dry-run, inspect, or approved apply/resume)
         if: ${{ !runner.debug }}
         env:
           OCI_USER: ${{ secrets.OCI_USER }}

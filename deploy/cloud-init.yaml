@@ -178,7 +178,9 @@ write_files:
     content: |
       [Unit]
       Description=Print SSH host public keys to the serial console
-      After=ssh.service cloud-final.service
+      # Not After=cloud-final.service: runcmd runs inside cloud-final, so that ordering made
+      # the start below wait for itself and blocked cloud-init for good (Step B-2).
+      After=cloud-init.service
       [Service]
       Type=oneshot
       ExecStart=/usr/local/sbin/oci-retry-hostkeys
@@ -194,16 +196,18 @@ write_files:
       [Install]
       WantedBy=timers.target
 
+# runcmd runs inside cloud-final.service: services are started with --no-block so no start can
+# wait on cloud-final itself. journald is not restarted here (that cut the console output of
+# cloud-init in Step B-2); its size limit applies from the next journald start.
 runcmd:
   - [sysctl, --system]
-  - [systemctl, restart, systemd-journald]
   - [systemctl, daemon-reload]
   - [systemctl, enable, --now, oci-retry-imds-guard.service]
   - [systemctl, enable, --now, oci-retry-keysync.timer]
-  - [systemctl, start, oci-retry-keysync.service]
+  - [systemctl, start, --no-block, oci-retry-keysync.service]
   - [systemctl, enable, --now, oci-retry-hostkeys.timer]
-  - [systemctl, start, oci-retry-hostkeys.service]
-  - [systemctl, try-restart, ssh.service]
-  - [systemctl, enable, --now, unattended-upgrades.service]
+  - [systemctl, start, --no-block, oci-retry-hostkeys.service]
+  - [systemctl, try-restart, --no-block, ssh.service]
+  - [systemctl, enable, --now, --no-block, unattended-upgrades.service]
 
 final_message: "oci-retry bootstrap done after $UPTIME s. Next: deploy/README.md 4.3"

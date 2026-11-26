@@ -402,7 +402,21 @@ class StepBTests(unittest.TestCase):
                    shape=deploy.MICRO_SHAPE, lifecycle_state="RUNNING", freeform_tags=dict(deploy.TAGS))
         d, b = self.ready()
         d.facts["existing_micro"] = [micro]
-        self.assertEqual(b.ensure_instance("token"), (micro.id, False))
+        # The apply plan (made without a Micro) refuses instead of reusing or launching.
+        with self.assertRaisesRegex(deploy.Stop, "resume"):
+            b.ensure_instance("token")
+        # The resume plan reuses exactly the instance it names, and only that one.
+        d.facts.update(target=d.facts["target"])
+        resume = d.requests()
+        self.assertEqual((resume["mode"], resume["instance"]["id"]), ("resume", micro.id))
+        step = deploy.StepB(d, resume, KEY)
+        self.assertEqual(step.ensure_instance("token"), (micro.id, False))
+        d.facts["existing_micro"] = [NS(**{**vars(micro), "id": "ocid1.instance.oc1..other"})]
+        with self.assertRaisesRegex(deploy.Stop, "계획과 다릅니다"):
+            step.ensure_instance("token")
+        d.facts["existing_micro"] = []
+        with self.assertRaisesRegex(deploy.Stop, "신규 생성 없음"):
+            step.ensure_instance("token")
         d.compute.launch_instance.assert_not_called()
 
     def test_wait_and_verify(self):
@@ -587,9 +601,29 @@ class CloudInitTests(unittest.TestCase):
         commands = [" ".join(c) for c in self.data["runcmd"]]
         self.assertIn("systemctl enable --now oci-retry-keysync.timer", commands)
         self.assertIn("systemctl enable --now oci-retry-imds-guard.service", commands)
+        self.assertIn("systemctl start --no-block oci-retry-hostkeys.service", commands)
         self.assertFalse(any(re.search(r"oci-retry\.(timer|service)\b", c) for c in commands))
         self.assertEqual(self.files["/etc/ssh/sshd_config.d/61-oci-retry-keys.conf"]["content"].strip(),
                          "AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/oci-retry-keys/%u")
+
+    def test_runcmd_cannot_wait_on_cloud_final(self):
+        """Step B-2: a unit ordered After=cloud-final.service, started synchronously from
+        runcmd (which runs inside cloud-final), blocked cloud-init for good."""
+        units = {path: f["content"] for path, f in self.files.items()
+                 if path.startswith("/etc/systemd/system/")}
+        for path, content in units.items():
+            ordering = " ".join(line for line in content.splitlines()
+                                if line.startswith(("After=", "Requires=", "BindsTo=")))
+            self.assertNotIn("cloud-final", ordering, path)
+        for command in self.data["runcmd"]:
+            if command[:2] in (["systemctl", "start"], ["systemctl", "restart"],
+                               ["systemctl", "try-restart"]) or "--now" in command:
+                # The metadata guard stays synchronous on purpose (active before anything else);
+                # its unit has no ordering on cloud-final, checked above.
+                if any(str(c).endswith(".service") for c in command) \
+                        and "oci-retry-imds-guard.service" not in command:
+                    self.assertIn("--no-block", command, command)
+        self.assertNotIn(["systemctl", "restart", "systemd-journald"], self.data["runcmd"])
 
     def keysync(self):
         namespace = {"__name__": "keysync"}
@@ -644,7 +678,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(flow["permissions"], {"contents": "read"})
         job = flow["jobs"]["deploy"]
         self.assertEqual(set(flow["jobs"]), {"deploy"})
-        self.assertEqual(job["timeout-minutes"], "50")
+        self.assertEqual(job["timeout-minutes"], "90")
         run = job["steps"][-1]
         self.assertEqual(run["run"],
                          "python -I -B scripts/oci_deploy.py request .github/oci-deploy/request")

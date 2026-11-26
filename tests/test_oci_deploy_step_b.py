@@ -12,7 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -20,6 +20,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests"))
+import console_history as ch  # noqa: E402
 import deploy_remote as remote  # noqa: E402
 import oci_deploy as deploy  # noqa: E402
 import oci_retry as retry  # noqa: E402
@@ -41,6 +42,7 @@ class FakeKey:
         self.pinned = None
         self.known_hosts = Path("/nonexistent/known_hosts")
         self.path = Path("/nonexistent/id")
+        self.directory = "/nonexistent/oci-retry-ssh-test"
 
     def pin(self, host, keys):
         if not keys:
@@ -55,10 +57,12 @@ class FakeMicro:
     """Answers remote commands like a fresh Micro would. Records everything."""
 
     def __init__(self, fail=None, check_failures=1, timer="disabled", imds="차단됨 또는 응답 없음",
-                 cloud_init=0):
+                 cloud_init=0, resume=False, key_lines=1, key_mode="root:root 755\nroot:root 644\n"):
         self.commands, self.files, self.fail = [], {}, set(fail or ())
         self.check_failures, self.timer, self.imds, self.cloud_init = check_failures, timer, imds, cloud_init
+        self.resume, self.key_lines, self.key_mode = resume, key_lines, key_mode
         self.revoked = False
+        self.stale = 1  # Step B-2's one-time key in ~/.ssh/authorized_keys
         self.src = {}
 
     def __call__(self, host, key, sleep=None):
@@ -77,6 +81,23 @@ class FakeMicro:
                 return 1, b"failed"
         if command.startswith("cloud-init status"):
             return self.cloud_init, b"status: done\n"
+        if command.startswith("stat -c"):
+            return 0, self.key_mode.encode()
+        if command.startswith("ssh-keygen -lf"):
+            mine = ch.fingerprint(self.key.public.split()[1])
+            return 0, "".join(f"256 {mine} oci-retry-onetime-1 (ED25519)\n"
+                              for _ in range(self.key_lines)).encode()
+        if command.startswith("dpkg --audit"):
+            return 0, b""
+        if command.startswith("apt-get -s"):
+            return 0, b"3\n"
+        if command.startswith("cat ~/.ssh/authorized_keys"):
+            return 0, b"0\n" if self.revoked else b"1\n"
+        if command.startswith("grep -c"):
+            return (0 if self.stale else 1), f"{self.stale}\n".encode()
+        if command == "sudo -n systemctl start oci-retry-keysync.service":
+            self.revoked = self.revoked or self.resume
+            return 0, b""
         if "tar -xzf" in command:
             with tarfile.open(fileobj=io.BytesIO(stdin), mode="r:gz") as archive:
                 for member in archive.getmembers():
@@ -103,7 +124,8 @@ class FakeMicro:
         if "oci-retryctl validate" in command:
             return 0, b"CONFIG_OK\n"
         if command.startswith("sed -i"):
-            self.revoked = True
+            self.stale = 0
+            self.revoked = self.revoked or not self.resume
             return 0, b""
         return 0, b"ok\n"
 
@@ -114,12 +136,53 @@ class FakeMicro:
         return code, output
 
 
+class NotFound(Exception):
+    status = 404
+    code = "NotAuthorizedOrNotFound"
+
+
+def console_fakes(d, contents):
+    """capture / get / delete / content with unique ids; deleted ids answer 404."""
+    state = NS(stored={}, deleted=set(), contents=list(contents), count=0)
+
+    def capture(details):
+        state.count += 1
+        hid = f"ocid1.consolehistory.oc1.ap-osaka-1.cap{state.count:04d}"
+        content = state.contents.pop(0) if len(state.contents) > 1 else state.contents[0]
+        state.stored[hid] = content
+        return NS(data=NS(id=hid, lifecycle_state="REQUESTED"))
+
+    def get(hid):
+        if hid in state.deleted:
+            raise NotFound()
+        return NS(data=NS(lifecycle_state="SUCCEEDED"))
+
+    def delete(hid):
+        state.deleted.add(hid)
+
+    def content(hid, offset=0, length=None):
+        return NS(data=state.stored[hid][offset:offset + length])
+
+    d.compute.capture_console_history.side_effect = capture
+    d.compute.get_console_history.side_effect = get
+    d.compute.delete_console_history.side_effect = delete
+    d.compute.get_console_history_content.side_effect = content
+    d.compute.list_console_histories.side_effect = lambda *a, **k: dry.page(*[
+        NS(id=h, lifecycle_state="SUCCEEDED") for h in state.stored if h not in state.deleted])
+    return state
+
+
 def oci_fakes(d, existing=None):
     """Compute/storage/network answers for launch, wait, verify and console capture."""
     instance = NS(id=MICRO, lifecycle_state="RUNNING", shape=deploy.MICRO_SHAPE,
                   availability_domain=dry.AD, compartment_id=dry.TENANCY,
                   display_name=deploy.MICRO_NAME, freeform_tags=dict(deploy.TAGS),
+                  time_created=NOW - timedelta(hours=1),
                   metadata={"ssh_authorized_keys": "x", "user_data": "u"})
+
+    def update(instance_id, details):
+        instance.metadata = dict(details.metadata)
+        return NS(data=instance)
     if existing:
         d.compute.list_instances.return_value = dry.page(instance)
         d.storage.list_boot_volumes.return_value = dry.page(NS(size_in_gbs=50, lifecycle_state="AVAILABLE"))
@@ -132,9 +195,8 @@ def oci_fakes(d, existing=None):
     d.storage.get_boot_volume.return_value = NS(data=NS(size_in_gbs=50, vpus_per_gb=10))
     d.compute.list_vnic_attachments.return_value = dry.page(NS(lifecycle_state="ATTACHED", vnic_id="v"))
     d.network.get_vnic.return_value = NS(data=NS(subnet_id=dry.SUBNET, public_ip=IP))
-    d.compute.capture_console_history.return_value = NS(data=NS(id="h", lifecycle_state="REQUESTED"))
-    d.compute.get_console_history.return_value = NS(data=NS(lifecycle_state="SUCCEEDED"))
-    d.compute.get_console_history_content.return_value = NS(data=CONSOLE)
+    d.compute.update_instance.side_effect = update
+    d.console = console_fakes(d, [CONSOLE])
     return instance
 
 
@@ -154,10 +216,8 @@ def prepared(existing=False):
 
 class StepBRunTests(unittest.TestCase):
     def deployment(self, d, requests, digest, micro, key=None):
-        dep = deploy.Deployment(d, requests, digest, key or FakeKey(), remote=micro,
-                                sleep=lambda seconds: None)
-        dep.CONSOLE_INTERVAL = 0
-        return dep
+        return deploy.Deployment(d, requests, digest, key or FakeKey(), remote=micro,
+                                 sleep=lambda seconds: None, clock=lambda: NOW)
 
     def test_fresh_deployment_in_order(self):
         d, requests, digest, _ = prepared()
@@ -190,18 +250,27 @@ class StepBRunTests(unittest.TestCase):
         d.identity.create_policy.assert_called_once()
         self.assertEqual(sum("oci-retryctl check" in c for c in micro.commands), 2)
         self.assertTrue(micro.commands[-1] == "true" and micro.revoked)
-        self.assertIn("일회용 키 회수 · 완료", dry.text(d))
+        self.assertIn("두 키 파일에서 제거 확인 · 같은 키로 재접속 거부 확인", dry.text(d))
+        # the console capture was read and deleted again
+        self.assertEqual(d.compute.capture_console_history.call_count, 1)
+        self.assertEqual(d.console.deleted, set(d.console.stored))
         self.assertNotRegex(dry.text(d), r"ocid1\.[a-z]+\.oc1\.[a-z0-9-]*\.[a-z0-9]{7,}")
         self.assertNotIn(IP, dry.text(d))
         d.compute.update_instance.assert_not_called()  # fresh path uses ssh_authorized_keys
 
     def test_resume_reuses_the_instance_and_delivers_the_key_by_metadata(self):
         d, requests, digest, instance = prepared(existing=True)
-        micro = FakeMicro(check_failures=0)
+        self.assertEqual(requests["mode"], "resume")
+        self.assertNotIn("launch_instance", requests)
+        micro = FakeMicro(check_failures=0, resume=True)
         dep = self.deployment(d, requests, digest, micro)
         with patch.object(deploy.Deploy, "billing", lambda self: None):
             self.assertEqual(dep.run(NOW), 0, dry.text(d))
         d.compute.launch_instance.assert_not_called()
+        d.compute.instance_action.assert_not_called()  # keys were on the console: no reboot
+        self.assertEqual(micro.stale, 0)  # Step B-2's key removed from ~/.ssh/authorized_keys
+        self.assertIn("이전 일회용 키 1개 제거", dry.text(d))
+        self.assertNotIn(deploy.KEY_METADATA, instance.metadata)
         sent = [c.args[1].metadata for c in d.compute.update_instance.call_args_list]
         self.assertEqual(sent[0][deploy.KEY_METADATA], dep.key.public)
         self.assertNotIn(deploy.KEY_METADATA, sent[1])  # cleared again at the end
@@ -218,24 +287,28 @@ class StepBRunTests(unittest.TestCase):
         self.assertTrue(micro.revoked)  # key still revoked on failure
         d.compute.launch_instance.assert_called_once()
         d.identity.create_policy.assert_not_called()  # IAM only after a good install
-        # Second run: the instance now exists, so it is found and reused.
+        # Second run: the instance now exists, so the plan is a resume plan (new hash) that
+        # cannot launch, and the apply plan's hash no longer matches.
         d2, requests2, digest2, _ = prepared(existing=True)
-        self.assertEqual(digest2, digest)
-        dep2 = self.deployment(d2, requests2, digest2, FakeMicro(check_failures=0))
+        self.assertNotEqual(digest2, digest)
+        self.assertEqual(requests2["mode"], "resume")
+        dep2 = self.deployment(d2, requests2, digest2, FakeMicro(check_failures=0, resume=True))
         with patch.object(deploy.Deploy, "billing", lambda self: None):
             self.assertEqual(dep2.run(NOW), 0, dry.text(d2))
         d2.compute.launch_instance.assert_not_called()
 
     def test_no_ssh_without_verified_host_keys(self):
         d, requests, digest, _ = prepared()
-        d.compute.get_console_history_content.return_value = NS(data=b"no keys printed yet")
+        d.console.contents[:] = [b"no keys printed yet"]
         micro = FakeMicro()
         dep = self.deployment(d, requests, digest, micro)
-        dep.CONSOLE_ATTEMPTS = 2
         with self.assertRaisesRegex(deploy.Stop, "검증 없이 접속하지 않음"):
             dep.run(NOW)
         self.assertEqual(micro.commands, [])
-        self.assertEqual(d.compute.capture_console_history.call_count, 2)
+        attempts = len(requests["console"]["waits_s"])
+        self.assertEqual(d.compute.capture_console_history.call_count, attempts)  # bounded
+        self.assertEqual(len(d.console.deleted), attempts)  # every capture deleted again
+        self.assertIn(f"이번 실행의 콘솔 캡처 · {attempts}개 생성 · {attempts}개 삭제", dry.text(d))
 
     def test_cloud_init_error_timer_enabled_and_failed_check_stop(self):
         for micro, message in ((FakeMicro(cloud_init=1), "exit 1"),
@@ -286,6 +359,8 @@ class StepBRunTests(unittest.TestCase):
 class RunApplyTests(unittest.TestCase):
     """The hash gate in front of every write."""
 
+    mode = "apply"
+
     def run_apply(self, approved, d):
         import oci
 
@@ -294,7 +369,7 @@ class RunApplyTests(unittest.TestCase):
                 patch.object(deploy, "write_guard") as guard, \
                 patch.object(deploy, "OneTimeKey", return_value=FakeKey()) as keys, \
                 patch.object(deploy.Deployment, "run", return_value=0) as run:
-            code, lines = deploy.run_apply(oci, {}, NOW, approved, "")
+            code, lines = deploy.run_apply(oci, {}, NOW, approved, "", mode=self.mode)
         return code, "\n".join(lines), guard, keys, run
 
     def test_hash_mismatch_creates_nothing(self):
@@ -314,7 +389,7 @@ class RunApplyTests(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(set(guard.call_args_list[1].args[1]),
                          {"launch_instance", "update_instance", "create_dynamic_resource_group",
-                          "create_policy", "capture_console_history"})
+                          "create_policy", "capture_console_history", "delete_console_history"})
 
     def test_failed_precheck_creates_nothing(self):
         d = dry.fake()

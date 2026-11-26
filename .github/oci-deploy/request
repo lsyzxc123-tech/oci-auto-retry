@@ -1,2 +1,2 @@
-mode=console-cleanup
-approved=2026-11-26 Step B-2 recovery: one more capture to read the console tail (cloud-init deadlock check), deleted after
+mode=dry-run
+approved=2026-11-26 Step B-2 recovery: read-only dry-run for the new resume plan hash

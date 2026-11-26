@@ -59,9 +59,21 @@ def read_content(get, history_id, chunk=CHUNK, limit=MAX_CONTENT):
 CONTROL = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]")
 
 
+KEY_BLOB = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp\d+|ssh-rsa) (AAAA[A-Za-z0-9+/]+={0,3})")
+
+
+def short_key(match):
+    try:
+        return f"{match.group(1)} <{fingerprint(match.group(2))}>"
+    except ValueError:
+        return f"{match.group(1)} <key>"
+
+
 def tail_lines(content, count=25, width=160):
-    """Last non-empty console lines without control sequences (caller masks addresses)."""
-    lines = [CONTROL.sub("", line).strip() for line in text_of(content).splitlines()]
+    """Last non-empty console lines without control sequences or key blobs (caller masks
+    addresses)."""
+    lines = [KEY_BLOB.sub(short_key, CONTROL.sub("", line)).strip()
+             for line in text_of(content).splitlines()]
     return [line[:width] for line in lines if line][-count:]
 
 
