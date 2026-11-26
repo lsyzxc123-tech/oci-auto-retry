@@ -24,6 +24,9 @@ approve   verify without a program update, then one month's usage approval is re
           (dry-run with plan=approve and approve_month=YYYY-MM; this or the next UTC month).
 deactivate  Emergency stop of the retry timer on the Micro. Needs only the Micro: no check,
           Telegram or approval can block it. Jobs OCI already accepted are not cancelled.
+diagnose  Read-only diagnosis of the scheduled retry runs on the Micro: timer, service results,
+          journal, records and their permissions. No program update, no unit is started, no
+          setting or state changes; the one-time key is the only thing added and removed.
 inspect   Read-only state of the Micro's console history and boot.
 revoke-key  Removes the one-time key from the Micro's metadata after a run that was killed
           before its cleanup. That metadata update is the only write.
@@ -116,8 +119,12 @@ VERIFY_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 300, 300],
 #   activate       verify, then every activation gate, then `oci-retryctl enable`
 #   approve        verify (no program update), then one month's usage approval is recorded
 #   deactivate     emergency stop: needs only the Micro itself, no check, Telegram or approval
+#   diagnose       reads how the scheduled retry runs went; installs and changes nothing
 CHECK_ONLY_MODES = ("verify", "telegram-test", "activate", "approve")
-NO_IAM_MODES = CHECK_ONLY_MODES + ("deactivate",)
+# Plans that need only the Micro itself: their pre-check reads nothing else, so cost, jobs in
+# progress or the Stack's state can neither block them nor be touched by them.
+MICRO_ONLY_MODES = ("deactivate", "diagnose")
+NO_IAM_MODES = CHECK_ONLY_MODES + MICRO_ONLY_MODES
 EXISTING_MODES = ("resume",) + NO_IAM_MODES
 PLAN_KINDS = NO_IAM_MODES
 VALID_STATES = ("DISABLED", "PENDING_ACTIVATION", "ACTIVE", "HALTED")
@@ -802,6 +809,30 @@ class Deploy:
     def requests(self):
         """The exact plan. With our Micro present it is a resume plan that never launches."""
         f = self.facts
+        if self.plan_kind == "diagnose":
+            micro = f.get("existing_micro") or []
+            if len(micro) != 1:
+                raise Stop("diagnose 계획은 기존 Micro가 있어야 합니다")
+            return {
+                "mode": "diagnose",
+                "instance": {"id": micro[0].id, "display_name": MICRO_NAME, "shape": MICRO_SHAPE,
+                             "availability_domain": f["ad"], "freeform_tags": TAGS},
+                "access": {"metadata_key": KEY_METADATA, "public_key": ONE_TIME_KEY,
+                           "remove_stale_comments": STALE_KEY_PREFIX},
+                "console": dict(VERIFY_CONSOLE),
+                "steps": ["host_keys", "ssh", "keysync_check(read-only)", "read_only_diagnostics",
+                          "list_stack_jobs", "revoke_key"],
+                "diagnostics": [label for label, *_ in dx.RETRY_DIAGNOSTICS] + ["서버 코드 지문"],
+                "writes": ["update_instance:oci-retry-ssh-keys", "console capture+delete",
+                           "server:removal of this run's one-time key"],
+                "never": ["install or update the program", "start, stop or restart a unit of the "
+                          "retry", "change a setting, a record or the activation state",
+                          "submit a Plan or an Apply", "reboot", "change IAM",
+                          "create or delete a resource"],
+                "one_time_key": {"ttl_s": KEY_TTL_S, "server_expiry": KEYSYNC_PATH,
+                                 "installed_first": False},
+                "code": code_digests(),
+            }
         if self.plan_kind == "deactivate":
             micro = f.get("existing_micro") or []
             if len(micro) != 1:
@@ -938,7 +969,7 @@ class Deploy:
     def locate_micro(self):
         """The only pre-check of an emergency stop: our Micro. Cost, jobs, an existing A1,
         Telegram or approvals must never keep the retry from being turned off."""
-        self.section("대상 Micro(원격 중단)")
+        self.section("대상 Micro(이 계획의 유일한 사전 확인)")
         ad = self.read("가용성 도메인", self.domains)
         instances = self.read("인스턴스 목록", lambda: [
             i for i in pages(self.compute.list_instances, self.tenancy)
@@ -954,7 +985,7 @@ class Deploy:
     def gather(self):
         full = (self.switch_mode, self.account, self.billing, self.inventory, self.image,
                 self.stack_network, self.arm_target, self.identity_names, self.telegram)
-        minimal = self.plan_kind == "deactivate"
+        minimal = self.plan_kind in MICRO_ONLY_MODES
         for check in ((self.locate_micro,) if minimal else full):
             try:
                 check()
@@ -1004,6 +1035,10 @@ class Deploy:
             self.row("모드", f"deactivate · 기존 Micro {mask(requests['instance']['id'])} · 타이머 끄기와 "
                            "진행 중 실행 종료 · 이미 제출된 OCI Job은 취소하지 않음 · "
                            "점검·Telegram·승인 상태와 무관")
+        elif requests["mode"] == "diagnose":
+            self.row("모드", f"diagnose · 기존 Micro {mask(requests['instance']['id'])} · 예약 실행의 "
+                           f"읽기 전용 진단 {len(requests['diagnostics'])}항목 · 프로그램 갱신·unit 시작·"
+                           "설정·상태 변경 없음 · 서버에 남는 변경은 일회용 키 등록과 회수뿐")
         elif requests["mode"] == "resume":
             self.row("모드", f"resume · 기존 Micro {mask(requests['instance']['id'])} 재사용 · "
                            "LaunchInstance는 허용 목록에 없음(보내기 전에 차단)")
@@ -2180,6 +2215,76 @@ class Deployment:
             self.log("Job", f"{job.operation} · {job.lifecycle_state} · "
                             f"{core.time_pair(job.time_created)} · {masked(str(job.display_name))}")
 
+    # -------------------------------------------------------------- read-only diagnosis
+
+    def keysync_check(self, remote):
+        """The expiry-aware keysync must already be the approved one. Nothing is installed or
+        started here; when it is not, the run stops and its key is removed at once."""
+        digest = self.r["code"][KEYSYNC_FILE]
+        code, out = remote.run(f"sha256sum {KEYSYNC_PATH}", timeout=30)
+        same = code == 0 and (out or b"").decode(errors="replace").split()[:1] == [digest]
+        _, timer = remote.run("systemctl is-enabled oci-retry-keysync.timer", timeout=30)
+        stamp = self.key.comment.rsplit("-until-", 1)[-1].replace("T", "")
+        files = "~/.ssh/authorized_keys /etc/ssh/oci-retry-keys/ubuntu"
+        _, mine = remote.run(f"cat {files} 2>/dev/null | grep -c '^expiry-time=\"{stamp}\" .* "
+                             f"{self.key.comment}$' || true", timeout=30)
+        _, bare = remote.run(f"cat {files} 2>/dev/null | grep ' {STALE_KEY_PREFIX}' | "
+                             "grep -vc '^expiry-time=' || true", timeout=30)
+        enabled = (timer or b"").strip() == b"enabled"
+        expiry = (mine or b"").strip() == b"1" and (bare or b"").strip() == b"0"
+        self.log("서버 자체 만료", f"설치된 keysync {'승인 코드와 같음' if same else '다름 또는 확인 불가'} · "
+                              f"타이머 {'enabled' if enabled else '확인 불가'} · 이번 키 만료 시각 "
+                              f"{'적용됨' if expiry else '적용 확인 불가'} · 설치·시작 없음")
+        if not (same and enabled and expiry):
+            raise Stop("서버의 키 만료 장치를 확인하지 못했습니다 · 진단하지 않고 키를 회수합니다")
+        self.hardened = True
+
+    def retry_diagnosis(self, remote):
+        """Reads only. A command that cannot be collected is reported and the rest still run."""
+        collected = 0
+        for label, command, timeout, limit, stdin in dx.RETRY_DIAGNOSTICS:
+            try:
+                code, output = remote.run(command, stdin=stdin, timeout=timeout)
+            except Exception as error:
+                self.warn(f"진단 수집 실패 · {label} · {error_detail(error)}")
+                continue
+            if code in (124, 255):
+                self.warn(f"진단 수집 실패 · {label} · exit {code}")
+                continue
+            collected += 1
+            self.show(f"진단 · {label}", output or b"", limit)
+        try:
+            code, output = remote.run(dx.CODE_COMMAND, timeout=60)
+        except Exception as error:
+            code, output = 255, str(error).encode()
+        if code in (124, 255):
+            self.warn(f"진단 수집 실패 · 서버 코드 지문 · exit {code}")
+        else:
+            self.show("진단 · 서버 코드 지문", output or b"")
+            matches = dx.code_matches(output or b"", self.r["code"])
+            words = {True: "같음", False: "다름", None: "확인 불가"}
+            self.log("서버 코드와 저장소 코드", " · ".join(
+                f"{name.rsplit('/', 1)[-1]} {words[same]}" for name, same in matches))
+        self.log("진단 수집", f"{collected}/{len(dx.RETRY_DIAGNOSTICS)}항목 · 서버에서 실행한 것은 "
+                           "읽기 명령뿐 · unit 시작·파일 쓰기·OCI 호출 없음")
+
+    def job_history(self):
+        """Read-only: what the Stack shows of the Micro's own Plan and Apply requests."""
+        try:
+            jobs = list(pages(self.d.rm.list_jobs, stack_id=self.d.stack_id,
+                              sort_by="TIMECREATED", sort_order="DESC"))
+        except Exception as error:
+            self.log("Stack Job", f"미확인 · {error_detail(error)}")
+            return
+        mine = [j for j in jobs if str(j.display_name or "").startswith(core.MICRO_PREFIX)]
+        active = [j for j in jobs if j.lifecycle_state in core.ACTIVE]
+        self.log("Stack Job", f"전체 {len(jobs)}건 · 진행 중 {len(active)}건 · Micro가 제출한 "
+                             f"Plan {sum(j.operation == 'PLAN' for j in mine)}건 · "
+                             f"Apply {sum(j.operation == 'APPLY' for j in mine)}건")
+        for job in jobs[:6]:
+            self.log("Job", f"{job.operation} · {job.lifecycle_state} · "
+                            f"{core.time_pair(job.time_created)} · {masked(str(job.display_name))}")
+
     # -------------------------------------------------------------- monthly approval
 
     def approvals(self, remote):
@@ -2308,6 +2413,7 @@ class Deployment:
         self.d.section("Step B 실행 · " + {"verify": "점검만(기존 Micro, 재부팅·IAM 쓰기 없음)",
                                          "approve": "점검 후 월간 사용량 승인 기록",
                                          "deactivate": "원격 중단(점검·Telegram·승인과 무관)",
+                                         "diagnose": "예약 실행 진단(읽기 전용, 설치·변경 없음)",
                                          "telegram-test": "점검 후 Telegram 설정·시험 메시지",
                                          "activate": "점검 후 자동 재시도 활성화",
                                          "resume": "재개(기존 Micro, 신규 생성 없음)",
@@ -2338,6 +2444,13 @@ class Deployment:
             self.connected = True
             self.log("SSH", "검증된 호스트 키로 접속")
             mode = self.r["mode"]
+            if mode == "diagnose":
+                self.stage("5 keysync 확인(읽기 전용, 설치 없음)")
+                self.keysync_check(self.remote)
+                self.stage("6 예약 실행 진단(읽기 전용)")
+                self.retry_diagnosis(self.remote)
+                self.job_history()
+                return 1 if self.failures or self.d.stops else 0
             if mode == "deactivate":
                 # Nothing may stand between a connected session and the stop: the key-expiry
                 # check is still run, but a failure there is only reported.

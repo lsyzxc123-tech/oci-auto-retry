@@ -16,6 +16,8 @@ name: OCI Micro deploy
 #   TELEGRAM_CODE. Neither starts a Plan or an Apply.
 #   mode=approve + plan_sha256 + approve_month=YYYY-MM: one month's usage approval.
 #   mode=deactivate + plan_sha256: emergency stop of the retry timer; never cancels a job.
+#   mode=diagnose + plan_sha256: read-only diagnosis of the scheduled retry runs (timer, service
+#   results, journal, records). Installs nothing, starts no unit, changes no setting or state.
 #   mode=inspect: read-only console/boot state. mode=console-cleanup: Step B-2's own console
 #   histories only.
 #   mode=revoke-key: removes the one-time SSH key from the Micro's metadata after a run that

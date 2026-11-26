@@ -123,7 +123,176 @@ DIAGNOSTICS = (
 )
 
 
+# ---------------------------------------------------------------------- retry run diagnosis
+# mode=diagnose: why the scheduled retry runs do what they do. Every command below only
+# reads. Nothing starts a unit, takes the run lock, calls OCI from the Micro or writes a file,
+# so it may overlap a scheduled run without changing it.
+
+RETRY_UNIT = "oci-retry.service"
+RETRY_TIMER = "oci-retry.timer"
+JOURNAL_SINCE = "-48h"
+SHOW_TIMER = ("ActiveState", "SubState", "UnitFileState", "Result", "LastTriggerUSec",
+              "NextElapseUSecRealtime", "Persistent", "RandomizedDelayUSec", "AccuracyUSec")
+SHOW_RUN = SHOW_RESULT + ("ConditionResult", "ConditionTimestamp", "AssertResult",
+                          "StateChangeTimestamp", "InactiveEnterTimestamp", "ExecMainPID")
+RECORD_FILES = ("/etc/oci-retry/activation.json", "/etc/oci-retry/approval.json",
+                "/etc/oci-retry/target.json", "/var/lib/oci-retry/state.json")
+# Installed file -> the repository file it must equal (compared on the runner).
+SERVER_CODE = (
+    ("/opt/oci-retry/current/scripts/micro_retry.py", "scripts/micro_retry.py"),
+    ("/opt/oci-retry/current/scripts/oci_retry.py", "scripts/oci_retry.py"),
+    ("/opt/oci-retry/current/scripts/local_state.py", "scripts/local_state.py"),
+    ("/opt/oci-retry/current/scripts/cost_guard.py", "scripts/cost_guard.py"),
+    ("/usr/local/sbin/oci-retryctl", "deploy/oci-retryctl"),
+    ("/etc/systemd/system/oci-retry.service", "deploy/oci-retry.service"),
+    ("/etc/systemd/system/oci-retry.timer", "deploy/oci-retry.timer"),
+)
+CODE_COMMAND = ("readlink -f /opt/oci-retry/current; sudo -n sha256sum "
+                + " ".join(path for path, _ in SERVER_CODE) + " 2>&1; true")
+
+# Run as the service account, from stdin. The same pre-submit conditions as a scheduled run,
+# in the same order, using the installed program's own read functions. It prints verdicts
+# only: no file content, no OCI call, no lock, no write.
+GATE_PROBE = r"""
+import os, sys
+sys.path.insert(0, "/opt/oci-retry/current/scripts")
+import micro_retry as m
+import oci_retry as core
+from cost_guard import month_key, oci_approved, select_approval
+
+paths, now, state = m.Paths(os.environ), core.utcnow(), {}
+
+
+def gate(name, action):
+    try:
+        print(f"GATE {name} = {action()}")
+    except BaseException as error:
+        print(f"GATE {name} = ERROR {type(error).__name__} {getattr(error, 'code', '')}".rstrip())
+
+
+def read_state():
+    state.update(m.LocalState.read(paths.state))
+    pending = (state.get("pending") or {}).get("operation", "-")
+    return (f"readable halt={state.get('halt') or '-'} paused={bool(state.get('paused'))} "
+            f"runs={state.get('runs', 0)} attempts={state.get('attempts', 0)} pending={pending} "
+            f"last={state.get('last', '-')} last_started={str(state.get('last_started_at', '-'))[:19]} "
+            f"auth_unavailable={state.get('auth_unavailable', 0)} "
+            f"notify_failures={state.get('notify_failures', 0)}")
+
+
+def approval():
+    choices = m.load_approvals(paths)
+    chosen = select_approval(choices, now)
+    months = ",".join(sorted(str(item.get("month")) for item in choices)) or "none"
+    return f"records={months} month={month_key(now)} approved={bool(oci_approved(chosen, now))}"
+
+
+def cooldown():
+    until = m.parse_time((state.get("rate_limit") or {}).get("until"))
+    return f"active until {until.isoformat()[:19]}" if until and now < until else "none"
+
+
+gate("1 state file", read_state)
+gate("2 activation record", lambda: m.activation_record(paths, now)[0])
+gate("3 target.json", lambda: core.validate_target(m.read_json(paths.config / "target.json")) or "valid")
+gate("4 free disk MB", lambda: f"{m.free_mb(paths.state)} (minimum {m.min_free_mb({})})")
+gate("5 429 cooldown", cooldown)
+gate("6 month approval", approval)
+gate("7 state directory writable", lambda: os.access(paths.state, os.W_OK))
+"""
+
+
+def _journal(unit, tail):
+    return (f"sudo -n journalctl -u {unit} --no-pager -o short-iso --utc "
+            f"--since={JOURNAL_SINCE} {tail}; true")
+
+
+# (label, command, timeout seconds, characters kept, stdin or None). All read-only.
+RETRY_DIAGNOSTICS = (
+    ("시각·가동 시간",
+     "date -u '+NOW %Y-%m-%dT%H:%M:%SZ'; uptime -s; "
+     "timedatectl show -p NTPSynchronized -p Timezone 2>&1; true", 30, 1000, None),
+    ("재시도 타이머(마지막·다음 실행)",
+     "systemctl list-timers 'oci-retry*' --all --no-pager; "
+     + show_command(SHOW_TIMER, RETRY_TIMER) + "; true", 30, 4000, None),
+    ("재시도 타이머 journal", _journal(RETRY_TIMER, "-n 40"), 30, 6000, None),
+    ("재시도 서비스 상태·종료 코드",
+     f"sudo -n systemctl status {RETRY_UNIT} --no-pager --full -n 0; "
+     + show_command(SHOW_RUN, RETRY_UNIT) + "; true", 30, 4000, None),
+    ("재시도 서비스 journal(처음 80줄)", _journal(RETRY_UNIT, "| head -n 80"), 60, 16000, None),
+    # No --since here: this one must still answer if the relative time were ever refused.
+    ("재시도 서비스 journal(마지막 240줄)",
+     f"sudo -n journalctl -u {RETRY_UNIT} --no-pager -o short-iso --utc -n 240; true",
+     60, 40000, None),
+    ("실행 횟수·결과 집계(journal)",
+     f"J=$(sudo -n journalctl -u {RETRY_UNIT} --no-pager -o cat --since={JOURNAL_SINCE}); "
+     "count() { printf '%s\\n' \"$J\" | grep -c -- \"$1\"; }; "
+     "echo \"STARTS=$(count '^Starting ')\"; echo \"FINISHED=$(count '^Finished ')\"; "
+     "echo \"FAILED=$(count 'Failed with result')\"; "
+     "echo \"CONDITION_SKIPPED=$(count 'unmet condition')\"; "
+     "echo \"TIMEOUT=$(count 'timed out')\"; "
+     "printf '%s\\n' \"$J\" | grep -o 'result=[A-Z_0-9]*' | sort | uniq -c; true", 60, 4000, None),
+    ("기록 파일의 소유권·권한과 활성화·승인 기록 내용",
+     "sudo -n stat -c '%a %U:%G %s bytes · %y · %n' /etc/oci-retry /etc/oci-retry/env "
+     + " ".join(RECORD_FILES) + " /etc/oci-retry/telegram-verified.json /var/lib/oci-retry "
+     "/run/oci-retry 2>&1; "
+     "echo '--- activation.json'; sudo -n cat /etc/oci-retry/activation.json 2>&1; echo; "
+     "echo '--- approval.json'; sudo -n cat /etc/oci-retry/approval.json 2>&1; true", 30, 6000, None),
+    ("서비스 계정의 파일 접근",
+     "id oci-retry; sudo -n runuser -u oci-retry -- sh -c '"
+     + "for f in " + " ".join(RECORD_FILES) + "; do "
+     + "if [ -r \"$f\" ]; then echo \"READABLE $f\"; else echo \"NOT_READABLE $f\"; fi; done; "
+     + "for d in /var/lib/oci-retry /run/oci-retry; do "
+     + "if [ -w \"$d\" ]; then echo \"WRITABLE $d\"; else echo \"NOT_WRITABLE $d\"; fi; done; "
+     + "if [ -r /etc/oci-retry/env ]; then echo \"READABLE /etc/oci-retry/env(unexpected)\"; "
+     + "else echo \"ROOT_ONLY /etc/oci-retry/env(expected)\"; fi'; true", 30, 4000, None),
+    ("서비스 계정이 보는 제출 전 조건(실행기와 같은 순서, 읽기만)",
+     f"sudo -n runuser -u oci-retry -- {PY} -I -B -; echo GATE_PROBE_EXIT=$?", 90, 4000,
+     GATE_PROBE.encode()),
+    ("상태 파일·실행 흔적·알림 기록",
+     "sudo -n cat /var/lib/oci-retry/state.json 2>&1; echo; "
+     "sudo -n ls -la --time-style=long-iso /var/lib/oci-retry /run/oci-retry 2>&1; "
+     "for f in tick.json alerts.json heartbeat.json; do echo \"--- $f\"; "
+     "sudo -n cat /run/oci-retry/$f 2>&1; echo; done; true", 30, 8000, None),
+    ("파일 잠금·실행 중 프로세스",
+     "sudo -n lslocks --notruncate 2>&1 | grep -E 'COMMAND|oci-retry|micro_retry|python' "
+     "|| echo 'LOCKS=none'; pgrep -a -u oci-retry || echo 'PROCESSES=none'; true", 30, 4000, None),
+    ("재시도 서비스의 적용된 unit 설정",
+     f"sudo -n systemctl cat {RETRY_UNIT} {RETRY_TIMER} --no-pager; true", 30, 8000, None),
+    ("재시도 서비스의 systemd 보안 격리", show_command(SHOW_SANDBOX, RETRY_UNIT), 30, 4000, None),
+    ("커널의 접근 거부 기록",
+     f"sudo -n journalctl -k --no-pager -o short-iso --utc --since={JOURNAL_SINCE} "
+     "-g 'apparmor|seccomp|denied|audit' -n 30 2>/dev/null || echo '거부 기록 없음'", 30, 6000, None),
+    ("커널 OOM 기록",
+     "sudo -n journalctl -k --no-pager -o short-iso --utc "
+     "-g 'out of memory|oom-kill|oom_reaper|killed process' -n 20 2>/dev/null "
+     "|| echo 'OOM 기록 없음'", 30, 4000, None),
+    ("메모리", "free -m; true", 30, 1000, None),
+    ("환경 파일의 변수 이름(값은 읽지 않음)",
+     "sudo -n awk -F= '/^[A-Za-z_][A-Za-z0-9_]*=/ {print $1 \"=\" ($2 == \"\" ? \"<empty>\" : \"<set>\")}' "
+     "/etc/oci-retry/env; echo \"STACK_ID_SHAPE_OK=$(sudo -n grep -cE "
+     "'^OCI_STACK_ID=\"?ocid1\\.ormstack\\.' /etc/oci-retry/env)\"; true", 30, 2000, None),
+    ("직전 읽기 전용 check의 로그(인증·비용·무료 한도 검사 결과)",
+     f"sudo -n journalctl -u {CHECK_UNIT} --no-pager -o short-iso --utc -n 60; true", 30, 12000, None),
+    ("생존 알림 서비스 로그",
+     "sudo -n journalctl -u oci-retry-heartbeat.service --no-pager -o short-iso --utc -n 20; true",
+     30, 6000, None),
+    ("oci-retryctl status(읽기 전용)", "sudo -n oci-retryctl status; true", 60, 4000, None),
+)
+
+
+def code_matches(output, digests):
+    """[(repository file, True/False/None)] from the sha256sum output of CODE_COMMAND:
+    None when the installed file was not listed."""
+    text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
+    seen = dict(reversed(line.split(None, 1)) for line in text.splitlines()
+                if re.fullmatch(r"[0-9a-f]{64}\s+\S+", line.strip()))
+    return [(name, None if path not in seen else seen[path] == digests.get(name))
+            for path, name in SERVER_CODE]
+
+
 def parse_show(output):
+
     """key=value lines of `systemctl show` as a dict."""
     text = output.decode("utf-8", errors="replace") if isinstance(output, bytes) else str(output)
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
