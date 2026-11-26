@@ -33,7 +33,8 @@ NETWORK_TYPES = {"oci_core_vcn", "oci_core_subnet", "oci_core_internet_gateway",
 ACTIVE = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
 REPLAN_SECONDS = 30
 TERMINAL = {"SUCCESS", "AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR",
-            "PLAN_VALIDATION_FAILED", "UNKNOWN_ERROR", "ALREADY_EXISTS", "MODE_CONFLICT"}
+            "PLAN_VALIDATION_FAILED", "UNKNOWN_ERROR", "ALREADY_EXISTS", "MODE_CONFLICT",
+            "SUBMIT_INVALID"}
 # Resource Manager job display-name prefixes. Each operating mode refuses to submit while it
 # sees jobs of the other mode, so GitHub Actions and the AMD Micro runner never both Apply.
 GITHUB_PREFIX = "oci-retry-"
@@ -240,6 +241,22 @@ def api_status(error):
     return "UNKNOWN_ERROR"
 
 
+def describe_error(error):
+    """What failed and where, safe to log: the exception type, the HTTP status and OCI error
+    code when there are any, and the file and line that raised it. Never the message, which
+    can quote identifiers and request values."""
+    status = getattr(error, "status", None)
+    code = getattr(error, "code", None)
+    code = code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", code) else "-"
+    frame = error.__traceback__
+    while frame is not None and frame.tb_next is not None:
+        frame = frame.tb_next
+    where = "-" if frame is None else \
+        f"{os.path.basename(frame.tb_frame.f_code.co_filename)}:{frame.tb_lineno}"
+    return (f"type={type(error).__name__} status={status if isinstance(status, int) else '-'} "
+            f"code={code} at={where}")
+
+
 def can_wait_for_existing_job(error):
     if isinstance(error, (TimeoutError, ConnectionError, URLError)):
         return True
@@ -423,18 +440,37 @@ class OCI:
     def job(self, job_id):
         return self.rm.get_job(job_id).data
 
+    def job_request(self, operation, name, plan_id=None):
+        """The request model. The Create* classes are the request side of the SDK; the classes
+        without that prefix describe what OCI returns and are refused by its serializer."""
+        models = self.oci.resource_manager.models
+        if operation == "PLAN":
+            details = models.CreatePlanJobOperationDetails()
+        else:
+            details = models.CreateApplyJobOperationDetails(
+                execution_plan_strategy="FROM_PLAN_JOB_ID", execution_plan_job_id=plan_id)
+        return models.CreateJobDetails(stack_id=self.stack_id, display_name=name,
+                                       job_operation_details=details)
+
+    def prepare(self, operation, name, plan_id=None):
+        """Proves, without sending anything, that the SDK can serialize the job request and
+        that the body is exactly the intended one. A failure here means nothing was sent."""
+        require(not self.read_only, "UNKNOWN_ERROR")
+        expected = {"operation": "PLAN"} if operation == "PLAN" else {
+            "operation": "APPLY", "executionPlanStrategy": "FROM_PLAN_JOB_ID",
+            "executionPlanJobId": plan_id}
+        if operation not in ("PLAN", "APPLY") or (operation == "APPLY" and not plan_id):
+            raise ValueError("job operation")
+        body = self.rm.base_client.sanitize_for_serialization(
+            self.job_request(operation, name, plan_id))
+        if body != {"stackId": self.stack_id, "displayName": name, "jobOperationDetails": expected}:
+            raise ValueError("job request body")
+
     def submit(self, operation, name, plan_id=None):
         # The read-only check mode must never be able to create a Resource Manager job.
         require(not self.read_only, "UNKNOWN_ERROR")
-        models = self.oci.resource_manager.models
-        if operation == "PLAN":
-            details = models.PlanJobOperationDetails()
-        else:
-            details = models.ApplyJobOperationDetails(
-                execution_plan_strategy="FROM_PLAN_JOB_ID", execution_plan_job_id=plan_id)
-        request = models.CreateJobDetails(stack_id=self.stack_id, display_name=name,
-                                          job_operation_details=details)
-        return self.rm.create_job(request, opc_retry_token=name).data
+        return self.rm.create_job(self.job_request(operation, name, plan_id),
+                                  opc_retry_token=name).data
 
     def reviewed_archive(self, target, job_id=None):
         response = (self.rm.get_job_tf_config(job_id) if job_id
@@ -572,15 +608,28 @@ class Retry:
 
     def submit(self, operation, plan_id=None):
         name = self.job_prefix + str(uuid.uuid4())
+        # Stage 1, local: the request is built and serialized before anything is recorded. A
+        # failure here is a program error and nothing has been sent, so no pending record is
+        # written (an earlier one is left alone) and the run halts instead of trying again.
+        try:
+            self.api.prepare(operation, name, plan_id)
+        except Halt:
+            raise
+        except Exception as error:
+            print(f"submit_error stage=prepare operation={operation} {describe_error(error)}")
+            raise Halt("SUBMIT_INVALID") from None
         pending = {"name": name, "operation": operation, "time": timestamp()}
         if plan_id:
             pending["plan_id"] = plan_id
             self.state["attempts"] = self.state.get("attempts", 0) + 1
         self.state["pending"] = pending
         self.store.save()
+        # Stage 2, the request itself. Whatever is raised from here on, of whatever type, may
+        # have happened after OCI accepted the job, so the pending record always stays.
         try:
             job = self.api.submit(operation, name, plan_id)
         except Exception as error:
+            print(f"submit_error stage=send operation={operation} {describe_error(error)}")
             status = api_status(error)
             if status in {"AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR"}:
                 raise Halt(status) from None
@@ -791,6 +840,7 @@ REASONS = {
     "CHECK_FAILED": "읽기 전용 점검에서 실패한 항목이 있습니다. OCI Job은 만들지 않았습니다.",
     "UNKNOWN_ERROR": "예상치 못한 오류입니다. 원본 응답은 출력하지 않습니다.",
     "MODE_CONFLICT": "다른 운영 방식(GitHub Actions/AMD Micro)의 Stack Job이 확인되어 중단했습니다.",
+    "SUBMIT_INVALID": "Job 요청을 만들지 못했습니다(프로그램 오류). OCI로 보낸 요청은 없습니다.",
 }
 
 

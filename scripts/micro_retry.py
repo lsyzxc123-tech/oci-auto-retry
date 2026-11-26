@@ -428,6 +428,8 @@ def execute(env, store, target, approval, since, started):
         # A failed write-ahead save happens before the request it guards, so nothing was sent.
         return "STATE_UNWRITABLE", False, None
     except Exception as error:
+        # Type, status and location only: the journal must be able to say what failed.
+        print(f"run_error {core.describe_error(error)}")
         if getattr(error, "status", None) == 429:
             return "RATE_LIMITED", False, "rate"
         if is_transient(error):

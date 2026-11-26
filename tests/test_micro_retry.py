@@ -68,6 +68,9 @@ class FakeOCI:
             self.instances = [NS(lifecycle_state="RUNNING")]
         return record
 
+    def prepare(self, operation, name, plan_id=None):
+        self.raise_for("prepare")
+
     def submit(self, operation, name, plan_id=None):
         self.raise_for("submit")
         self.submitted.append(operation)
@@ -311,6 +314,7 @@ class RecoveryTests(MicroCase):
                 def reviewed_archive(self, *a): pass
                 def validate(self, *a): pass
                 def check_cost(self, *a): pass
+                def prepare(self, *a): pass
                 def submit(self, operation, name, plan_id=None):
                     os.kill(os.getpid(), signal.SIGKILL)
             micro.make_api = lambda env, deadline: Api()
