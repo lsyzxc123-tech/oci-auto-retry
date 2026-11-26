@@ -312,6 +312,22 @@ GitHub 쪽 재시도:
 - `OCI ARM retry` 워크플로는 main에 매시 17분 예약이 있고 상태는 active입니다.
 - Job은 저장소 변수 `OCI_RETRY_ENABLED`가 `true`일 때만 실행됩니다. 현재 변수가 없어 건너뜁니다.
 
+### telegram-test 실행 결과(2026-11-27 02:05–02:11 KST, run 45864743254)
+
+해시 `8ad2d441…`로 1회 실행, 결과 **완료**.
+- check·security·status 모두 PASS.
+- Telegram 설정을 서버에 기록하고(`TELEGRAM_SET`), 시험 메시지 1건을 보냈습니다(02:10:56 KST, `TELEGRAM_TEST_SENT`). 수신 확인은 코드 대조 전이라 미완료입니다.
+- 키 정리 5개 항목 모두 확인. 콘솔 캡처 1개 생성·1개 삭제.
+- 재시도 타이머 inactive, 활성화 기록 없음.
+- 비용 0.00 SGD(비용 항목 3건), 청구서 0건.
+- GitHub `OCI ARM retry` 워크플로는 사용자가 02:06 KST에 비활성화했습니다(`disabled_manually`).
+
+포트 111 서버 쪽 진단:
+- rpcbind.socket·rpcbind.service가 enabled·active이고, TCP·UDP 111이 IPv4·IPv6 모든 주소에서 수신 대기합니다.
+- rpcbind를 필요로 하는 설치된 패키지는 nfs-common뿐이고, NFS 마운트는 0개입니다.
+- 호스트 방화벽(iptables INPUT)은 기존 연결·ICMP·lo·TCP 22만 허용하고 나머지를 REJECT합니다.
+- ip6tables INPUT에는 규칙이 없지만 전역 IPv6 주소가 0개입니다.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
