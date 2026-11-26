@@ -666,6 +666,18 @@ class DiagnosisTests(unittest.TestCase):
         self.assertTrue(any("resource_drift 없음 · 실패 · 1건" in line for line in failed), failed)
         self.assertEqual(len(failed), 3, failed)
 
+    def test_names_unknown_nested_fields(self):
+        plan = base.plan()
+        plan["resource_changes"][0]["change"]["after_unknown"] = {
+            "source_details": [{"kms_key_id": True, "boot_volume_id": True}],
+            "create_vnic_details": [{"vlan_id": True, "private_ip": True}]}
+        failed = self.details(plan)
+        self.assertTrue(any("source_details 미정 검사 필드 없음 · 실패 · 미정: kms_key_id" in l
+                            for l in failed), failed)
+        self.assertTrue(any("create_vnic_details 미정 검사 필드 없음 · 실패 · 미정: vlan_id" in l
+                            for l in failed), failed)
+        self.assertEqual(len(failed), 2, failed)
+
     def test_reports_other_changes_by_type_and_action(self):
         plan = base.plan()
         plan["resource_changes"].append({"type": "oci_core_vcn", "mode": "managed",

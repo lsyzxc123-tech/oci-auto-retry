@@ -125,6 +125,25 @@ def plan_diagnosis(plan, target):
                         and isinstance(v[0], dict) and any(v[0].values()))
         check("검사 대상 필드가 미정(unknown) 아님", True,
               f"미정 필드 {', '.join(flagged) or '없음'} · 미정 하위 {', '.join(nested) or '없음'}")
+        # The exact nested conditions validate_plan applies to after_unknown.
+        for block, fields in (("shape_config", ("ocpus", "memory_in_gbs")),
+                              ("source_details", ("source_type", "source_id", "boot_volume_size_in_gbs",
+                                                  "boot_volume_vpus_per_gb", "kms_key_id")),
+                              ("create_vnic_details", ("assign_public_ip", "subnet_id", "vlan_id"))):
+            values = unknown.get(block)
+            if not values:
+                check(f"{block} 미정 검사 필드 없음", True, "블록 미정 없음")
+                continue
+            shaped = isinstance(values, list) and len(values) == 1 and isinstance(values[0], dict)
+            hits = sorted(f for f in fields if shaped and values[0].get(f))
+            check(f"{block} 미정 검사 필드 없음", shaped and not hits,
+                  ("미정: " + ", ".join(hits)) if hits else ("형식 오류" if not shaped else "없음"))
+        for field in ("display_name", "shape", "compartment_id", "availability_domain", "metadata",
+                      "extended_metadata", "capacity_reservation_id", "dedicated_vm_host_id",
+                      "compute_cluster_id", "instance_configuration_id", "launch_volume_attachments",
+                      "licensing_configs", "cluster_placement_group_id"):
+            if unknown.get(field):
+                check(f"{field} 미정 아님", False)
     prior = list(core.rows(((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {}))
     kinds = {row.get("type") for row in prior if row.get("mode") == "managed"}
     missing = sorted(core.NETWORK_TYPES - kinds)
