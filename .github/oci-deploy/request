@@ -1,2 +1,3 @@
-mode=inspect
-approved=2026-11-26 read-only inspection after the stopped resume (no console capture, no writes)
+mode=dry-run
+plan=verify
+approved=2026-11-26 read-only dry-run for the check-only (verify) plan hash

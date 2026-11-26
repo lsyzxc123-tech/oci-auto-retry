@@ -236,8 +236,10 @@ class RunnerLossTests(unittest.TestCase):
         with self.assertRaises(remote.RemoteError):
             dep.run(NOW)
         report = dry.text(d)
-        self.assertIn("복구 메타데이터 키 제거 실패", report)
-        self.assertIn("일회용 키 회수를 확인하지 못했습니다", report)
+        self.assertIn("1 메타데이터 키 제거 · 미확인 · ConnectionError", report)
+        self.assertIn("2 서버 키 파일의 일회용 키 · 미확인", report)
+        self.assertIn("4 같은 키로 새 접속 · 미확인 · 접속 실패 원인을 판별하지 못함", report)
+        self.assertNotIn("거부 확인", report)  # a dead network is not a refused key
         self.assertTrue(dep.failures)
         self.assertIn(deploy.KEY_METADATA, instance.metadata)
         d.compute.update_instance.side_effect = update

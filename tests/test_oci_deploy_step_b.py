@@ -84,6 +84,7 @@ class FakeMicro:
         self.source = None  # the instance whose metadata the Micro reads
         self.now = NOW
         self.online = True
+        self.keysync_broken = False
 
     def __call__(self, host, key, sleep=None):
         self.host, self.key = host, key
@@ -143,7 +144,15 @@ class FakeMicro:
         if not self.online:
             return 255, b""
         if command == "true":
-            return (255, b"") if self.revoked else (0, b"")
+            return (255, b"ubuntu@host: Permission denied (publickey).\n") if self.revoked else (0, b"")
+        if "ONE_TIME_KEYS=" in command:
+            # One session: remove, sync, count. The open session survives the key's removal.
+            parts = command.split("; ")
+            self.shell(parts[0])
+            self.run_keysync()
+            if self.keysync_broken:
+                return 0, b""
+            return self.shell(parts[2])
         for word in self.fail:
             if word in command:
                 return 1, b"failed"
@@ -330,7 +339,11 @@ class StepBRunTests(unittest.TestCase):
         d.identity.create_policy.assert_called_once()
         self.assertEqual(sum("oci-retryctl check" in c for c in micro.commands), 2)
         self.assertTrue(micro.commands[-1] == "true" and micro.revoked)
-        self.assertIn("두 키 파일에서 제거 확인 · 같은 키로 재접속 거부 확인", dry.text(d))
+        report = dry.text(d)
+        self.assertIn("2 서버 키 파일의 일회용 키 · 확인(마지막 SSH 세션 안에서 0개 확인)", report)
+        self.assertIn("4 같은 키로 새 접속 · 거부 확인(sshd가 키를 거부)", report)
+        self.assertIn("check 시도 1 · exit 1", report)
+        self.assertIn("check 시도 2 · exit 0", report)
         # the console capture was read and deleted again
         self.assertEqual(d.compute.capture_console_history.call_count, 1)
         self.assertEqual(d.console.deleted, set(d.console.stored))
@@ -357,6 +370,7 @@ class StepBRunTests(unittest.TestCase):
         self.assertEqual(sent[0]["ssh_authorized_keys"], "x")  # unchanged, as OCI requires
         self.assertIn("sudo -n systemctl start oci-retry-keysync.service", micro.commands)
         self.assertIn("기존 인스턴스 재사용", dry.text(d))
+        self.assertIn("1 메타데이터 키 제거 · 확인(OCI API로 다시 읽음)", dry.text(d))
 
     def test_interrupted_install_resumes_without_a_second_micro(self):
         d, requests, digest, _ = prepared()

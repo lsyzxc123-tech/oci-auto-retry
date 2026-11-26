@@ -548,12 +548,185 @@ def command_heartbeat(env, paths):
     return 1 if sent is False else 0
 
 
+CHECK_LIMIT_SECONDS = 240  # the unit's own TimeoutStartSec is 5 minutes
+PROBE_TIMEOUT = 5
+OCID_RE = re.compile(r"ocid1\.[a-z0-9]+\.[a-z0-9]*\.[a-z0-9-]*\.[a-z0-9]+")
+ENDPOINTS = ("auth.{region}.oraclecloud.com", "resourcemanager.{region}.oraclecloud.com",
+             "iaas.{region}.oraclecloud.com")
+
+
+class CheckTimeout(BaseException):
+    """The whole check ran out of time. BaseException so no step handler swallows it."""
+
+
+def masked(text):
+    return OCID_RE.sub(lambda match: "…" + match.group(0)[-6:], str(text))
+
+
+class CheckLog:
+    """Prints each step's start and end at once (flushed), with its duration."""
+
+    def __init__(self, out=None, clock=time.monotonic):
+        self.out = out or (lambda line: print(line, flush=True))
+        self.clock, self.started, self.current = clock, clock(), None
+        self.steps = []
+
+    def stamp(self):
+        return f"[+{self.clock() - self.started:6.1f}s]"
+
+    def begin(self, name):
+        self.current = (name, self.clock())
+        self.out(f"{self.stamp()} 시작 · {name}")
+
+    def end(self, name, outcome):
+        started = self.current[1] if self.current and self.current[0] == name else self.clock()
+        seconds = self.clock() - started
+        self.current = None
+        self.steps.append((name, seconds, outcome))
+        self.out(f"{self.stamp()} 종료 · {name} · {seconds:.1f}s · {masked(outcome)}")
+
+    def run(self, name, action):
+        """(value, outcome). A failure is reported as category and exception type only."""
+        self.begin(name)
+        try:
+            value = action()
+        except Exception as error:
+            outcome = core.failure_kind(error)
+            self.end(name, f"실패 · {outcome}")
+            return None, outcome
+        self.end(name, "완료")
+        return value, None
+
+
+def read_int(path):
+    try:
+        text = Path(path).read_text().strip()
+        return None if text == "max" else int(text)
+    except (OSError, ValueError):
+        return None
+
+
+def cgroup_dir():
+    try:
+        line = Path("/proc/self/cgroup").read_text().splitlines()[0]
+        return Path("/sys/fs/cgroup") / line.split("::", 1)[1].lstrip("/")
+    except (OSError, IndexError):
+        return None
+
+
+def memory_report(low_mb=120):
+    """(text, ok). Host memory and this unit's cgroup, to tell an out-of-memory stall apart."""
+    try:
+        values = {key: int(number) // 1024 for key, number in re.findall(
+            r"^(\w+):\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.M)}
+    except OSError:
+        return "메모리 정보를 읽지 못함", None
+    available, swap = values.get("MemAvailable"), values.get("SwapFree")
+    text = (f"가용 {available} MB / 전체 {values.get('MemTotal')} MB · 스왑 여유 {swap} MB / "
+            f"{values.get('SwapTotal')} MB")
+    group = cgroup_dir()
+    kills = 0
+    if group is not None:
+        current, limit = read_int(group / "memory.current"), read_int(group / "memory.max")
+        try:
+            events = dict(line.split() for line in (group / "memory.events").read_text().splitlines())
+            kills = int(events.get("oom_kill", 0))
+        except (OSError, ValueError):
+            events = {}
+        if current is not None:
+            text += (f" · 이 서비스 {current // 2**20} MB / 한도 "
+                     f"{limit // 2**20 if limit else '없음'} MB · OOM 종료 {kills}회")
+    low = available is not None and available + (swap or 0) < low_mb
+    return text + (" · 메모리 부족" if low or kills else ""), not (low or kills)
+
+
+def probe_memory(log, items, region):
+    (report, _) = log.run("메모리 진단", memory_report)
+    text, ok = report if report else ("확인 불가", None)
+    items.append(("메모리", text, ok if ok is False else None))
+
+
+def probe_identity(log, items, region):
+    """The service account must reach the metadata identity endpoint (the firewall guard
+    admits root and oci-retry only). The certificate itself is never printed."""
+    def fetch():
+        request = core.Request(METADATA_URL.replace("/instance/", "/identity/cert.pem"),
+                               headers={"Authorization": "Bearer Oracle"})
+        with core.open_request(request, 3) as response:
+            return len(response.read(64 * 1024))
+    size, failure = log.run("메타데이터 인증서 접근(서비스 계정)", fetch)
+    items.append(("메타데이터 인증서 접근", f"{size} bytes" if size else failure or "빈 응답",
+                  bool(size)))
+
+
+def resolve(host, timeout=PROBE_TIMEOUT):
+    """getaddrinfo has no timeout of its own: run it in a thread and stop waiting."""
+    import socket
+    import threading
+    found = {}
+
+    def work():
+        try:
+            found["addresses"] = {info[4][0] for info in socket.getaddrinfo(host, 443)}
+        except Exception as error:  # reported by type only
+            found["error"] = error
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError("dns")
+    if "error" in found:
+        raise found["error"]
+    return sorted(found["addresses"])
+
+
+def connect(host, timeout=PROBE_TIMEOUT):
+    import socket
+    with socket.create_connection((host, 443), timeout=timeout):
+        return True
+
+
+def probe_network(log, items, region):
+    for template in ENDPOINTS:
+        host = template.format(region=region)
+        addresses, failure = log.run(f"DNS · {host}", lambda: resolve(host))
+        items.append((f"DNS · {host}", f"{len(addresses)}개 주소" if addresses else failure,
+                      bool(addresses)))
+        if not addresses:
+            continue
+        _, failure = log.run(f"TCP 443 · {host}", lambda: connect(host))
+        items.append((f"TCP 443 · {host}", failure or "PASS", failure is None))
+
+
+HOST_PROBES = (probe_memory, probe_identity, probe_network)
+
+
 class MicroCheck(core.Check):
     """The shared read-only check plus Micro host items. Never creates a job or writes state."""
 
-    def __init__(self, env, approval, now, since):
+    def __init__(self, env, approval, now, since, log=None):
         super().__init__(env, approval, now)
         self.since = since
+        self.log = log or CheckLog()
+
+    def step(self, name, action):
+        """The shared step, with start/end lines and the failure's category and type."""
+        seen = {}
+
+        def traced():
+            try:
+                return action()
+            except Exception as error:
+                seen["error"] = error
+                raise
+        self.log.begin(name)
+        value = super().step(name, traced)
+        label, outcome, ok = self.items[-1]
+        if "error" in seen:
+            outcome = f"{outcome} · {core.failure_kind(seen['error'])}"
+            self.items[-1] = (label, outcome, ok)
+        self.log.end(name, outcome)
+        return value
 
     def run(self):
         super().run()
@@ -571,54 +744,91 @@ class MicroCheck(core.Check):
         return self.result()
 
 
-def command_check(env, paths):
+def with_time_limit(seconds, action):
+    """Run action; raise CheckTimeout in it when the whole check takes too long."""
+    import signal
+
+    def expired(signum, frame):
+        raise CheckTimeout()
+    if not hasattr(signal, "SIGALRM"):
+        return action()
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        return action()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def command_check(env, paths, limit=CHECK_LIMIT_SECONDS):
     """Read-only: no Resource Manager job, no state write, no HALT, no Telegram."""
     now = core.utcnow()
     items = []
+    log = CheckLog()
+    log.out(f"## 읽기 전용 점검 · {core.time_pair(now)} · OCI Job 생성 없음 · 전체 제한 {limit}초")
 
     def item(name, value, ok):
         items.append((name, value, ok))
 
-    target = None
+    def body():
+        target = None
+        log.begin("로컬 설정·상태")
+        try:
+            target = load_target(paths, env)
+            item("설정 · target.json·OCI_STACK_ID", "PASS", True)
+        except ConfigError:
+            item("설정 · target.json·OCI_STACK_ID", "CONFIG_INVALID", False)
+        choices = load_approvals(paths)
+        approval = select_approval(choices, now)
+        item(f"승인 · {month_key(now)}", "등록" if oci_approved(approval, now) else "미등록", None)
+        since = activation(paths)
+        item("활성화 기록", core.time_pair(since) if since else "없음", None)
+        try:
+            state = LocalState.read(paths.state)
+            item("상태 파일", "PASS", True)
+            item("상태 · HALT", state.get("halt") or "없음", None)
+            item("상태 · 대기 요청", (state.get("pending") or {}).get("operation", "없음"), None)
+        except StateError as error:
+            item("상태 파일", error.code, False)
+        space = free_mb(paths.state)
+        item("디스크 여유", f"{space} MB", space >= min_free_mb(env))
+        log.end("로컬 설정·상태", "완료")
+        data, failure = log.run("인스턴스 메타데이터", instance_metadata)
+        if data is not None:
+            item("자동화 서버 Shape", data.get("shape", "?"), data.get("shape") == MICRO_SHAPE)
+            item("자동화 서버 리전", data.get("canonicalRegionName", "?"),
+                 data.get("canonicalRegionName") == core.REGION)
+            item("자동화 서버 OCID(Dynamic Group 규칙용)", data.get("id", "?"), None)
+        else:
+            item("인스턴스 메타데이터", f"조회 실패 · {failure}", False)
+        for probe in HOST_PROBES:
+            probe(log, items, core.REGION)
+        if target is not None:
+            oci_env = {"OCI_AUTH": "instance_principal", "OCI_AUTH_BOUNDED": "1",
+                       "OCI_STACK_ID": env["OCI_STACK_ID"], "OCI_TARGET": json.dumps(target)}
+            check = MicroCheck(oci_env, approval, now, since, log)
+            try:
+                check.run()
+            finally:
+                items.extend(check.items)
+
+    timed_out = None
     try:
-        target = load_target(paths, env)
-        item("설정 · target.json·OCI_STACK_ID", "PASS", True)
-    except ConfigError:
-        item("설정 · target.json·OCI_STACK_ID", "CONFIG_INVALID", False)
-    choices = load_approvals(paths)
-    approval = select_approval(choices, now)
-    item(f"승인 · {month_key(now)}", "등록" if oci_approved(approval, now) else "미등록", None)
-    since = activation(paths)
-    item("활성화 기록", core.time_pair(since) if since else "없음", None)
-    try:
-        state = LocalState.read(paths.state)
-        item("상태 파일", "PASS", True)
-        item("상태 · HALT", state.get("halt") or "없음", None)
-        item("상태 · 대기 요청", (state.get("pending") or {}).get("operation", "없음"), None)
-    except StateError as error:
-        item("상태 파일", error.code, False)
-    space = free_mb(paths.state)
-    item("디스크 여유", f"{space} MB", space >= min_free_mb(env))
-    try:
-        data = instance_metadata()
-        item("자동화 서버 Shape", data.get("shape", "?"), data.get("shape") == MICRO_SHAPE)
-        item("자동화 서버 리전", data.get("canonicalRegionName", "?"),
-             data.get("canonicalRegionName") == core.REGION)
-        item("자동화 서버 OCID(Dynamic Group 규칙용)", data.get("id", "?"), None)
-    except Exception:
-        item("인스턴스 메타데이터", "조회 실패", False)
-    if target is not None:
-        oci_env = {"OCI_AUTH": "instance_principal", "OCI_STACK_ID": env["OCI_STACK_ID"],
-                   "OCI_TARGET": json.dumps(target)}
-        check = MicroCheck(oci_env, approval, now, since)
-        check.run()
-        items.extend(check.items)
+        with_time_limit(limit, body)
+    except CheckTimeout:
+        timed_out = log.current[0] if log.current else "단계 사이"
+        log.out(f"{log.stamp()} 시간 제한 {limit}초 초과 · 진행 중이던 단계 · {timed_out}")
+        item("전체 실행 시간", f"TIME_LIMIT · 멈춘 단계 · {timed_out}", False)
     failed = any(ok is False for _, _, ok in items)
-    print(f"## 읽기 전용 점검 · {core.time_pair(now)} · OCI Job 생성 없음")
+    log.out("### 결과")
     for name, value, ok in items:
         mark = {True: "통과", False: "실패", None: "정보"}[ok]
-        print(f"- {mark} · {name}" + ("" if value == "PASS" else f" · {value}"))
-    print("CHECK_FAILED" if failed else "CHECK_PASSED")
+        log.out(f"- {mark} · {masked(name)}" + ("" if value == "PASS" else f" · {masked(value)}"))
+    slow = sorted(log.steps, key=lambda step: -step[1])[:3]
+    log.out("- 정보 · 가장 오래 걸린 단계 · " + ", ".join(f"{n} {s:.1f}s" for n, s, _ in slow))
+    log.out(f"- 정보 · 전체 소요 · {log.clock() - log.started:.1f}s")
+    log.out("CHECK_FAILED" if failed else "CHECK_PASSED")
     return int(failed)
 
 

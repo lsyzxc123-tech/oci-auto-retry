@@ -11,6 +11,9 @@ apply     Step B for a tenancy without our Micro. Refused unless plan_sha256 equ
 resume    Step B continued on the existing Micro. The plan names that instance; LaunchInstance
           is not in the allowlist at all. Adds at most one SOFTRESET of the same Micro, only when
           the console shows cloud-init blocked without host keys.
+verify    On an installed Micro whose IAM exists: updates the program and runs the read-only
+          check, security and status. No reboot, no IAM write, no configuration change. The
+          dry-run for it is requested with plan=verify.
 inspect   Read-only state of the Micro's console history and boot.
 revoke-key  Removes the one-time key from the Micro's metadata after a run that was killed
           before its cleanup. That metadata update is the only write.
@@ -90,6 +93,10 @@ RESUME_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 120, 240, 300, 30
 # Step B-2 left cloud-init blocked in runcmd (oci-retry-hostkeys.service is ordered after
 # cloud-final.service but was started synchronously from inside it), so the host keys are never
 # printed. One soft reboot of the same Micro releases it; nothing is recreated.
+# verify: the Micro is installed and its IAM exists; only the program update, the read-only
+# check and the key handling run. No reboot, no IAM write, no configuration change.
+VERIFY_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 300, 300],
+                  "max_stored_before": 8, "delete_after_read": True}
 RESUME_RECOVER = {"action": "SOFTRESET", "max": 1, "after_reboot_wait_s": 150,
                   "only_if": "no host-key block, cloud-init final started and not finished, "
                              "instance older than 20 minutes"}
@@ -352,6 +359,7 @@ def target_from_plan(plan, config_digest):
 
 class Deploy:
     out = None  # set to a callable to stream each line as it is written
+    plan_kind = None  # "verify" asks for the check-only plan on an installed Micro
 
     def __init__(self, oci, config, signer, env, now):
         self.oci, self.env, self.now = oci, env, now
@@ -755,6 +763,25 @@ class Deploy:
                              "installed_first": True},
             "code": code_digests(),
         }
+        if self.plan_kind == "verify":
+            if not micro or not f.get("existing_policy") or not f.get("existing_group"):
+                raise Stop("verify 계획은 설치된 Micro와 등록된 Dynamic Group·Policy가 있어야 합니다")
+            return {
+                "mode": "verify",
+                "instance": {"id": micro[0].id, "display_name": MICRO_NAME, "shape": MICRO_SHAPE,
+                             "availability_domain": f["ad"], "subnet_id": f["subnet_id"],
+                             "boot_volume_size_in_gbs": MICRO_BOOT_GB,
+                             "boot_volume_vpus_per_gb": MICRO_VPUS, "freeform_tags": TAGS},
+                "access": {"metadata_key": KEY_METADATA, "public_key": ONE_TIME_KEY,
+                           "remove_stale_comments": STALE_KEY_PREFIX},
+                "console": dict(VERIFY_CONSOLE),
+                "steps": ["host_keys", "ssh", "keysync", "install", "check", "security",
+                          "status", "revoke_key"],
+                "writes": ["update_instance:oci-retry-ssh-keys", "console capture+delete"],
+                "one_time_key": common["one_time_key"],
+                "micro_config": {"release": release_id()},
+                "code": common["code"],
+            }
         if micro:
             return {
                 "mode": "resume",
@@ -820,7 +847,10 @@ class Deploy:
             self.row(name, value[:16])
         self.section("판정")
         self.row("결과", "진행 가능 · 유료 리소스 없음 · 기존 VCN·Subnet·Stack 변경 없음")
-        if requests["mode"] == "resume":
+        if requests["mode"] == "verify":
+            self.row("모드", f"verify · 기존 Micro {mask(requests['instance']['id'])} · 프로그램 갱신과 "
+                           "읽기 전용 점검만 · 재부팅·IAM 쓰기·설정 변경·LaunchInstance 없음")
+        elif requests["mode"] == "resume":
             self.row("모드", f"resume · 기존 Micro {mask(requests['instance']['id'])} 재사용 · "
                            "LaunchInstance는 허용 목록에 없음(보내기 전에 차단)")
             self.row("조건부 복구", "cloud-init 교착이 콘솔로 확인될 때만 같은 Micro를 소프트 재부팅 "
@@ -1198,7 +1228,7 @@ class StepB:
     def __init__(self, deploy, requests, one_time_key, sleep=time.sleep):
         self.d, self.r, self.key, self.sleep = deploy, requests, one_time_key, sleep
         self.oci = deploy.oci
-        self.resume = requests.get("mode") == "resume"
+        self.resume = requests.get("mode") in ("resume", "verify")
 
     def spec(self):
         """(availability domain, subnet) the Micro must have, for either plan."""
@@ -1307,6 +1337,7 @@ class StepB:
 def step_b_allowlist(oci, requests, one_time_key, instance_ids, deletable=None):
     """Validators binding each write to the approved plan. A resume plan has no launch."""
     resume = requests.get("mode") == "resume"
+    verify = requests.get("mode") == "verify"
     deletable = deletable if deletable is not None else set()
 
     def same_launch(kwargs):
@@ -1350,10 +1381,13 @@ def step_b_allowlist(oci, requests, one_time_key, instance_ids, deletable=None):
             requests["policy"]["statements"] and body.get("compartment_id") == \
             requests["policy"]["compartment_id"]
 
-    allowed = {"update_instance": keys_only, "create_dynamic_resource_group": same_group,
-               "create_policy": same_policy}
+    allowed = {"update_instance": keys_only}
+    if not verify:
+        allowed.update({"create_dynamic_resource_group": same_group, "create_policy": same_policy})
     allowed.update(console_allowlist(oci, instance_ids, deletable,
                                      captures=len(requests["console"]["waits_s"])))
+    if verify:
+        return allowed
     if resume:
         resets = [0]
 
@@ -1448,7 +1482,7 @@ class Deployment:
                 for kind, blob in keys:
                     self.log("호스트 키 지문", f"{kind} {ch.fingerprint(blob)}")
                 return keys
-            if self.resume and not self.reset_done and \
+            if "recover" in self.r and not self.reset_done and \
                     cloud_init_blocked(facts, keys, instance, self.clock()):
                 self.recover(instance)
         raise Stop("직렬 콘솔에서 SSH 호스트 키를 확인하지 못했습니다(검증 없이 접속하지 않음)")
@@ -1594,12 +1628,20 @@ class Deployment:
 
     def verify(self, remote):
         deadline = time.monotonic() + self.CHECK_LIMIT
+        attempt = 0
         while True:
+            attempt += 1
+            started = time.monotonic()
             code, output = remote.run("sudo -n oci-retryctl check", timeout=420)
-            if code == 0 and b"CHECK_PASSED" in output:
+            passed = code == 0 and b"CHECK_PASSED" in output
+            verdict = ("CHECK_PASSED" if passed else "CHECK_FAILED" if b"CHECK_FAILED" in output
+                       else "결과 줄 없음(시간 초과 또는 SSH 단절)")
+            self.log(f"check 시도 {attempt}", f"exit {code} · {time.monotonic() - started:.0f}초 · "
+                                            f"{verdict}")
+            if passed:
                 break
+            self.show(f"check 시도 {attempt} 출력", output or b"(none)")
             if time.monotonic() > deadline:
-                self.show("check", output)
                 raise Stop("읽기 전용 점검이 통과하지 못했습니다(IAM 반영 대기 포함)")
             self.sleep(60)
         self.show("oci-retryctl check", output)
@@ -1622,44 +1664,67 @@ class Deployment:
         return KEY_METADATA not in (after.metadata or {})
 
     def revoke_on_micro(self, remote):
-        """Remove one-time keys from both key files and prove the key no longer logs in."""
-        remote.run(f"sed -i '/ {STALE_KEY_PREFIX}[A-Za-z0-9_-]*$/d' ~/.ssh/authorized_keys")
-        counts = b""
+        """(removed, refused), each True, False or None when it could not be determined.
+
+        The key is removed and the remaining one-time keys are counted inside ONE SSH session:
+        an open session survives the removal, a new connection would not. Only after that
+        session has ended is a new connection tried; it counts as refused only when sshd
+        itself rejects the key."""
+        script = (f"sed -i '/ {STALE_KEY_PREFIX}[A-Za-z0-9_-]*$/d' ~/.ssh/authorized_keys; "
+                  "sudo -n systemctl start oci-retry-keysync.service; "
+                  "echo ONE_TIME_KEYS=$(cat ~/.ssh/authorized_keys /etc/ssh/oci-retry-keys/ubuntu "
+                  f"2>/dev/null | grep -c ' {STALE_KEY_PREFIX}')")
+        removed = None
         for _ in range(3):
-            remote.run("sudo -n systemctl start oci-retry-keysync.service")
-            _, counts = remote.run(f"cat ~/.ssh/authorized_keys /etc/ssh/oci-retry-keys/ubuntu "
-                                   f"2>/dev/null | grep -c ' {STALE_KEY_PREFIX}' || true")
-            if counts.strip() == b"0":
+            code, out = remote.run(script, timeout=120)
+            found = re.search(rb"ONE_TIME_KEYS=(\d+)", out or b"")
+            if found is None:
+                break  # no answer from the server: undetermined, a retry cannot log in either way
+            removed = found.group(1) == b"0"
+            if removed:
                 break
             self.sleep(20)
-        code, _ = remote.run("true", timeout=60)
-        return counts.strip() == b"0", code == 255
+        code, out = remote.run("true", timeout=60)
+        refused = True if code == 255 and b"Permission denied" in (out or b"") \
+            else False if code == 0 else None
+        return removed, refused
 
     def cleanup(self):
-        """Runs on success and on every failure: metadata key, key files, console captures."""
+        """Runs on success and on every failure. Each item is judged on its own evidence;
+        what could not be checked is reported as not confirmed, never as done."""
         self.d.section("정리(정상·비정상 종료 공통)")
+        words = {True: "확인", False: "실패", None: "미확인"}
         instance_id = self.instance.id if self.instance is not None else None
         if self.metadata_set and instance_id:
+            cleared = None
             try:
-                ok = self.clear_metadata_key(instance_id)
-                self.log("복구 메타데이터 키", "제거 확인(OCI API)" if ok else "남아 있음")
-                if not ok:
-                    self.warn("복구 메타데이터 키가 남아 있습니다")
+                cleared = self.clear_metadata_key(instance_id)
             except Exception as error:
-                self.warn(f"복구 메타데이터 키 제거 실패 · {error_detail(error)}")
+                self.log("1 메타데이터 키 제거", f"미확인 · {error_detail(error)}")
+            else:
+                self.log("1 메타데이터 키 제거", f"{words[cleared]}(OCI API로 다시 읽음)")
+            if cleared is not True:
+                self.warn("복구 메타데이터 키 제거를 확인하지 못했습니다 · mode=revoke-key로 회수 필요")
+        else:
+            self.log("1 메타데이터 키 제거", "해당 없음(이번 실행이 메타데이터에 키를 넣지 않음)")
         if self.connected:
+            removed = refused = None
             try:
                 removed, refused = self.revoke_on_micro(self.remote)
-                self.log("Micro의 일회용 키", ("두 키 파일에서 제거 확인" if removed else "확인 필요")
-                         + (" · 같은 키로 재접속 거부 확인" if refused else " · 재접속 거부 미확인"))
-                if not (removed and refused):
-                    self.warn("일회용 키 회수를 확인하지 못했습니다(개인 키는 실행 종료와 함께 삭제)")
             except Exception as error:
-                self.warn(f"일회용 키 회수 중 오류 · {error_detail(error)}")
+                self.log("2 서버 키 파일", f"미확인 · {error_detail(error)}")
+            self.log("2 서버 키 파일의 일회용 키", f"{words[removed]}"
+                     + ("(마지막 SSH 세션 안에서 0개 확인)" if removed else ""))
+            self.log("3 마지막 SSH 세션", "종료")
+            self.log("4 같은 키로 새 접속", {True: "거부 확인(sshd가 키를 거부)",
+                                       False: "실패 · 아직 접속됨",
+                                       None: "미확인 · 접속 실패 원인을 판별하지 못함"}[refused])
+            if removed is not True or refused is not True:
+                self.warn("일회용 키 회수를 모두 확인하지 못했습니다 · 서버가 만료 시각에 거부·삭제")
         else:
-            self.log("Micro의 일회용 키", "SSH 연결 전 종료 · " + (
-                "메타데이터에서 제거했으므로 Micro keysync(5분 주기)가 파일에서도 삭제"
-                if self.metadata_set else "Micro에 전달된 키 없음"))
+            self.log("2 서버 키 파일의 일회용 키", "미확인 · SSH 연결 전 종료" + (
+                " · 메타데이터에서 제거했으므로 Micro keysync(5분 주기)가 삭제"
+                if self.metadata_set else " · Micro에 전달된 키 없음"))
         if self.console is not None:
             left = self.console.cleanup()
             self.log("이번 실행의 콘솔 캡처", f"{len(self.console.created)}개 생성 · "
@@ -1668,8 +1733,9 @@ class Deployment:
                 self.warn(f"콘솔 캡처 {len(left)}개를 삭제하지 못했습니다")
 
     def run(self, now):
-        self.d.section("Step B 실행 · " + ("재개(기존 Micro, 신규 생성 없음)" if self.resume
-                                         else "신규 Micro"))
+        self.d.section("Step B 실행 · " + {"verify": "점검만(기존 Micro, 재부팅·IAM 쓰기 없음)",
+                                         "resume": "재개(기존 Micro, 신규 생성 없음)",
+                                         "apply": "신규 Micro"}[self.r["mode"]])
         try:
             self.stage("1 인스턴스")
             token = "oci-retry-micro-" + self.digest[:32]
@@ -1699,14 +1765,17 @@ class Deployment:
             self.harden(self.remote)
             if self.resume:
                 self.access_check(self.remote)
-            self.stage("5 부팅 상태·보안 업데이트")
-            self.boot_state(self.remote)
-            self.stage("6 설치")
+            only_check = self.r["mode"] == "verify"
+            if not only_check:
+                self.stage("5 부팅 상태·보안 업데이트")
+                self.boot_state(self.remote)
+            self.stage("6 설치" + ("(프로그램 갱신만, 설정·IAM 변경 없음)" if only_check else ""))
             self.install(self.remote)
-            self.stage("7 설정")
-            self.configure(self.remote, now)
-            self.stage("8 IAM")
-            self.iam(instance_id)
+            if not only_check:
+                self.stage("7 설정")
+                self.configure(self.remote, now)
+                self.stage("8 IAM")
+                self.iam(instance_id)
             self.stage("9 점검")
             self.verify(self.remote)
         finally:
@@ -1724,6 +1793,7 @@ def run_apply(oci, env, now, approved, header, mode="apply", remote=Remote, slee
     config, signer = core.auth_config(oci, env)
     deploy = Deploy(oci, config, signer, env, now)
     deploy.out = out
+    deploy.plan_kind = "verify" if mode == "verify" else None
     requests = deploy.gather()
     if requests is None:
         deploy.emit("- 결과 · 사전 검증 중단 · 아무것도 만들지 않음")
@@ -1736,7 +1806,7 @@ def run_apply(oci, env, now, approved, header, mode="apply", remote=Remote, slee
     if digest != approved:
         deploy.emit(f"- 결과 · 거부 · 계획 해시 {digest}가 승인 해시와 다릅니다 · 아무것도 바꾸지 않음")
         return 1, deploy.lines
-    if mode == "resume":
+    if mode in ("resume", "verify"):
         ids.add(requests["instance"]["id"])
     key = OneTimeKey(key_comment(env.get("GITHUB_RUN_ID", "local"), now))
     deploy.row("일회용 키 만료 시각", f"{core.time_pair(key_expiry(now))} · 서버가 이 시각 이후 거부·삭제")
@@ -1755,7 +1825,7 @@ def run_apply(oci, env, now, approved, header, mode="apply", remote=Remote, slee
     finally:
         key.close()
         gone = not Path(key.directory).exists()
-        deploy.row("러너의 일회용 개인 키", "임시 디렉터리째 삭제 확인" if gone else "삭제 확인 실패")
+        deploy.row("5 러너의 일회용 개인 키", "삭제 확인(임시 디렉터리째)" if gone else "실패 · 남아 있음")
         write_guard(oci, {})
     verdict = "완료" if code == 0 else "중단 · 같은 계획으로 다시 실행하면 이어서 진행(중복 생성 없음)"
     deploy.emit(f"\n### 결과\n- {verdict} · plan_sha256 {digest}")
@@ -1775,14 +1845,15 @@ def main(argv=None, env=None):
     mode = request["mode"]
     now = core.utcnow()
     header = f"## AMD Micro 배포 · {mode} · {core.time_pair(now)}\n"
-    if mode not in ("dry-run", "apply", "resume", "inspect", "console-cleanup", "revoke-key"):
+    if mode not in ("dry-run", "apply", "resume", "verify", "inspect", "console-cleanup",
+                    "revoke-key"):
         print(header + f"- 거부 · 알 수 없는 모드 {mode}")
         return 2
     approved = request.get("plan_sha256", "")
-    if mode in ("apply", "resume") and not re.fullmatch(r"[0-9a-f]{64}", approved):
+    if mode in ("apply", "resume", "verify") and not re.fullmatch(r"[0-9a-f]{64}", approved):
         print(header + f"- 거부 · {mode}에는 승인한 plan_sha256이 필요합니다")
         return 2
-    streamed = mode in ("apply", "resume")
+    streamed = mode in ("apply", "resume", "verify")
     if streamed:
         # A cancelled workflow sends SIGTERM: raise inside the run so every finally (key
         # removal, console cleanup) runs before the runner is gone.
@@ -1824,6 +1895,7 @@ def main(argv=None, env=None):
                 raise ReadOnlyViolation("guard not active")
             config, signer = core.auth_config(oci, env)
             deploy = Deploy(oci, config, signer, env, now)
+            deploy.plan_kind = request.get("plan") or None
             code, _ = deploy.dry_run()
             lines = ["- 모드 · 읽기 전용(생성·변경·삭제 요청은 보내기 전에 차단)"] + deploy.lines
         else:

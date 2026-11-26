@@ -263,16 +263,52 @@ def job_failure(log):
     return "UNKNOWN_ERROR"
 
 
+def failure_kind(error):
+    """Where a failed call broke, as a category and exception type. Never the message."""
+    name = type(error).__name__
+    status, code = getattr(error, "status", None), getattr(error, "code", None)
+    if isinstance(error, AuthUnavailable):
+        return f"AUTH_INIT({error.args[0]})" if error.args else "AUTH_INIT"
+    if isinstance(error, Halt):
+        return str(error.args[0])
+    if status == 401 or code in {"NotAuthenticated", "InvalidSecurityToken"}:
+        return f"AUTH(HTTP {status} {code})"
+    if status in (403, 404):
+        return f"PERMISSION(HTTP {status} {code})"
+    if status == 429:
+        return "RATE_LIMIT(HTTP 429)"
+    if isinstance(status, int) and status >= 500:
+        return f"OCI_SERVER(HTTP {status})"
+    bases = {base.__name__ for base in type(error).__mro__}
+    if isinstance(error, (TimeoutError, ConnectionError, URLError, OSError)) or \
+            bases & {"RequestException", "ConnectTimeout", "ReadTimeout", "HTTPError"}:
+        timed_out = "Timeout" in name or isinstance(error, TimeoutError)
+        return f"NETWORK_{'TIMEOUT' if timed_out else 'ERROR'}({name})"
+    if isinstance(error, MemoryError):
+        return "OUT_OF_MEMORY"
+    return f"UNEXPECTED({name})"
+
+
 def instance_principal_config(oci, env):
     """Instance Principal signer for the AMD Micro runner: no API key is stored on the host."""
     require(env.get("OCI_STACK_ID"), "AUTH_ERROR")
+    options = {}
+    if env.get("OCI_AUTH_BOUNDED"):
+        # The read-only check must answer quickly: the SDK's defaults retry the metadata
+        # endpoint for up to 180 s per stage and the federation call for up to 100 s.
+        bounded = oci.retry.RetryStrategyBuilder().add_max_attempts(max_attempts=2) \
+            .add_total_elapsed_time(total_elapsed_time_seconds=20) \
+            .add_service_error_check(service_error_retry_config={-1: []},
+                                     service_error_retry_on_any_5xx=True).get_retry_strategy()
+        options = {"retry_strategy": bounded, "federation_client_retry_strategy": bounded}
     try:
-        signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner(log_requests=False)
+        signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner(log_requests=False,
+                                                                        **options)
         region, tenancy = signer.region, signer.tenancy_id
-    except Exception:
+    except Exception as error:
         # The metadata or federation endpoint was unreachable: no Resource Manager request was
         # made, so the caller may count this and try again on a later run.
-        raise AuthUnavailable from None
+        raise AuthUnavailable(failure_kind(error)) from None
     require(region == REGION, "PLAN_VALIDATION_FAILED")
     require(isinstance(tenancy, str) and tenancy.startswith("ocid1.tenancy."), "AUTH_ERROR")
     return {"region": region, "tenancy": tenancy, "log_requests": False}, signer

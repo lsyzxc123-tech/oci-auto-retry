@@ -105,7 +105,7 @@ class ResumeFlowTests(unittest.TestCase):
         with self.assertRaises(deploy.Stop):
             dep.run(NOW)
         self.assertNotIn(deploy.KEY_METADATA, instance.metadata)
-        self.assertIn("SSH 연결 전 종료 · 메타데이터에서 제거했으므로", dry.text(d))
+        self.assertIn("미확인 · SSH 연결 전 종료 · 메타데이터에서 제거했으므로", dry.text(d))
         self.assertEqual(d.console.deleted, set(d.console.stored))
 
     def test_failure_after_ssh_revokes_on_the_micro_too(self):
@@ -115,7 +115,7 @@ class ResumeFlowTests(unittest.TestCase):
             dep.run(NOW)
         self.assertTrue(micro.revoked and micro.stale == 0)
         self.assertNotIn(deploy.KEY_METADATA, instance.metadata)
-        self.assertIn("두 키 파일에서 제거 확인 · 같은 키로 재접속 거부 확인", dry.text(d))
+        self.assertIn("4 같은 키로 새 접속 · 거부 확인(sshd가 키를 거부)", dry.text(d))
         d.identity.create_policy.assert_not_called()
 
 
@@ -220,7 +220,7 @@ class ResumeGateTests(unittest.TestCase):
         self.assertNotIn("launch_instance", allowed)
         self.assertIn("instance_action", allowed)
         self.assertEqual(guard.call_args_list[-1].args[1], {})  # writes closed again at the end
-        self.assertIn("러너의 일회용 개인 키", text)
+        self.assertIn("5 러너의 일회용 개인 키", text)
 
     def test_mode_must_match_the_state(self):
         _, digest = with_micro().dry_run()

@@ -565,6 +565,7 @@ class CheckTests(MicroCase):
     def check(self, api, metadata=None):
         api.reviewed_archive = lambda target: None
         with patch.object(retry, "OCI", return_value=api) as factory, \
+                patch.object(micro, "HOST_PROBES", ()), \
                 patch.object(micro, "instance_metadata", return_value=metadata or self.METADATA):
             code = self.go("check")
         self.factory = factory
@@ -583,7 +584,8 @@ class CheckTests(MicroCase):
         self.assertEqual(self.factory.call_args.kwargs, {"read_only": True})
         text = self.output.getvalue()
         self.assertIn("CHECK_PASSED", text)
-        self.assertIn("ocid1.instance.oc1.ap-osaka-1.micro", text)
+        self.assertEqual(env["OCI_AUTH_BOUNDED"], "1")
+        self.assertNotIn("ocid1.instance.oc1.ap-osaka-1.micro", text)  # masked
 
     def test_check_flags_wrong_host_and_github_jobs_after_activation(self):
         api = base.read_only_api()
@@ -605,11 +607,12 @@ class CheckTests(MicroCase):
 
     def test_check_survives_missing_metadata_and_auth(self):
         with patch.object(retry, "OCI", side_effect=retry.AuthUnavailable), \
+                patch.object(micro, "HOST_PROBES", ()), \
                 patch.object(micro, "instance_metadata", side_effect=OSError()):
             self.assertEqual(self.go("check"), 1)
         text = self.output.getvalue()
         self.assertIn("AUTH_UNAVAILABLE", text)
-        self.assertIn("인스턴스 메타데이터 · 조회 실패", text)
+        self.assertIn("인스턴스 메타데이터 · 조회 실패 · NETWORK_ERROR(OSError)", text)
 
 
 class OperatorCommandTests(MicroCase):

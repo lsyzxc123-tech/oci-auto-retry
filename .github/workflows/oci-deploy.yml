@@ -7,6 +7,9 @@ name: OCI Micro deploy
 #   LaunchInstance is possible. Both recompute the plan hash, including every deployment
 #   file, and refuse unless it equals the approved hash; writes outside the plan's allowlist
 #   are blocked before they are sent.
+#   mode=verify + plan_sha256=<approved hash>: on the installed Micro, program update and the
+#   read-only check only (dry-run for it: mode=dry-run with plan=verify). No reboot, no IAM
+#   write, no configuration change.
 #   mode=inspect: read-only console/boot state. mode=console-cleanup: Step B-2's own console
 #   histories only.
 #   mode=revoke-key: removes the one-time SSH key from the Micro's metadata after a run that
