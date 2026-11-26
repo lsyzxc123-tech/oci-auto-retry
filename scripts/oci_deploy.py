@@ -24,6 +24,11 @@ approve   verify without a program update, then one month's usage approval is re
           (dry-run with plan=approve and approve_month=YYYY-MM; this or the next UTC month).
 deactivate  Emergency stop of the retry timer on the Micro. Needs only the Micro: no check,
           Telegram or approval can block it. Jobs OCI already accepted are not cancelled.
+update    Program update on a Micro whose retry may be ACTIVE. The retry must be idle and no
+          Stack job in progress; install.sh holds the run lock, so a run starting meanwhile
+          skips itself. Approval and activation records and the timer must come through
+          unchanged. If anything cannot be confirmed the previous release is restored under the
+          same lock, or else the retry is stopped (dry-run with plan=update).
 diagnose  Read-only diagnosis of the scheduled retry runs on the Micro: timer, service results,
           journal, records and their permissions. No program update, no unit is started, no
           setting or state changes; the one-time key is the only thing added and removed.
@@ -120,7 +125,9 @@ VERIFY_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 300, 300],
 #   approve        verify (no program update), then one month's usage approval is recorded
 #   deactivate     emergency stop: needs only the Micro itself, no check, Telegram or approval
 #   diagnose       reads how the scheduled retry runs went; installs and changes nothing
-CHECK_ONLY_MODES = ("verify", "telegram-test", "activate", "approve")
+#   update         verify for a Micro that may be ACTIVE: idle retry, run lock, records kept,
+#                  previous release restored (or the retry stopped) when it cannot be confirmed
+CHECK_ONLY_MODES = ("verify", "telegram-test", "activate", "approve", "update")
 # Plans that need only the Micro itself: their pre-check reads nothing else, so cost, jobs in
 # progress or the Stack's state can neither block them nor be touched by them.
 MICRO_ONLY_MODES = ("deactivate", "diagnose")
@@ -159,6 +166,11 @@ def boundary_wait(now):
     return left + BOUNDARY_SETTLE_S if left < BOUNDARY_GUARD_S else 0
 
 
+RUN_LOCK = "/var/lib/oci-retry/lock"
+PREFIX = "/opt/oci-retry"
+# Records an update must leave byte for byte as they were.
+KEPT_RECORDS = ("/etc/oci-retry/activation.json", "/etc/oci-retry/approval.json",
+                "/etc/oci-retry/target.json")
 RESUME_RECOVER = {"action": "SOFTRESET", "max": 1, "after_reboot_wait_s": 150,
                   "only_if": "no host-key block, cloud-init final started and not finished, "
                              "instance older than 20 minutes"}
@@ -915,6 +927,23 @@ class Deploy:
                                     else "next UTC month has not started: 0",
                     "cost_checked": "0.00 and no invoice due", "storage_gb": f["storage_gb"],
                     "keeps": "the records of this and the next UTC month"}
+            if kind == "update":
+                plan["steps"][plan["steps"].index("install"):plan["steps"].index("install")] = [
+                    "state_before", "retry_idle", "no_stack_job_in_progress", "boundary_wait"]
+                plan["steps"][-1:-1] = ["records_and_timer_unchanged", "installed_code_matches"]
+                plan["writes"] += [
+                    "server:install.sh (program update; it holds the run lock throughout)",
+                    "server:on failure only, previous release restored under the run lock",
+                    "server:on failure only and when that cannot be confirmed, oci-retryctl disable"]
+                plan["update"] = {
+                    "run_lock": RUN_LOCK, "retry_service_must_be": "inactive",
+                    "stack_jobs_in_progress_must_be": 0, "boundary_guard_s": BOUNDARY_GUARD_S,
+                    "kept_records": list(KEPT_RECORDS) + ["/etc/oci-retry/env (mode, owner, size)"],
+                    "kept_state": ["activation state", "timer enabled/active"],
+                    "pending_record": "left as it is; the runner's own rules decide (an unseen "
+                                      "Plan request is released after 30 minutes, an unseen "
+                                      "Apply request never)",
+                    "starts_plan_or_apply": False, "forces_a_run": False}
             if kind == "telegram-test":
                 plan["steps"][-1:-1] = ["telegram_set", "telegram_test"]
                 plan["writes"].append("server:/etc/oci-retry/env TELEGRAM_* (ssh stdin)")
@@ -1022,6 +1051,8 @@ class Deploy:
         self.row("결과", "진행 가능 · 유료 리소스 없음 · 기존 VCN·Subnet·Stack 변경 없음")
         if requests["mode"] in CHECK_ONLY_MODES:
             extra = {"verify": "",
+                     "update": " · 재시도가 쉬는 중이고 진행 중 Job이 0건일 때만 갱신 · 승인·활성화 "
+                               "기록과 타이머 보존 · 확인 실패 시 이전 버전 복구 또는 안전 중단",
                      "approve": f" · 통과 시 {requests.get('approval', {}).get('month')} 사용량 승인 "
                                 f"기록(OCPU {requests.get('approval', {}).get('ocpu_hours')}시간·GB "
                                 f"{requests.get('approval', {}).get('gb_hours')}시간) · 프로그램 갱신 없음",
@@ -2215,6 +2246,152 @@ class Deployment:
             self.log("Job", f"{job.operation} · {job.lifecycle_state} · "
                             f"{core.time_pair(job.time_created)} · {masked(str(job.display_name))}")
 
+    # -------------------------------------------------------------- update of a live Micro
+
+    def update_facts(self, remote):
+        """What an update must not change, as the server reports it. A value is None when it
+        could not be read; nothing is then assumed about it."""
+        facts = self.activation_facts(remote)
+
+        def answer(command, timeout=30):
+            code, out = remote.run(command, timeout=timeout)
+            return None if code != 0 else (out or b"").decode("utf-8", errors="replace").strip()
+        links = (answer(f"readlink -f {PREFIX}/current {PREFIX}/venv") or "").split()
+        facts["release"], facts["venv"] = (links + [None, None])[:2]
+        listing = answer("sudo -n sha256sum " + " ".join(KEPT_RECORDS) + " 2>/dev/null; true")
+        facts["records"] = None if listing is None else {
+            line.split()[-1]: line.split()[0] for line in listing.splitlines()
+            if re.fullmatch(r"[0-9a-f]{64}\s+\S+", line.strip())}
+        facts["env"] = answer("sudo -n stat -c '%a %U:%G %s' /etc/oci-retry/env")
+        try:
+            state = json.loads(answer("sudo -n cat /var/lib/oci-retry/state.json") or "")
+        except ValueError:
+            state = None
+        facts["halt"] = state.get("halt") if isinstance(state, dict) else None
+        pending = state.get("pending") if isinstance(state, dict) else None
+        facts["pending"] = "확인 불가" if not isinstance(state, dict) else "없음" if not pending else (
+            f"{pending.get('operation')} · {'Job ID 있음' if pending.get('id') else 'Job ID 없음'} · "
+            f"{str(pending.get('time', ''))[:16]} UTC")
+        code, out = remote.run(dx.CODE_COMMAND, timeout=60)
+        facts["code"] = dx.code_matches(out or b"", self.r["code"]) if code == 0 else None
+        return facts
+
+    def jobs_in_progress(self):
+        jobs = [j for j in pages(self.d.rm.list_jobs, stack_id=self.d.stack_id,
+                                 sort_by="TIMECREATED", sort_order="DESC")
+                if j.lifecycle_state in core.ACTIVE]
+        return len(jobs)
+
+    def update(self, remote):
+        """Program update without disturbing a retry that may be ACTIVE.
+
+        Being between two timer ticks is not what keeps a run and the installation apart. The
+        installation starts only while the retry service is idle and no Stack job is in
+        progress; install.sh then takes the same lock every run takes and holds it to its
+        end, so a run that starts meanwhile finds the lock held and ends without reading state
+        or calling OCI. The release and the environment are switched by one atomic rename
+        each, so no run can load a half-installed program."""
+        self.stage("5 갱신 전 상태(바꾸지 않고 기록)")
+        before = self.update_facts(remote)
+        outside = None if before["code"] is None else all(
+            same for name, same in before["code"] if not name.startswith("scripts/"))
+        self.log("갱신 전", f"활성화 상태 {before['state'] or '확인 불가'} · 타이머 {before['enabled']}/"
+                         f"{before['timer']} · 재시도 서비스 {before['service']} · HALT "
+                         f"{before['halt'] or '없음'} · 대기 요청 {before['pending']}")
+        self.log("갱신 전 릴리스", f"{(before['release'] or '확인 불가').rsplit('/', 1)[-1]} · 가상환경 "
+                              f"{(before['venv'] or '확인 불가').rsplit('/', 1)[-1]} · 릴리스 밖 파일"
+                              f"(oci-retryctl·unit) {'저장소와 같음' if outside else '다름 또는 확인 불가'}")
+        unknown = [name for name in ("state", "enabled", "timer", "service", "release", "venv",
+                                     "records", "env") if before[name] is None]
+        missing = [] if unknown else [path for path in KEPT_RECORDS[1:] if path not in before["records"]]
+        if before["state"] != "DISABLED" and not unknown and KEPT_RECORDS[0] not in before["records"]:
+            missing.append(KEPT_RECORDS[0])
+        if unknown or missing or before["pending"] == "확인 불가":
+            raise Stop("갱신 전 상태를 모두 읽지 못했습니다 · 아무것도 바꾸지 않음 · "
+                       + ", ".join(unknown + missing or ["상태 파일"]))
+        self.log("대기 요청 처리", "기록을 고치지 않음 · 갱신된 실행기가 기존 규칙으로 처리(OCI에 없는 Plan "
+                               "요청은 30분 뒤 해제, Apply 요청은 해제하지 않음)")
+        wait = boundary_wait(self.clock())
+        if wait:
+            self.log("대기", f"{wait}초 · 타이머 경계(:00/:20/:40 UTC) 직전에는 시작하지 않음(보조 장치)")
+            self.sleep(wait)
+        _, service = remote.run("systemctl is-active oci-retry.service", timeout=30)
+        service = (service or b"").decode("utf-8", errors="replace").strip()
+        active = self.jobs_in_progress()
+        self.log("갱신 직전", f"재시도 서비스 {service or '확인 불가'} · 진행 중 Stack Job {active}건")
+        if service != "inactive" or active:
+            raise Stop("재시도가 실행 중이거나 진행 중인 Stack Job이 있습니다 · 아무것도 바꾸지 않음")
+        try:
+            self.stage("6 설치(install.sh가 실행 잠금을 쥔 채 진행 · 설정·IAM 변경 없음)")
+            self.install(remote)
+            self.stage("9 점검")
+            self.verify(remote)
+            self.stage("10 갱신 후 보존 확인")
+            after = self.update_facts(remote)
+            expected = f"{PREFIX}/releases/{self.r['micro_config']['release']}"
+            problems = [name for name in ("state", "enabled", "timer", "records", "env")
+                        if after[name] is None or after[name] != before[name]]
+            if after["release"] != expected:
+                problems.append("release")
+            if after["code"] is None or not all(same for _, same in after["code"]):
+                problems.append("code")
+            self.log("갱신 후", f"활성화 상태 {after['state'] or '확인 불가'} · 타이머 {after['enabled']}/"
+                             f"{after['timer']} · 릴리스 {(after['release'] or '?').rsplit('/', 1)[-1]} · "
+                             f"승인·활성화·대상 기록 {'변경 없음' if 'records' not in problems else '변경됨'} · "
+                             f"서버 코드 {'저장소와 같음' if 'code' not in problems else '다름 또는 확인 불가'} · "
+                             f"대기 요청 {after['pending']}")
+            if problems:
+                raise Stop("갱신 후 상태가 갱신 전과 다르거나 확인되지 않습니다 · " + ", ".join(problems))
+        except (Stop, RemoteError) as error:
+            self.restore(remote, before, outside, str(error))
+            raise
+        self.log("프로그램 갱신", "완료 · 활성화 상태와 타이머 그대로 · 이 실행이 시작한 재시도·Plan·Apply 없음 · "
+                              "새 프로그램은 다음 예약 실행부터 동작")
+
+    @staticmethod
+    def restore_script(release, venv, prefix=PREFIX, lock=RUN_LOCK):
+        """Switches the release and the environment back, each by one atomic rename, while
+        holding the lock every run takes. Fails without changing anything when a run holds it."""
+        return (f"sudo -n flock -n {lock} sh -c '"
+                f"ln -sfn releases/{release} {prefix}/.current.new && "
+                f"mv -Tf {prefix}/.current.new {prefix}/current && "
+                f"ln -sfn venvs/{venv} {prefix}/.venv.new && "
+                f"mv -Tf {prefix}/.venv.new {prefix}/venv'")
+
+    def restore(self, remote, before, outside, reason):
+        """After a failed update: the previous release and environment, switched back under
+        the run lock. When that cannot be done or confirmed, the retry is stopped instead."""
+        self.d.section("갱신 실패 처리 · " + reason[:120])
+        release = re.fullmatch(rf"{PREFIX}/releases/([0-9a-f]{{12}})", before.get("release") or "")
+        venv = re.fullmatch(rf"{PREFIX}/venvs/([0-9a-f]{{12}})", before.get("venv") or "")
+        restored = False
+        try:
+            def links():
+                _, out = remote.run(f"readlink -f {PREFIX}/current {PREFIX}/venv", timeout=30)
+                return (out or b"").decode("utf-8", errors="replace").split()
+            wanted = [before.get("release"), before.get("venv")]
+            if links() == wanted:
+                restored = True
+                self.log("이전 버전", "그대로임(프로그램이 바뀌기 전에 중단됨)")
+            elif release and venv and outside:
+                script = self.restore_script(release.group(1), venv.group(1))
+                for _ in range(3):
+                    code, _out = remote.run(script, timeout=60)
+                    if code == 0:
+                        break
+                    self.sleep(20)    # the lock is held by a run: it lets go within its limit
+                restored = links() == wanted
+                self.log("이전 버전 복구", "확인 · 실행 잠금을 쥔 채 전환" if restored else "확인 실패")
+            else:
+                self.log("이전 버전 복구", "불가 · 이전 릴리스를 특정할 수 없거나 릴리스 밖 파일이 바뀌는 갱신")
+            if not restored:
+                self.rollback(remote, "이전 버전 복구를 확인하지 못함 · 안전 중단")
+        except Exception as error:
+            self.warn(f"복구와 안전 중단을 모두 확인하지 못했습니다 · {error_detail(error)} · 서버 상태 확인 필요")
+            return
+        self.warn("프로그램 갱신 실패 · " + ("이전 버전으로 복구됨 · 활성화 상태 유지" if restored
+                                        else "자동 재시도를 껐음(재활성화 필요)"))
+
     # -------------------------------------------------------------- read-only diagnosis
 
     def keysync_check(self, remote):
@@ -2414,6 +2591,7 @@ class Deployment:
                                          "approve": "점검 후 월간 사용량 승인 기록",
                                          "deactivate": "원격 중단(점검·Telegram·승인과 무관)",
                                          "diagnose": "예약 실행 진단(읽기 전용, 설치·변경 없음)",
+                                         "update": "프로그램 갱신(ACTIVE 보존, 실패 시 복구)",
                                          "telegram-test": "점검 후 Telegram 설정·시험 메시지",
                                          "activate": "점검 후 자동 재시도 활성화",
                                          "resume": "재개(기존 Micro, 신규 생성 없음)",
@@ -2467,27 +2645,30 @@ class Deployment:
             if self.resume:
                 self.access_check(self.remote)
             only_check = mode in CHECK_ONLY_MODES
-            if not only_check:
-                self.stage("5 부팅 상태·보안 업데이트")
-                self.boot_state(self.remote)
-            if mode != "approve":
-                self.stage("6 설치" + ("(프로그램 갱신만, 설정·IAM 변경 없음)" if only_check else ""))
-                self.install(self.remote)
-            if not only_check:
-                self.stage("7 설정")
-                self.configure(self.remote, now)
-                self.stage("8 IAM")
-                self.iam(instance_id)
-            self.stage("9 점검")
-            self.verify(self.remote)
-            if self.r["mode"] == "telegram-test":
-                self.stage("10 Telegram 설정·시험 메시지")
-                self.telegram_setup(self.remote)
-            if self.r["mode"] == "activate":
-                self.activate(self.remote, now)
-            if self.r["mode"] == "approve":
-                self.stage("10 월간 승인 기록")
-                self.approve(self.remote, now)
+            if mode == "update":
+                self.update(self.remote)
+            else:
+                if not only_check:
+                    self.stage("5 부팅 상태·보안 업데이트")
+                    self.boot_state(self.remote)
+                if mode != "approve":
+                    self.stage("6 설치" + ("(프로그램 갱신만, 설정·IAM 변경 없음)" if only_check else ""))
+                    self.install(self.remote)
+                if not only_check:
+                    self.stage("7 설정")
+                    self.configure(self.remote, now)
+                    self.stage("8 IAM")
+                    self.iam(instance_id)
+                self.stage("9 점검")
+                self.verify(self.remote)
+                if self.r["mode"] == "telegram-test":
+                    self.stage("10 Telegram 설정·시험 메시지")
+                    self.telegram_setup(self.remote)
+                if self.r["mode"] == "activate":
+                    self.activate(self.remote, now)
+                if self.r["mode"] == "approve":
+                    self.stage("10 월간 승인 기록")
+                    self.approve(self.remote, now)
         finally:
             self.cleanup()
         self.d.section("배포 후 비용 재확인(청구 데이터는 최대 하루 늦게 반영)")

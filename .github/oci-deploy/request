@@ -1,3 +1,3 @@
-mode=diagnose
-plan_sha256=8390b78fc5434223557e0165a6434bf41c27840b9b87d24cebcee81ea8c543a6
-approved=2026-11-27 KST read-only diagnosis of the scheduled retry runs, one run
+mode=dry-run
+plan=update
+approved=2026-11-27 KST read-only dry-run for the update plan hash (nothing runs on the server)
