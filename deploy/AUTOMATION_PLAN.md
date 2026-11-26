@@ -2,7 +2,33 @@
 
 목표: 사용자가 OCI 콘솔을 조작하지 않고 Claude Code 요청만으로 Micro 생성 → IAM 설정 → 설치 → 읽기 전용 검증까지 진행합니다.
 
-이번 단계에서 한 일: 문서 조사, 읽기 전용 조사 도구(`scripts/oci_probe.py`, `.github/workflows/oci-probe.yml`) 작성과 테스트. **OCI 호출은 한 번도 하지 않았습니다.** 실제 계정의 기존 리소스와 잔여 한도는 조사 도구를 실행해야 알 수 있습니다.
+이번 단계에서 한 일: 문서 조사, 읽기 전용 조사 도구(`scripts/oci_probe.py`, `.github/workflows/oci-probe.yml`) 작성·테스트·실행.
+
+조사 실행 기록(2026-11-26):
+
+- 1회차: Secrets 6개가 모두 등록되어 있음을 확인했습니다(로그에 `***`로 표시). 저장소 변수 `OCI_TARGET`과 `OCI_RETRY_ENABLED`는 비어 있습니다. 인증 설정 단계에서 SDK가 설정이나 개인 키를 받아들이지 않아 `AUTH_ERROR`가 났고, **OCI API 요청은 하나도 보내지 않았습니다.**
+- 2회차(값을 출력하지 않는 형식 진단):
+  - `OCI_USER`·`OCI_TENANCY`·`OCI_STACK_ID`·`OCI_FINGERPRINT`·`OCI_REGION`은 형식이 맞고 앞뒤 공백도 없습니다.
+  - **`OCI_PRIVATE_KEY`에는 `-----BEGIN … PRIVATE KEY-----` 줄이 없고 개인 키로 해석되지 않습니다.** 키 본문만 들어갔거나 다른 내용이 저장된 것으로 보입니다.
+  - 이번에도 OCI 요청은 보내지 않았습니다.
+  - 같은 Secrets를 쓰는 기존 GitHub Actions 재시도도 이 상태로는 인증에 실패합니다. `main`의 Workflow는 지금까지 한 번도 실행되지 않았습니다.
+- 다음 단계: 아래 [개인 키 재등록](#개인-키-재등록) 후 조사를 1회 더 실행합니다. 실제 리소스와 잔여 한도는 그때 확인됩니다.
+
+## 개인 키 재등록
+
+채팅에는 개인 키를 붙여 넣지 마세요. GitHub Secret은 등록 후 다시 볼 수 없고 Claude도 읽을 수 없습니다.
+
+1. **원래 키 파일이 있는 경우**(API 키를 만들 때 내려받은 `.pem`):
+   1. 휴대폰의 텍스트 편집기에서 파일을 엽니다.
+   2. `-----BEGIN PRIVATE KEY-----`부터 `-----END PRIVATE KEY-----`까지 **전부**(앞뒤 줄 포함, 줄바꿈 그대로) 복사합니다. `RSA PRIVATE KEY` 형식이어도 됩니다.
+   3. 모바일 Chrome의 **데스크톱 사이트**에서 저장소 **Settings → Secrets and variables → Actions → Secrets → `OCI_PRIVATE_KEY` → Update secret**에 붙여 넣고 저장합니다.
+   4. 다른 5개 Secret은 바꾸지 않습니다.
+2. **원래 파일이 없는 경우**: 새 API 키가 필요합니다(콘솔 작업 1회).
+   1. OCI 콘솔 **프로필 → My profile → API keys → Add API key → Generate API key pair**에서 **Download private key**를 누른 뒤 **Add**를 누릅니다.
+   2. 화면에 나온 지문으로 `OCI_FINGERPRINT`를, 내려받은 파일 전체로 `OCI_PRIVATE_KEY`를 위 방법으로 갱신합니다.
+   3. 사용자당 API 키는 최대 3개입니다. 예전 키 삭제는 사용자가 판단합니다(자동화는 삭제하지 않음).
+   4. 비밀번호가 걸린 키는 쓰지 않습니다.
+3. 등록 후 알려주시면 조사를 다시 실행합니다(Actions 약 1분).
 
 ## 1. 인증 정보 사용 방식
 
