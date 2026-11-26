@@ -292,6 +292,26 @@ verify 드라이런(run 45841298496, 커밋 `db12bf0`, 23:41 KST):
 
 자동 재시도는 활성화하지 않았습니다.
 
+### 운영 준비: Telegram·활성화 계획(2026-11-27 00:30–00:45 KST)
+
+코드·테스트·드라이런만 했습니다. 서버 변경, 메시지 전송, 활성화는 없습니다.
+
+- 계획 `telegram-test`(run 45851271692): **plan_sha256 `8ad2d4411fa464da3e3ab2c4460828a27e27303bc16a86207fd1c9c402e6ee00`**
+  - verify 후 Telegram 값을 SSH 표준 입력으로 서버에 기록하고, 확인 코드가 든 시험 메시지 1건을 보냅니다.
+- 계획 `activate`(run 45851502144): **plan_sha256 `6dff27e5c9e2462ecab03d2a9a789f92266c565f4a18b144d391f8b618f8f096`**
+  - verify 후 조건 13개를 모두 충족하면 `oci-retryctl enable --github-disabled`를 실행합니다.
+  - 이 실행은 Plan·Apply를 시작하지 않습니다. 결과를 확인하지 못하면 `oci-retryctl disable`로 되돌립니다.
+- 두 해시는 커밋 `6a66ccc`의 코드 기준입니다. 코드가 바뀌면 다시 받아야 합니다.
+
+포트 111 조사(inspect run 45851051007, 읽기 전용):
+- Security List 1개·NSG 0개·인그레스 규칙 3개. TCP·UDP 111을 허용하는 소스가 없습니다.
+- Subnet과 VNIC에 IPv6가 없습니다.
+- 서버 쪽 사실(패키지 의존성, 사용 여부, 호스트 방화벽)은 다음 승인 실행의 읽기 전용 진단으로 수집합니다.
+
+GitHub 쪽 재시도:
+- `OCI ARM retry` 워크플로는 main에 매시 17분 예약이 있고 상태는 active입니다.
+- Job은 저장소 변수 `OCI_RETRY_ENABLED`가 `true`일 때만 실행됩니다. 현재 변수가 없어 건너뜁니다.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
