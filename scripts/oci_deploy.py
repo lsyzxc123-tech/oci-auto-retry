@@ -55,6 +55,89 @@ APP_FILES = ("scripts/oci_retry.py", "scripts/cost_guard.py", "scripts/local_sta
 class Stop(Exception):
     """A pre-check failed or was unclear; nothing may be created."""
 
+    def __init__(self, reason, details=()):
+        super().__init__(reason)
+        self.details = list(details)
+
+
+def error_detail(error):
+    """HTTP status and OCI error code, or the exception type. Never the message."""
+    status, code = getattr(error, "status", None), getattr(error, "code", None)
+    if status is not None or code is not None:
+        return f"HTTP {status} {code}"
+    return type(error).__name__
+
+
+def plan_diagnosis(plan, target):
+    """Which validate_plan conditions hold, as numbers, key names and types only."""
+    rows = []
+
+    def check(label, ok, detail=""):
+        rows.append((label, bool(ok), detail))
+
+    check("format_version 1.x", str(plan.get("format_version", "")).split(".")[0] == "1",
+          str(plan.get("format_version")))
+    check("errored=false, complete=true", plan.get("errored", False) is False
+          and plan.get("complete", True) is True)
+    for key in ("resource_drift", "deferred_changes", "action_invocations"):
+        check(f"{key} 없음", not plan.get(key), f"{len(plan.get(key) or [])}건")
+    changes = [(rc.get("type"), rc.get("mode"), rc.get("change", {}).get("actions"))
+               for rc in plan.get("resource_changes", [])]
+    others = [f"{kind}:{'/'.join(actions or [])}" for kind, mode, actions in changes
+              if actions not in (["no-op"], ["create"]) and not (actions == ["read"] and mode == "data")]
+    check("생성 외 변경 없음", not others, ", ".join(others) or "없음")
+    check("이동·가져오기 없음", not any(rc.get("previous_address") or rc.get("change", {}).get("importing")
+                                for rc in plan.get("resource_changes", [])))
+    creates = [rc for rc in plan.get("resource_changes", [])
+               if rc.get("change", {}).get("actions") == ["create"]]
+    check("생성 1건", len(creates) == 1, ", ".join(rc.get("type", "?") for rc in creates))
+    if creates:
+        rc = creates[0]
+        check("공급자 oracle/oci", rc.get("provider_name") == "registry.terraform.io/oracle/oci",
+              str(rc.get("provider_name")))
+        after = rc.get("change", {}).get("after") or {}
+        check("shape A1.Flex", after.get("shape") == core.SHAPE, str(after.get("shape")))
+        shape = (after.get("shape_config") or [{}])[0]
+        check("2 OCPU", shape.get("ocpus") == 2, str(shape.get("ocpus")))
+        check("12 GB", shape.get("memory_in_gbs") == 12, str(shape.get("memory_in_gbs")))
+        source = (after.get("source_details") or [{}])[0]
+        check("source_type image", source.get("source_type") == "image", str(source.get("source_type")))
+        check("부트 100 GB", source.get("boot_volume_size_in_gbs") in (100, "100"),
+              str(source.get("boot_volume_size_in_gbs")))
+        check("부트 VPU 0/10/미지정", source.get("boot_volume_vpus_per_gb") in (None, 0, 10, "0", "10"),
+              str(source.get("boot_volume_vpus_per_gb")))
+        check("KMS 키 없음", not source.get("kms_key_id"))
+        vnic = (after.get("create_vnic_details") or [{}])[0]
+        check("공인 IP 할당", vnic.get("assign_public_ip") in (True, "true"), str(vnic.get("assign_public_ip")))
+        check("VLAN 없음", not vnic.get("vlan_id"))
+        metadata = after.get("metadata") or {}
+        check("metadata 키는 ssh_authorized_keys만", set(metadata) == {"ssh_authorized_keys"},
+              ", ".join(sorted(metadata)) or "없음")
+        check("extended_metadata 없음", not after.get("extended_metadata"))
+        paid = [f for f in ("capacity_reservation_id", "dedicated_vm_host_id", "compute_cluster_id",
+                            "instance_configuration_id", "launch_volume_attachments",
+                            "licensing_configs", "cluster_placement_group_id",
+                            "ipv6_address_ipv6_subnet_cidr_pair_details") if after.get(f)]
+        check("유료·배치 옵션 없음", not paid, ", ".join(paid) or "없음")
+        unknown = rc.get("change", {}).get("after_unknown") or {}
+        flagged = sorted(k for k, v in unknown.items() if v is True)
+        nested = sorted(k for k, v in unknown.items() if isinstance(v, list) and v
+                        and isinstance(v[0], dict) and any(v[0].values()))
+        check("검사 대상 필드가 미정(unknown) 아님", True,
+              f"미정 필드 {', '.join(flagged) or '없음'} · 미정 하위 {', '.join(nested) or '없음'}")
+    prior = list(core.rows(((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {}))
+    kinds = {row.get("type") for row in prior if row.get("mode") == "managed"}
+    missing = sorted(core.NETWORK_TYPES - kinds)
+    check("이전 상태에 기존 네트워크 4종", not missing, f"없음: {', '.join(missing)}" if missing else "")
+    check("이전 상태에 인스턴스 없음", "oci_core_instance" not in kinds)
+    subnets = {row.get("values", {}).get("id") for row in prior if row.get("type") == "oci_core_subnet"}
+    check("VNIC Subnet이 이전 상태의 Subnet", target.get("subnet") in subnets)
+    for key, pattern in (("image", r"ocid1\.image\.oc1\.ap-osaka-1\..+"),
+                         ("subnet", r"ocid1\.subnet\.oc1\.ap-osaka-1\..+"),
+                         ("name", r"[\w .-]{1,128}")):
+        check(f"target.{key} 형식", re.fullmatch(pattern, str(target.get(key, ""))) is not None)
+    return rows
+
 
 def policy_statements(stack_id):
     dg = f"Allow dynamic-group {DG_NAME} to"
@@ -146,8 +229,10 @@ def target_from_plan(plan, config_digest):
     try:
         core.validate_target(target)
         core.validate_plan(plan, target)
-    except core.Halt:
-        raise Stop("ARM 목표가 2 OCPU / 12 GB / 100 GB 검증을 통과하지 못했습니다") from None
+    except (core.Halt, KeyError, TypeError, ValueError, AttributeError):
+        failed = [f"Plan 진단 · {label} · {'통과' if ok else '실패'}{' · ' + detail if detail else ''}"
+                  for label, ok, detail in plan_diagnosis(plan, target)]
+        raise Stop("ARM 목표가 2 OCPU / 12 GB / 100 GB 검증을 통과하지 못했습니다", failed) from None
     return target
 
 
@@ -190,8 +275,10 @@ class Deploy:
             self.stop(f"{name} · READ_ONLY_GUARD")
         except Stop as error:
             self.stop(f"{name} · {error}")
+            for detail in error.details:
+                self.lines.append(f"- {detail}")
         except Exception as error:
-            self.stop(f"{name} · 조회 실패 {core.api_status(error)}")
+            self.stop(f"{name} · 조회 실패 {core.api_status(error)} ({error_detail(error)})")
         return None
 
     # ------------------------------------------------------------------ checks

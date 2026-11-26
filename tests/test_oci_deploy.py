@@ -616,3 +616,45 @@ class WorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DiagnosisTests(unittest.TestCase):
+    def details(self, plan):
+        d = fake()
+        d.rm.get_job_tf_plan.return_value = NS(data=json.dumps(plan).encode())
+        code, _ = d.dry_run()
+        self.assertEqual(code, 1)
+        report = text(d)
+        self.assertNotIn(base.KEY, report)
+        self.assertNotRegex(report, r"ocid1\.[a-z]+\.oc1\.[a-z0-9-]*\.[a-z0-9]{7,}")
+        return [line for line in report.splitlines() if "Plan 진단" in line and "실패" in line]
+
+    def test_pinpoints_common_saved_stack_differences(self):
+        plan = base.plan()
+        after = plan["resource_changes"][0]["change"]["after"]
+        del after["source_details"][0]["boot_volume_size_in_gbs"]
+        after["metadata"]["user_data"] = "x"
+        plan["resource_drift"] = [{"address": "oci_core_default_route_table.x"}]
+        failed = self.details(plan)
+        self.assertTrue(any("부트 100 GB · 실패 · None" in line for line in failed), failed)
+        self.assertTrue(any("ssh_authorized_keys, user_data" in line for line in failed), failed)
+        self.assertTrue(any("resource_drift 없음 · 실패 · 1건" in line for line in failed), failed)
+        self.assertEqual(len(failed), 3, failed)
+
+    def test_reports_other_changes_by_type_and_action(self):
+        plan = base.plan()
+        plan["resource_changes"].append({"type": "oci_core_vcn", "mode": "managed",
+                                         "change": {"actions": ["update"]}})
+        failed = self.details(plan)
+        self.assertTrue(any("oci_core_vcn:update" in line for line in failed), failed)
+
+    def test_error_detail_never_includes_the_message(self):
+        error = base.FakeServiceError(400, "InvalidParameter")
+        error.message = "sensitive-marker"
+        self.assertEqual(deploy.error_detail(error), "HTTP 400 InvalidParameter")
+        self.assertEqual(deploy.error_detail(TimeoutError("sensitive-marker")), "TimeoutError")
+        d = fake()
+        d.osp.list_subscriptions.side_effect = error
+        d.dry_run()
+        self.assertIn("OSP 구독 · 조회 실패 UNKNOWN_ERROR (HTTP 400 InvalidParameter)", text(d))
+        self.assertNotIn("sensitive-marker", text(d))
