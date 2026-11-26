@@ -418,6 +418,47 @@ class Probe:
         return self.report
 
 
+def credential_diagnosis(env):
+    """Yes/no checks on the API key secrets. Never returns or prints a value."""
+    import hashlib
+
+    from cryptography.hazmat.primitives import serialization
+
+    values = {key: env.get(key) or "" for key in core.SECRETS}
+    pem = values["OCI_PRIVATE_KEY"]
+    checks = [("Secrets 6개 모두 있음", all(values.values())),
+              ("OCI_REGION = ap-osaka-1", values["OCI_REGION"] == core.REGION)]
+    for key in ("OCI_USER", "OCI_TENANCY", "OCI_FINGERPRINT", "OCI_REGION", "OCI_STACK_ID"):
+        checks.append((f"{key} 앞뒤 공백·줄바꿈 없음", values[key] == values[key].strip()))
+    checks += [
+        ("OCI_USER 형식(ocid1.user.oc1..)", values["OCI_USER"].strip().startswith("ocid1.user.oc1.")),
+        ("OCI_TENANCY 형식(ocid1.tenancy.oc1..)",
+         values["OCI_TENANCY"].strip().startswith("ocid1.tenancy.oc1.")),
+        ("OCI_STACK_ID 형식(ocid1.ormstack.)",
+         values["OCI_STACK_ID"].strip().startswith("ocid1.ormstack.")),
+        ("OCI_FINGERPRINT 형식(aa:bb:… 16바이트)",
+         re.fullmatch(r"([0-9a-f]{2}:){15}[0-9a-f]{2}", values["OCI_FINGERPRINT"].strip()) is not None),
+        ("개인 키 PEM 시작 줄", "-----BEGIN" in pem),
+        ("개인 키 실제 줄바꿈 포함", pem.count("\n") >= 3),
+        ("개인 키에 문자 그대로의 \\n 없음", "\\n" not in pem),
+        ("개인 키 암호 없음(ENCRYPTED 아님)", "ENCRYPTED" not in pem),
+        ("OCI_API_KEY 표시 줄 없음", "OCI_API_KEY" not in pem),
+    ]
+    key = None
+    try:
+        key = serialization.load_pem_private_key(pem.strip().encode(), password=None)
+    except Exception:
+        pass
+    checks.append(("개인 키 해석 가능", key is not None))
+    if key is not None:
+        der = key.public_key().public_bytes(serialization.Encoding.DER,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo)
+        digest = hashlib.md5(der, usedforsecurity=False).hexdigest()
+        derived = ":".join(digest[i:i + 2] for i in range(0, 32, 2))
+        checks.append(("개인 키 지문 = OCI_FINGERPRINT", derived == values["OCI_FINGERPRINT"].strip()))
+    return checks
+
+
 def main(env=None):
     env = os.environ if env is None else env
     now = core.utcnow()
@@ -433,7 +474,12 @@ def main(env=None):
         text = header + report.text()
         code = int(report.failures > 0)
     except core.Halt as error:
-        text, code = header + f"- 인증 설정 · {error.args[0]}\n", 1
+        lines = [f"- 인증 설정 · {error.args[0]}", "", "### 인증 정보 형식 진단(값은 출력하지 않음)"]
+        try:
+            lines += [f"- {name} · {'예' if ok else '아니오'}" for name, ok in credential_diagnosis(env)]
+        except Exception as failure:
+            lines.append(f"- 진단 실패 · {type(failure).__name__}")
+        text, code = header + "\n".join(lines) + "\n", 1
     except Exception as error:
         text, code = header + f"- 조사 중단 · {type(error).__name__}\n", 1
     print(text)

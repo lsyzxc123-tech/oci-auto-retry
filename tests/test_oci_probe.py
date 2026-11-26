@@ -227,3 +227,63 @@ class WorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CredentialDiagnosisTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import hashlib
+
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                    serialization.NoEncryption()).decode()
+        cls.encrypted = key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(b"passphrase")).decode()
+        der = key.public_key().public_bytes(serialization.Encoding.DER,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo)
+        digest = hashlib.md5(der).hexdigest()
+        cls.fingerprint = ":".join(digest[i:i + 2] for i in range(0, 32, 2))
+
+    def env(self, **changes):
+        base_env = {"OCI_USER": "ocid1.user.oc1..aaaauser", "OCI_TENANCY": "ocid1.tenancy.oc1..aaaat",
+                    "OCI_FINGERPRINT": self.fingerprint, "OCI_REGION": retry.REGION,
+                    "OCI_PRIVATE_KEY": self.pem, "OCI_STACK_ID": "ocid1.ormstack.oc1.ap-osaka-1.s"}
+        base_env.update(changes)
+        return base_env
+
+    def failing(self, env):
+        return [name for name, ok in probe.credential_diagnosis(env) if not ok]
+
+    def test_valid_secrets_pass_and_really_authenticate(self):
+        import oci
+
+        self.assertEqual(self.failing(self.env()), [])
+        retry.auth_config(oci, self.env())  # the same values satisfy the real SDK signer
+
+    def test_common_paste_mistakes_are_pinpointed(self):
+        cases = {
+            "OCI_USER 앞뒤 공백·줄바꿈 없음": self.env(OCI_USER="ocid1.user.oc1..aaaauser\n"),
+            "개인 키에 문자 그대로의 \\n 없음": self.env(OCI_PRIVATE_KEY=self.pem.replace("\n", "\\n")),
+            "개인 키 지문 = OCI_FINGERPRINT": self.env(OCI_FINGERPRINT="00:" * 15 + "00"),
+            "개인 키 암호 없음(ENCRYPTED 아님)": self.env(OCI_PRIVATE_KEY=self.encrypted),
+            "OCI_TENANCY 형식(ocid1.tenancy.oc1..)": self.env(OCI_TENANCY="ocid1.user.oc1..x"),
+            "OCI_REGION = ap-osaka-1": self.env(OCI_REGION="ap-tokyo-1"),
+        }
+        for expected, env in cases.items():
+            with self.subTest(expected=expected):
+                self.assertIn(expected, self.failing(env))
+
+    def test_main_prints_diagnosis_without_values(self):
+        env = self.env(OCI_PRIVATE_KEY=self.pem.replace("\n", "\\n"))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(probe.main(env), 1)
+        text = out.getvalue()
+        self.assertIn("인증 정보 형식 진단", text)
+        self.assertIn("개인 키에 문자 그대로의 \\n 없음 · 아니오", text)
+        for value in (self.fingerprint, "aaaauser", "aaaat", self.pem.splitlines()[1][:20]):
+            self.assertNotIn(value, text)
