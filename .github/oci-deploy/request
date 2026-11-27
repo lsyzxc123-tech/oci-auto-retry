@@ -1,3 +1,3 @@
 mode=dry-run
-plan=fix-policy
-approved=2026-11-27 KST read-only dry-run of the 12-to-11 policy replacement plan
+plan=clear-halt
+approved=2026-11-27 KST read-only dry-run of the clear-halt plan after the policy plan change
