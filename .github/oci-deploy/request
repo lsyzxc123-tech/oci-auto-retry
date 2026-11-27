@@ -1,3 +1,3 @@
 mode=dry-run
-plan=activate
-approved=2026-11-27 KST read-only dry-run for the activate plan hash with the current code (nothing runs on the server)
+plan=update
+approved=2026-11-27 KST step 0: read-only re-check of the update plan hash, cost and invoices
