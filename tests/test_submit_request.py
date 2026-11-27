@@ -334,10 +334,14 @@ class SubmitFlowTests(RealSdkCase):
             api, wire = adapter(failure)
             run, store = runner(micro.BoundedRetry, api)
             error, printed = submit(run, "APPLY", PLAN_ID)
-            for secret in (STACK, PLAN_ID, "secret", "ocid1", "fixture-request"):
+            for secret in (STACK, PLAN_ID, "secret", "ocid1"):
                 self.assertNotIn(secret, printed)
+            # The request number OCI gave its answer is the one value of the response that is
+            # logged (approved 2026-11-27): it identifies the call, not a resource.
             self.assertRegex(printed, r"^submit_error stage=send operation=APPLY type=\w+ "
-                                      r"status=(\d{3}|-) code=[\w.-]+ at=[\w.]+:\d+\n$")
+                                      r"status=(\d{3}|-) code=[\w.-]+ at=[\w.]+:\d+ "
+                                      r"request_id=(fixture-request|-) "
+                                      r"(wait_headers=none|[a-z-]+=[\w./:,-]+)\n$")
 
     def test_new_result_is_terminal_and_explained_in_both_modes(self):
         self.assertIn("SUBMIT_INVALID", retry.TERMINAL)

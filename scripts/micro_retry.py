@@ -430,6 +430,10 @@ def tally(state, now, before, result):
         row[name] = row.get(name, 0) + max(0, after[key] - before[key])
     if result == "RATE_LIMITED":
         row["rate"] += 1
+    # Consecutive runs that met a 429, and the longest such run of the day.
+    throttled = after["submit_429"] > before["submit_429"] or result == "RATE_LIMITED"
+    state["rate_run"] = state.get("rate_run", 0) + 1 if throttled else 0
+    row["rate_streak"] = max(row.get("rate_streak", 0), state["rate_run"])
     row["capacity"] = row.get("capacity", 0) + (result in CAPACITY_RESULTS)
     row["runs"] = row.get("runs", 0) + 1
     row["last"] = result
@@ -441,7 +445,8 @@ def summary_lines(state):
     daily = state.get("daily") if isinstance(state.get("daily"), dict) else {}
     return [f"요약 {day}(KST) · 실행 {row.get('runs', 0)}회 · Plan 제출 {row.get('plans', 0)} · "
             f"Apply 제출 {row.get('applies', 0)} · 용량 부족 {row.get('capacity', 0)} · "
-            f"429 {row.get('rate', 0)} · 마지막 결과 {row.get('last', '없음')}"
+            f"429 {row.get('rate', 0)}(연속 최대 {row.get('rate_streak', 0)}) · "
+            f"마지막 결과 {row.get('last', '없음')}"
             for day, row in sorted(daily.items()) if isinstance(row, dict)]
 
 

@@ -640,8 +640,42 @@ class RunLogAndSummaryTests(MicroCase):
             self.go("heartbeat")
         text = self.sent[-1]
         self.assertIn(f"요약 {day}(KST) · 실행 3회 · Plan 제출 3 · Apply 제출 2 · 용량 부족 2 · "
-                      "429 1 · 마지막 결과 CAPACITY_UNAVAILABLE", text)
+                      "429 1(연속 최대 1) · 마지막 결과 CAPACITY_UNAVAILABLE", text)
         self.assertEqual(len(self.sent), 1)
+
+    def test_summary_keeps_the_longest_run_of_consecutive_429s(self):
+        self.api.refuse = [throttle(), throttle()]
+        self.go()                 # 429
+        self.go(after=20)         # 429 again, then one run is skipped
+        self.go(after=20)         # cooldown: not counted, does not break the streak
+        self.go(after=20)         # sent, capacity
+        day = (NOW + timedelta(hours=9)).strftime("%Y-%m-%d")
+        row = self.state()["daily"][day]
+        self.assertEqual((row["rate"], row["rate_streak"]), (2, 2))
+        self.assertEqual(self.state()["rate_run"], 0)
+
+    def test_submit_error_logs_request_number_and_wait_headers_without_identifiers(self):
+        error = throttle()
+        error.request_id = "ABC123/DEF456/0789"
+        error.headers = {"Retry-After": "30", "opc-request-id": "ABC123/DEF456/0789",
+                         "Authorization": "Signature keyId=SECRETMARKER",
+                         "x-ratelimit-reset": "ocid1.user.oc1..leak"}
+        error.message = "ocid1.ormstack.oc1..messageleak"
+        self.api.refuse = [error]
+        self.go()
+        line = next(l for l in self.output.getvalue().splitlines() if l.startswith("submit_error"))
+        self.assertIn("status=429 code=TooManyRequests", line)
+        self.assertIn("request_id=ABC123/DEF456/0789", line)
+        self.assertIn("retry-after=30", line)
+        self.assertIn("x-ratelimit-reset=-", line)
+        for leak in ("SECRETMARKER", "ocid1.", "Authorization", "Signature"):
+            self.assertNotIn(leak, line)
+
+    def test_submit_error_without_headers_says_so(self):
+        self.api.refuse = [base.FakeServiceError(503, "ServiceUnavailable")]
+        self.go()
+        line = next(l for l in self.output.getvalue().splitlines() if l.startswith("submit_error"))
+        self.assertIn("request_id=- wait_headers=none", line)
 
     def test_only_two_days_of_summary_are_kept(self):
         for _ in range(3):

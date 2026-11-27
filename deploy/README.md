@@ -283,9 +283,9 @@ sudo oci-retryctl status                          # 상태 요약
   - 이 단계에서 실패하면 요청이 나가지 않은 것이 확실하므로 대기 기록을 쓰지 않고 `SUBMIT_INVALID`로 HALT하며 Telegram으로 알립니다.
   - 전송 단계에서 생긴 오류는 종류와 관계없이 대기 기록을 유지합니다(시간 초과, 응답 유실, 409, 5xx). 같은 요청을 다시 보내지 않습니다.
   - 예외는 Plan 요청의 429 하나입니다. 대기 기록에 표시를 남기고, 이후 예약 실행이 Job 목록에 그 이름이 없음을 확인한 뒤 같은 이름·같은 재시도 토큰으로 한 번 다시 보냅니다. 한 실행 안에서는 다시 보내지 않고, 다시 보낸 요청도 그 실행의 Plan 1회로 셉니다. 2시간이 지난 기록은 다시 보내지 않고 풉니다. Apply의 429, 시간 초과, 5xx는 위 규칙 그대로입니다.
-  - journal에는 `submit_error stage=… type=… status=… code=… at=파일:줄`만 남깁니다. 오류 메시지는 남기지 않습니다.
+  - journal에는 `submit_error stage=… type=… status=… code=… at=파일:줄`과, 전송 단계라면 OCI 요청 번호(`request_id=`)와 대기 시간 헤더(`retry-after=` 등, 없으면 `wait_headers=none`)만 남깁니다. 오류 메시지, 인증 헤더, OCID는 남기지 않습니다.
   - Plan 검증을 통과하면 `plan_validated creates=1 plan=…끝6자`, Apply를 제출하면 `apply_submitted plan=…끝6자 plan_id_match=yes`를 남깁니다.
-- **알림과 하루 요약**: 용량 부족(`CAPACITY_UNAVAILABLE`)은 재시도 대상이라 알림을 보내지 않습니다. 서버 확보(`SUCCESS`)와 HALT는 즉시 알립니다. 매일 생존 알림에 최근 이틀(KST)의 요약이 붙습니다: 실행 수, Plan·Apply 제출 수, 용량 부족·429 횟수, 마지막 결과.
+- **알림과 하루 요약**: 용량 부족(`CAPACITY_UNAVAILABLE`)은 재시도 대상이라 알림을 보내지 않습니다. 서버 확보(`SUCCESS`)와 HALT는 즉시 알립니다. 매일 생존 알림에 최근 이틀(KST)의 요약이 붙습니다: 실행 수, Plan·Apply 제출 수, 용량 부족·429 횟수(연속 최대 횟수 포함), 마지막 결과.
 - **Stack 수 경고**: `oci-retryctl check`는 대상 구획과 루트 구획의 Stack을 세어 2개 이상이면 경고합니다(실패로 치지 않음). Job 권한 문장이 Stack을 한정하지 않기 때문입니다.
 - **Job 권한 문장**: `manage orm-jobs … where any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}` 한 문장입니다. Resource Manager 보안 문서의 예시와 같은 형태입니다.
   - `target.stack.id`를 넣은 형태(중첩, 작업별 `all { }`)는 실제 Job 생성에서 모두 404로 거부됐습니다.

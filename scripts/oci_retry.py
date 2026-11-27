@@ -277,6 +277,30 @@ def can_wait_for_existing_job(error):
             or getattr(error, "status", None) in {409, 429, 502, 503, 504})
 
 
+WAIT_HEADERS = ("retry-after", "opc-retry-after", "x-ratelimit-reset", "ratelimit-reset")
+
+
+def response_trace(error):
+    """What OCI's answer says about itself, safe to log: its request number and any header
+    that states how long to wait. Values are cut to plain characters and a fixed length, and
+    anything that looks like an OCID is dropped, so no identifier or credential gets through."""
+    def plain(value, limit):
+        text = str(value)
+        if "ocid1." in text or not re.fullmatch(r"[A-Za-z0-9/_:., -]{1,%d}" % limit, text):
+            return "-"
+        return text.replace(" ", "_")
+    headers = getattr(error, "headers", None)
+    try:
+        headers = {str(key).lower(): value for key, value in dict(headers or {}).items()}
+    except (TypeError, ValueError):
+        headers = {}
+    request = getattr(error, "request_id", None) or headers.get("opc-request-id")
+    parts = [f"request_id={plain(request, 160) if request else '-'}"]
+    waits = [f"{name}={plain(headers[name], 40)}" for name in WAIT_HEADERS if name in headers]
+    parts.append(" ".join(waits) if waits else "wait_headers=none")
+    return " ".join(parts)
+
+
 def tail(identifier):
     """An identifier as its last six characters, for log lines."""
     text = str(identifier or "")
@@ -650,7 +674,8 @@ class Retry:
         try:
             job = self.api.submit(operation, name, plan_id)
         except Exception as error:
-            print(f"submit_error stage=send operation={operation} {describe_error(error)}")
+            print(f"submit_error stage=send operation={operation} {describe_error(error)} "
+                  f"{response_trace(error)}")
             status = api_status(error)
             if status in {"AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR"}:
                 raise Halt(status) from None
