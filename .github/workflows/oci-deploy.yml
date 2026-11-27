@@ -18,6 +18,8 @@ name: OCI Micro deploy
 #   mode=deactivate + plan_sha256: emergency stop of the retry timer; never cancels a job.
 #   mode=update + plan_sha256: program update on a Micro that may be ACTIVE (idle retry, run lock,
 #   records and timer kept; previous release restored or the retry stopped on failure).
+#   mode=fix-policy + plan_sha256: one use; replaces the two job statements of the policy
+#   oci-retry-micro with the planned ones. Using it again needs a new approval.
 #   mode=clear-halt + plan_sha256: releases a PERMISSION_ERROR halt only; starts and submits nothing.
 #   mode=diagnose + plan_sha256: read-only diagnosis of the scheduled retry runs (timer, service
 #   results, journal, records). Installs nothing, starts no unit, changes no setting or state.

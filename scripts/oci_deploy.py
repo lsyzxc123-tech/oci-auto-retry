@@ -32,6 +32,10 @@ update    Program update on a Micro whose retry may be ACTIVE. The retry must be
 clear-halt  Releases the halt on the Micro, only when its reason is PERMISSION_ERROR, the retry
           is idle and no Stack job is in progress. Approval, target and activation records, the
           timer and the pending record are left as they are; nothing is run or submitted.
+fix-policy  One use. In the policy oci-retry-micro, replaces the two job statements with the
+          planned ones (dry-run with plan=fix-policy). Refused unless the other ten statements
+          already equal the plan; never adds or removes a statement; the registered statements
+          are put back when the result cannot be confirmed. Using it again needs a new approval.
 diagnose  Read-only diagnosis of the scheduled retry runs on the Micro: timer, service results,
           journal, records and their permissions. No program update, no unit is started, no
           setting or state changes; the one-time key is the only thing added and removed.
@@ -1606,6 +1610,134 @@ def revoke_key(deploy, oci):
     return 0
 
 
+# ---------------------------------------------------------------------- policy fix (one use)
+
+FIX_POLICY = "fix-policy"
+
+
+def statements_digest(statements):
+    return hashlib.sha256(json.dumps(list(statements), ensure_ascii=False).encode()).hexdigest()
+
+
+def policy_fix_plan(deploy):
+    """(plan, policy), or (None, policy) with a stop or a 'nothing to do' row.
+
+    The only change this plan can describe: in the one policy named oci-retry-micro, the two
+    job statements become the planned ones. Every other statement must already equal the plan
+    character for character, and the number of statements must not change."""
+    d = deploy
+    d.section("정책 문장 교체 계획(읽기만)")
+    policies = d.read("Policy", lambda: [p for p in pages(d.identity.list_policies, d.tenancy)
+                                         if p.name == POLICY_NAME])
+    if policies is None:
+        return None, None
+    if len(policies) != 1:
+        d.stop(f"이름이 {POLICY_NAME}인 Policy가 {len(policies)}개입니다 · 1개여야 합니다")
+        return None, None
+    policy = policies[0]
+    registered = [str(item) for item in policy.statements or []]
+    planned = policy_statements(d.stack_id)
+    jobs = [item for item in planned if " manage orm-jobs " in item]
+    missing, extra = policy_diff(registered, d.stack_id)
+    d.row("현재", f"{mask(policy.id)} · {policy.lifecycle_state} · 문장 {len(registered)}개(계획 {len(planned)}개)")
+    if not missing and not extra and len(registered) == len(planned):
+        d.row("결과", "교체할 것 없음 · 등록된 정책이 이미 계획과 같음")
+        return None, policy
+    if policy.lifecycle_state != "ACTIVE" or len(registered) != len(planned) or missing != jobs \
+            or len(extra) != len(jobs):
+        d.stop("교체 조건이 아닙니다 · Job 문장 2개 외의 문장이 계획과 다르거나 문장 수가 다릅니다 · "
+               f"계획에 없는 문장 {len(extra)}개 · 등록되지 않은 계획 문장 {len(missing)}개")
+        for item in extra:
+            d.row("등록됐는데 계획에 없는 문장", masked(item))
+        return None, policy
+    for number, item in enumerate(extra, 1):
+        d.row(f"교체 전 {number}", masked(item))
+        for line in statement_difference(closest(item, jobs), item)[2]:
+            d.row(f"차이 {number}", line)
+    for number, item in enumerate(jobs, 1):
+        d.row(f"교체 후 {number}", masked(item))
+    d.row("그대로 두는 문장", f"{len(planned) - len(jobs)}개 · 계획과 글자 단위로 같음")
+    plan = {
+        "mode": FIX_POLICY,
+        "policy": {"id": policy.id, "name": POLICY_NAME, "compartment_id": d.tenancy},
+        "before": {"count": len(registered), "sha256": statements_digest(registered)},
+        "after": {"count": len(planned), "sha256": statements_digest(planned), "statements": planned},
+        "replaced": [hashlib.sha256(item.encode()).hexdigest() for item in extra],
+        "writes": ["update_policy:statements of this one policy (the planned 12, or the "
+                   "recorded 12 again when the result cannot be confirmed)"],
+        "never": ["add or remove a statement", "any other policy", "a dynamic group", "a user",
+                  "a limit or quota", "a name, description or compartment of the policy"],
+        "one_use": "after this replacement the plan has nothing to do; using the mode again "
+                   "needs a new approval",
+        "code": code_digests(),
+    }
+    return plan, policy
+
+
+def fix_policy(deploy, oci, approved=None):
+    """Dry-run when `approved` is None. Otherwise replaces the two statements once, verifies
+    all twelve, and puts the recorded statements back when that cannot be confirmed."""
+    d = deploy
+    plan, policy = policy_fix_plan(d)
+    if plan is None:
+        return (1 if d.stops else 0), None
+    digest = plan_hash(plan)
+    d.section("판정")
+    if approved is None:
+        d.row("결과", "진행 가능 · 정책 1개의 문장 2개만 교체 · 문장 수 12개 유지")
+        d.row("plan_sha256", digest)
+        return 0, digest
+    if digest != approved:
+        d.row("결과", f"거부 · 계획 해시 {digest}가 승인 해시와 다릅니다 · 아무것도 바꾸지 않음")
+        return 1, digest
+    before = [str(item) for item in policy.statements]
+    planned = plan["after"]["statements"]
+    d.row("되돌리기용 기록", f"현재 {len(before)}문장 · sha256 {plan['before']['sha256'][:16]} · "
+                        "이 실행 안에 보관(값은 출력하지 않음)")
+
+    def only_these(kwargs):
+        body = body_dict(oci, kwargs.get("body"))
+        return ((kwargs.get("path_params") or {}).get("policyId") == policy.id
+                and set(body) == {"statements"} and body["statements"] in (planned, before))
+
+    def registered():
+        return [str(item) for item in d.identity.get_policy(policy.id).data.statements or []]
+
+    def send(statements):
+        d.identity.update_policy(policy.id, oci.identity.models.UpdatePolicyDetails(
+            statements=list(statements)))
+    write_guard(oci, {"update_policy": only_these})
+    result = "미확인"
+    try:
+        d.section("교체 실행")
+        try:
+            send(planned)
+            now = registered()
+        except Exception as error:
+            # The answer may be lost after the change was applied: read, never send again.
+            d.row("교체 요청", f"응답 확인 실패 · {error_detail(error)} · 등록 상태를 다시 읽음")
+            try:
+                now = registered()
+            except Exception:
+                now = None
+        if now == planned:
+            d.row("교체", f"확인 · 등록된 {len(now)}문장이 계획과 글자 단위로 같음")
+            return 0, digest
+        try:
+            current = registered() if now is None else now
+            if current == before:
+                result = "원래 문장 그대로임(교체가 적용되지 않음)"
+            else:
+                send(before)
+                result = "원래 문장으로 복구 확인" if registered() == before else "복구 확인 실패"
+        except Exception as error:
+            result = f"복구 확인 실패 · {error_detail(error)}"
+        d.stop(f"정책 교체를 확인하지 못했습니다 · {result}")
+        return 1, digest
+    finally:
+        write_guard(oci, {})
+
+
 # ---------------------------------------------------------------------- Step B
 
 def write_guard(oci, allowed):
@@ -2935,11 +3067,11 @@ def main(argv=None, env=None):
     now = core.utcnow()
     header = f"## AMD Micro 배포 · {mode} · {core.time_pair(now)}\n"
     if mode not in ("dry-run", "apply", "resume", *PLAN_KINDS, "inspect",
-                    "console-cleanup", "revoke-key"):
+                    "console-cleanup", "revoke-key", FIX_POLICY):
         print(header + f"- 거부 · 알 수 없는 모드 {mode}")
         return 2
     approved = request.get("plan_sha256", "")
-    if mode in ("apply", *EXISTING_MODES) and not re.fullmatch(r"[0-9a-f]{64}", approved):
+    if mode in ("apply", *EXISTING_MODES, FIX_POLICY) and not re.fullmatch(r"[0-9a-f]{64}", approved):
         print(header + f"- 거부 · {mode}에는 승인한 plan_sha256이 필요합니다")
         return 2
     if "telegram_code" in request:
@@ -2980,6 +3112,29 @@ def main(argv=None, env=None):
             deploy.billing()
             code = 1 if code or deploy.stops else 0
             lines = ["- 모드 · 읽기 전용 점검(쓰기 요청은 보내기 전에 차단)"] + deploy.lines
+        elif mode == FIX_POLICY or (mode == "dry-run" and request.get("plan") == FIX_POLICY):
+            real = mode == FIX_POLICY
+            if real:
+                write_guard(oci, {})
+            else:
+                install_guard(oci)
+                if not guard_active(oci):
+                    raise ReadOnlyViolation("guard not active")
+            config, signer = core.auth_config(oci, env)
+            deploy = Deploy(oci, config, signer, env, now)
+            code, _ = fix_policy(deploy, oci, approved if real else None)
+            if real:
+                missing, extra = [], []
+                after = deploy.read("교체 후 조회", lambda: [
+                    p for p in pages(deploy.identity.list_policies, deploy.tenancy)
+                    if p.name == POLICY_NAME])
+                if after:
+                    missing, extra = policy_diff(after[0].statements, deploy.stack_id)
+                    deploy.row("교체 후 조회", f"문장 {len(after[0].statements)}개 · 계획과 "
+                                           f"{'같음' if not missing and not extra else '다름'}")
+            lines = ["- 모드 · " + ("정책 문장 교체(이 정책의 statements 갱신 1종만 허용)" if real
+                                  else "읽기 전용(생성·변경·삭제 요청은 보내기 전에 차단)")] + deploy.lines
+            code = 1 if code or deploy.stops else 0
         elif mode == "revoke-key":
             write_guard(oci, {})
             config, signer = core.auth_config(oci, env)
