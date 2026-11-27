@@ -482,6 +482,18 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - 문서 확인: CreateJob에는 `ORM_JOB_MANAGE`와 `ORM_STACK_USE`가 필요. 두 변수는 `orm-jobs`용으로만 문서화돼 있고, 어느 API에서 채워지는지는 문서에 없습니다. 공식 예시는 `target.job.operation`만 `any { }`로 쓴 형태 하나뿐입니다. 정책 변경은 "typically within 10 seconds"에 반영됩니다. Instance Principal의 Job 생성 가능 여부는 문서에 없습니다.
 - IAM, HALT, 코드는 바꾸지 않았습니다.
 
+### (나)안 준비: Job 권한 문장을 조건 하나로(2026-11-27 18:36–18:46 KST, 실행 없음)
+
+- 읽기 전용 확인(run 45975030746): 테넌시의 Resource Manager Stack은 `ai-media-group` 1개, 대상 외 0개.
+- 계획 정책을 12문장에서 11문장으로 바꿨습니다. Stack 조건이 든 Job 문장 2개를 빼고
+  `manage orm-jobs in tenancy where any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}` 1개를 넣습니다.
+- Stack 한정은 프로그램이 맡습니다. `tests/test_submit_request.py`의 `OnlyPlanAndApplyOnTheConfiguredStackTests`가
+  PLAN·APPLY 외 Job(DESTROY 등)과 다른 Stack 대상 요청이 전송 전에 멈추는 것을 고정합니다.
+- 테스트 633 통과, 2 건너뜀.
+- Dry-run(읽기만): fix-policy `69ea1921…fd712b`(run 45976083716, 문장 12개 → 11개, 그대로 두는 10문장 일치),
+  clear-halt `9bc37b2c…79e514`(run 45976340048). 둘 다 승인 대기이며 실행하지 않았습니다.
+- 정책이 교체되기 전에는 등록 정책(12문장)이 계획(11문장)과 달라 verify·update·activate·approve 계획은 정책 불일치로 멈춥니다.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
