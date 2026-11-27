@@ -1,3 +1,3 @@
 mode=dry-run
-plan=fix-policy
-approved=2026-11-27 KST read-only dry-run for the one-use policy fix (nothing is changed)
+plan=clear-halt
+approved=2026-11-27 KST read-only dry-run for the clear-halt plan hash after the fix-policy mode was added
