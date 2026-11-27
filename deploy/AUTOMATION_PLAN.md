@@ -548,6 +548,14 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - diagnose Dry-run `2169ff25…a577eb`(run 46037142205): 승인 대기. 첫 429 뒤 1회 실행 예정.
 - 02:20 실행: PLAN 02:20:15 SUCCEEDED, 02:25 조사 시점까지 APPLY 없음(run 46041559468). 사유 미확인, 진단 승인 요청.
 
+### Apply 429 진단과 수정 준비(2026-11-28 02:36–02:55 KST, 서버 미반영)
+
+- diagnose `2169ff25…`(run 46043882554): 02:00 실행 `plan_validated creates=1` → `apply_submitted plan_id_match=yes` → CAPACITY_UNAVAILABLE. 02:20 실행 `plan_validated creates=1` 뒤 `submit_error stage=send operation=APPLY status=429 code=TooManyRequests … wait_headers=none`, 대기 요청 APPLY. 02:40 실행 JOB_IN_PROGRESS(대기). 키 회수 5항목 확인.
+- 현재(02:44): ACTIVE, HALT 없음, 대기 요청 APPLY(02:20:47 생성, Job ID 없음), 실행 51회, Apply 시도 7회. OCI에 그 이름의 Job 없음, 진행 중 0건, A1 없음, 비용 0.00.
+- 현재 릴리스의 규칙으로는 이 대기 요청이 2026-11-29 02:20:47 KST까지 유지되고 그 뒤 UNKNOWN_ERROR로 HALT.
+- 수정 준비: 429로 거절된 Apply를 조건(인스턴스 0, 진행 중 0, 그 Plan이 이 프로그램의 성공한 Plan이고 Stack의 최신 Job이며 2시간 이내)에서만 같은 이름·토큰으로 재전송, 아니면 해제. 테스트 665 통과, 2 건너뜀. 릴리스 `b9bd10277d24`.
+- Dry-run: deactivate `32799f39…109b66`(run 46045116153), update `4bdc4203…4b1746`(run 46045285437). 승인 대기. 지금 걸린 대기 요청은 표시가 없어 새 릴리스로도 풀리지 않음(처리 방법은 선택지로 보고).
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
