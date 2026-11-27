@@ -1,3 +1,2 @@
-mode=diagnose
-plan_sha256=25301dc162bd1398b32be60651af753948295bcc1b23d0252473bf00b8f3b553
-approved=2026-11-27 KST read-only diagnosis of the scheduled runs since 19:20 KST, one run
+mode=inspect
+approved=2026-11-27 KST scheduled read-only cost re-check after 24 hours (211640)
