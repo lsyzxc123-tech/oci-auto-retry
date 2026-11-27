@@ -1,3 +1,3 @@
-mode=dry-run
-plan=diagnose
-approved=2026-11-27 KST read-only dry-run of the diagnose plan right before the approved run
+mode=diagnose
+plan_sha256=25301dc162bd1398b32be60651af753948295bcc1b23d0252473bf00b8f3b553
+approved=2026-11-27 KST read-only diagnosis of the scheduled runs since 19:20 KST, one run
