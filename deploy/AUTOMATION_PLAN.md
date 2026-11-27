@@ -470,6 +470,18 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - 18:00 예약 실행 뒤 조사(18:10, run 45971328571): Micro가 제출한 Job **0건**, Stack Job 4건 그대로, 진행 중 0건, A1 없음, 비용 0.00 SGD.
   - 17:40 실행에서 대기 요청이 풀리고 18:00 실행에서 Plan을 제출할 것으로 예상했으나 OCI에 Job이 없습니다. 서버 안의 결과는 **미확인**입니다.
 
+### 두 번째 PERMISSION_ERROR 진단(2026-11-27 18:21–18:25 KST, run 45973073342)
+
+사용자 확인: 18:00 실행 직후 Telegram으로 `PERMISSION_ERROR … HALT` 알림을 다시 수신.
+
+- `diagnose`(해시 `08915b39…`): **완료**, 21/21항목, 키 정리 5개 항목 확인, 서버 코드가 저장소와 같음.
+- 17:41 실행: `result=JOB_IN_PROGRESS pending=-`(14:01의 대기 기록이 30분 규칙으로 풀림).
+- 18:01 실행: `submit_error stage=send operation=PLAN type=ServiceError status=404 code=NotAuthorizedOrNotFound at=base_client.py:1443` → `result=PERMISSION_ERROR`. 14:01과 같은 호출, 같은 상태 코드입니다.
+- 18:20 실행: `STOPPED`. 현재 HALT `PERMISSION_ERROR`(18:01:21), 대기 기록 PLAN(Job ID 없음), 누적 실행 33회, Apply 시도 0회, OCI에 Micro 제출 Job 0건.
+- 정책은 17:08부터 계획(12문장, 중첩 없음, OCID 일치)과 같았으므로 **중첩 조건과 OCID 오타는 원인이 아닙니다.**
+- 문서 확인: CreateJob에는 `ORM_JOB_MANAGE`와 `ORM_STACK_USE`가 필요. 두 변수는 `orm-jobs`용으로만 문서화돼 있고, 어느 API에서 채워지는지는 문서에 없습니다. 공식 예시는 `target.job.operation`만 `any { }`로 쓴 형태 하나뿐입니다. 정책 변경은 "typically within 10 seconds"에 반영됩니다. Instance Principal의 Job 생성 가능 여부는 문서에 없습니다.
+- IAM, HALT, 코드는 바꾸지 않았습니다.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.

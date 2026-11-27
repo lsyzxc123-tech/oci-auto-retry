@@ -1,3 +1,3 @@
-mode=diagnose
-plan_sha256=08915b390eb6c6ea498b64b133e1c3d926e4592c49f7f63e81e6c436100baf9d
-approved=2026-11-27 KST read-only diagnosis after the second PERMISSION_ERROR halt, one run
+mode=dry-run
+plan=diagnose
+approved=2026-11-27 KST read-only dry-run (resets the request file after the diagnosis)
