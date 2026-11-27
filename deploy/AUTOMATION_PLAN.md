@@ -523,6 +523,15 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - 개선 묶음(서버 미반영): (가) 429로 거절된 Plan 요청을 이후 실행이 같은 이름·토큰으로 다시 보냄, 연속 시 30·50·110분 쉼, 3회째 알림. (나) `plan_validated`/`apply_submitted` 로그. (다) 생존 알림에 이틀치 요약. (라) check의 Stack 수 경고.
 - 테스트 652 통과, 2 건너뜀. update Dry-run 해시 `c9e6334d…8a84c3`(run 46005180816, 릴리스 014a3af815af). 승인 대기.
 
+### 개선 묶음 확정과 반영 준비(2026-11-27 22:20–22:35 KST, 실행 없음)
+
+- (가) 설계 승인. 묶음에 추가: 제출 오류 로그에 OCI 요청 번호와 대기 시간 헤더, 하루 요약에 연속 429 최대 횟수.
+- 테스트 655 통과, 2 건너뜀. 새 릴리스 `5ed25d9c6e1e`.
+- Dry-run: deactivate `e8eab85d…a1a0c0`(run 46007865251), update `69a831a9…7eaa77`(run 46008063160). 둘 다 "진행 가능", 승인 대기.
+- 반영은 끄고 진행: deactivate → update → 점검·코드 지문 확인 → activate Dry-run 해시 보고 후 대기.
+- 켠 채 update의 남은 경로: 설치가 끝난 뒤 점검·복구 전에 연결이 끊기면 점검 전 릴리스가 다음 예약 실행에 쓰임(`test_lost_connection_after_installation_is_reported_as_unconfirmed`가 "보고됨"만 고정).
+- 22:20 실행: Micro의 세 번째 시도, Apply 22:21:02 CAPACITY_UNAVAILABLE(update Dry-run 출력).
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
