@@ -1,3 +1,3 @@
-mode=deactivate
-plan_sha256=e8eab85dbf9e57589ebe39e0282d1965411e5f1f60128eb996d8202899a1a0c0
-approved=2026-11-28 KST deactivation before the program update, one run
+mode=update
+plan_sha256=69a831a980e98a42c0517993c59084342b3ddd1a690224c7e4861dc2d17eaa77
+approved=2026-11-28 KST program update while disabled (improvement bundle), one run
