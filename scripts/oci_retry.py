@@ -679,6 +679,10 @@ class Retry:
             status = api_status(error)
             if status in {"AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR"}:
                 raise Halt(status) from None
+            # What kind of answer left this request unclear, for the operator and the
+            # one-use release: the HTTP status, or the exception type when there is none.
+            http = getattr(error, "status", None)
+            pending["error"] = str(http) if isinstance(http, int) else type(error).__name__[:40]
             if getattr(error, "status", None) == 429:
                 self.state["submit_429"] = self.state.get("submit_429", 0) + 1
                 pending["throttled"] = (resend or {}).get("throttled", 0) + 1

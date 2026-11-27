@@ -287,6 +287,12 @@ sudo oci-retryctl status                          # 상태 요약
   - 시간 초과와 5xx는 위 규칙 그대로입니다(Plan은 30분 뒤 해제, Apply는 다시 보내지도 풀지도 않고 24시간 뒤 HALT).
   - journal에는 `submit_error stage=… type=… status=… code=… at=파일:줄`과, 전송 단계라면 OCI 요청 번호(`request_id=`)와 대기 시간 헤더(`retry-after=` 등, 없으면 `wait_headers=none`)만 남깁니다. 오류 메시지, 인증 헤더, OCID는 남기지 않습니다.
   - Plan 검증을 통과하면 `plan_validated creates=1 plan=…끝6자`, Apply를 제출하면 `apply_submitted plan=…끝6자 plan_id_match=yes`를 남깁니다.
+- **대기 요청의 오류 종류**: 전송 단계에서 불확실해진 요청은 대기 기록에 오류 종류(`429`, `503`, `TimeoutError` 등)를 남기고 `status`에 함께 보여 줍니다.
+- **조용한 멈춤 알림**: ACTIVE인데 Plan 요청이 3시간 넘게 나가지 않으면 Telegram으로 한 번 알립니다(`STALLED`, 대기 요청 종류·생성 시각·오류 종류 포함). 같은 멈춤에는 다시 보내지 않고, Plan 요청이 다시 나가면 초기화합니다.
+- **대기 요청 해제(release-pending, 승인 1회당 1회)**: `mode=dry-run` + `plan=release-pending`으로 해시를 받고, `mode=release-pending` + `plan_sha256`으로 실행합니다.
+  - OCI가 받지 않은 Apply 요청의 대기 기록 1건만 지웁니다. 서버가 DISABLED이고, 대기 요청이 Job ID 없는 APPLY이며, OCI에 그 이름의 Job 0건·진행 중 Job 0건·A1 인스턴스 0개일 때만 진행합니다. 하나라도 아니면 아무것도 바꾸지 않습니다.
+  - HALT, 승인·대상·활성화 기록, 누적 횟수, 타이머는 건드리지 않고, 해제 뒤 그대로인지 다시 읽어 확인합니다. 지운 내용(종류, 생성 시각, Plan 끝 6자, 오류 종류)은 상태 파일의 `pending_released`에 남깁니다.
+  - Plan 요청, Job ID가 있는 요청, HALT는 이 모드로 풀 수 없습니다. 해제 뒤에는 풀 대상이 없어 스스로 멈추며, **다시 쓰려면 새 승인이 필요합니다.**
 - **알림과 하루 요약**: 용량 부족(`CAPACITY_UNAVAILABLE`)은 재시도 대상이라 알림을 보내지 않습니다. 서버 확보(`SUCCESS`)와 HALT는 즉시 알립니다. 매일 생존 알림에 최근 이틀(KST)의 요약이 붙습니다: 실행 수, Plan·Apply 제출 수, 용량 부족·429 횟수(연속 최대 횟수 포함), 마지막 결과.
 - **Stack 수 경고**: `oci-retryctl check`는 대상 구획과 루트 구획의 Stack을 세어 2개 이상이면 경고합니다(실패로 치지 않음). Job 권한 문장이 Stack을 한정하지 않기 때문입니다.
 - **Job 권한 문장**: `manage orm-jobs … where any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}` 한 문장입니다. Resource Manager 보안 문서의 예시와 같은 형태입니다.

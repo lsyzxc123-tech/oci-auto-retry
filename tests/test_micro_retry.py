@@ -733,6 +733,80 @@ class ThrottledApplyTests(MicroCase):
         self.assertEqual(self.state()["pending"]["operation"], "APPLY")
 
 
+class QuietStandstillTests(MicroCase):
+    """ACTIVE, every run ends normally, and yet no Plan request goes out for hours."""
+
+    def setUp(self):
+        super().setUp()
+        self.api = RecordingOCI()
+
+    def stalled(self):
+        return [text for text in self.sent if "STALLED" in text]
+
+    def test_one_message_after_three_hours_without_a_plan_request_and_none_after(self):
+        self.api.refuse_by = {"APPLY": [base.FakeServiceError(503, "ServiceUnavailable")]}
+        self.go()                                    # Plan sent, Apply unclear: waits from here
+        for _ in range(9):
+            self.go(after=20)                        # up to 3h00m
+        self.assertEqual(self.stalled(), [])
+        self.go(after=20)                            # 3h20m
+        message, = self.stalled()
+        self.assertIn("Plan 제출이 3시간 넘게 없습니다", message)
+        self.assertIn("대기 요청 APPLY (2026-11-26T06:00 UTC) · 오류 503", message)
+        for _ in range(6):
+            self.go(after=20)
+        self.assertEqual(len(self.stalled()), 1)     # the same standstill is not repeated
+        self.assertNotIn("halt", self.state())
+
+    def test_plan_request_going_out_again_resets_it(self):
+        self.api.refuse_by = {"APPLY": [base.FakeServiceError(503, "ServiceUnavailable")]}
+        self.go()
+        for _ in range(10):
+            self.go(after=20)
+        self.assertIn("stall_alerted", self.state())
+        state = self.state()
+        state.pop("pending")
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.go(after=20)
+        state = self.state()
+        self.assertNotIn("stall_alerted", state)
+        self.assertEqual(state["last_plan_at"], self.clock.isoformat())
+        self.assertEqual(len(self.stalled()), 1)
+
+    def test_steady_capacity_retries_never_count_as_a_standstill(self):
+        for _ in range(15):
+            self.go(after=20)
+        self.assertEqual(self.sent, [])
+
+    def test_time_is_counted_from_the_activation_when_no_plan_was_ever_sent(self):
+        self.api.errors["jobs"] = TimeoutError("x")   # every run fails before any request
+        for _ in range(5):
+            self.go(after=20)                         # activation was one hour before NOW
+        self.assertEqual(self.stalled(), [])
+        for _ in range(3):
+            self.go(after=20)
+        self.assertEqual(len(self.stalled()), 1)
+        self.assertIn("대기 요청 없음", self.stalled()[0])
+
+    def test_pending_record_names_the_kind_of_error_for_plan_and_apply(self):
+        for operation in ("PLAN", "APPLY"):
+            for error, kind in ((throttle(), "429"),
+                                (base.FakeServiceError(503, "ServiceUnavailable"), "503"),
+                                (TimeoutError("secret"), "TimeoutError")):
+                with self.subTest(operation=operation, kind=kind):
+                    (self.state_dir / "state.json").write_text('{"version": 1}')
+                    self.api = RecordingOCI()
+                    self.api.refuse_by = {operation: [error]}
+                    self.clock = NOW
+                    self.go()
+                    pending = self.state()["pending"]
+                    self.assertEqual((pending["operation"], pending["error"]), (operation, kind))
+        with patch.object(micro, "timer_state", return_value="active"):
+            self.go("status")
+        self.assertIn("대기 요청 · APPLY (2026-11-26T06:00 UTC) · 오류 TimeoutError",
+                      self.output.getvalue())
+
+
 class RunLogAndSummaryTests(MicroCase):
     def setUp(self):
         super().setUp()

@@ -40,6 +40,8 @@ COOLDOWN_MINUTES = (20, 40, 80, 120)
 # After consecutive 429 answers to a Plan or Apply request: the first is retried at the next scheduled
 # run, later ones skip one, two, then five runs (the timer fires every 20 minutes).
 SUBMIT_COOLDOWN_MINUTES = (0, 30, 50, 110)
+STALL_AFTER = timedelta(hours=3)
+RELEASED_KEPT = 20
 BACKOFF_DELAYS = (5, 20)
 STALE_MINUTES = 70
 CONFIG_LIMIT = 256 * 1024
@@ -60,6 +62,7 @@ REASONS = dict(core.REASONS, **{
     "STATE_UNWRITABLE": "상태 파일을 저장하지 못했습니다. 사전 기록된 요청만 다음 실행에서 조회합니다.",
     "RATE_LIMITED": "OCI API 요청 한도(429)로 이번 실행을 중단하고 대기 시간을 늘렸습니다.",
     "COOLDOWN": "429 이후 대기 시간이라 OCI를 호출하지 않습니다.",
+    "STALLED": "ACTIVE인데 Plan 제출이 오래 없습니다.",
     "SUBMIT_THROTTLED": "Job 요청이 429로 거절되어 이후 예약 실행에서 같은 요청을 다시 보냅니다.",
     "AUTH_UNAVAILABLE": "Instance Principal 인증서를 받지 못했습니다(메타데이터·네트워크).",
     "TRANSIENT_ERROR": "일시적인 OCI 조회 오류입니다. 제출된 요청이 없어 다음 실행에서 다시 확인합니다.",
@@ -441,6 +444,34 @@ def tally(state, now, before, result):
     state["daily"] = {key: daily[key] for key in sorted(daily)[-DAILY_KEPT:]}
 
 
+def pending_text(pending):
+    if not pending:
+        return "없음"
+    return (f"{pending.get('operation')} ({str(pending.get('time', ''))[:16]} UTC)"
+            + (f" · 오류 {pending['error']}" if pending.get("error") else ""))
+
+
+def stall(state, now, since, before):
+    """A quiet standstill: the retry is ACTIVE and ends its runs normally, yet no Plan request
+    has gone out for hours. Returns the one message for it, or None. The same standstill is
+    reported once; a Plan request going out again resets it."""
+    if state.get("plans", 0) > before["plans"]:
+        state["last_plan_at"] = now.isoformat()
+        state.pop("stall_alerted", None)
+        return None
+    moments = [moment for moment in (parse_time(state.get("last_plan_at")), since) if moment]
+    if not moments:
+        return None
+    last = max(moments)
+    if now - last <= STALL_AFTER or state.get("stall_alerted"):
+        return None
+    state["stall_alerted"] = now.isoformat()
+    hours = int((now - last).total_seconds() // 3600)
+    return (f"STALLED · ACTIVE인데 Plan 제출이 {hours}시간 넘게 없습니다 · 기준 "
+            f"{core.time_pair(last)} · 대기 요청 {pending_text(state.get('pending'))} · "
+            "확인: sudo oci-retryctl status")
+
+
 def summary_lines(state):
     daily = state.get("daily") if isinstance(state.get("daily"), dict) else {}
     return [f"요약 {day}(KST) · 실행 {row.get('runs', 0)}회 · Plan 제출 {row.get('plans', 0)} · "
@@ -576,6 +607,7 @@ def locked_run(env, paths, now, started, clock):
     result, terminal, kind = execute(env, store, target, approval, since, started)
     finished = core.utcnow()
     tally(state, now, before, result)
+    stalled = stall(state, now, since, before)
 
     if kind != "auth":
         state.pop("auth_unavailable", None)
@@ -614,6 +646,8 @@ def locked_run(env, paths, now, started, clock):
                   "확인: sudo oci-retryctl status", state)
     elif kind == "rate" and state["rate_limit"]["strikes"] == STREAK_ALERT:
         send(env, "RATE_LIMITED · 429가 연속되어 대기 시간을 늘렸습니다", state)
+    elif stalled:
+        send(env, stalled, state)
     elif throttles == STREAK_ALERT:
         send(env, f"SUBMIT_THROTTLED · Job 요청 429가 {throttles}회 연속 · 재시도 간격을 늘렸습니다",
              state)
@@ -704,8 +738,7 @@ def status_lines(env, paths, now):
                      + (f" · {core.time_pair(finished)}" if finished else ""))
         lines.append(f"누적 실행 {state.get('runs', 0)}회 · Apply 시도 {state.get('attempts', 0)}회")
         pending = state.get("pending")
-        lines.append("대기 요청 · " + (f"{pending.get('operation')} ({pending.get('time', '')[:16]} UTC)"
-                                    if pending else "없음"))
+        lines.append("대기 요청 · " + pending_text(pending))
         lines.extend(summary_lines(state))
         if state.get("server"):
             server = state["server"]
@@ -1268,6 +1301,51 @@ def command_clear_halt(env, paths, args):
     return 0
 
 
+def command_release_pending(env, paths, args):
+    """One-use operator release of an Apply request that OCI never accepted. The caller has
+    checked OCI (no job of that name, none in progress, no A1 instance) and passes the name it
+    checked; here the server is confirmed to be DISABLED and the record to be exactly that
+    unseen Apply request. Only the pending record goes. Halt, approvals, target, activation
+    and counters are not touched."""
+    name = args[args.index("--name") + 1] if "--name" in args[:-1] else None
+    if "--yes" not in args or not name:
+        print("release-pending --yes --name <대기 요청의 Job 이름>")
+        return 2
+    now = core.utcnow()
+    kind, _record = activation_record(paths, now)
+    if kind != "DISABLED":
+        print(f"거부 · 활성화 상태 {kind} · DISABLED일 때만 해제합니다")
+        return 1
+    try:
+        with Lock(paths.state):
+            store = LocalState(paths.state, cleanup=True)
+            pending = store.data.get("pending")
+            if not isinstance(pending, dict):
+                print("거부 · 대기 요청 없음")
+                return 1
+            if (pending.get("operation") != "APPLY" or pending.get("id")
+                    or pending.get("external") or pending.get("name") != name):
+                print("거부 · Job ID가 없는 APPLY 대기 요청이 아니거나 이름이 다릅니다")
+                return 1
+            released = {"operation": "APPLY", "time": pending.get("time"),
+                        "plan": core.tail(pending.get("plan_id")),
+                        "error": pending.get("error"), "released_at": now.isoformat()}
+            history = store.data.get("pending_released")
+            history = history if isinstance(history, list) else []
+            store.data["pending_released"] = history[-(RELEASED_KEPT - 1):] + [released]
+            store.data.pop("pending")
+            store.save()
+    except Busy:
+        print("실행 중입니다. 끝난 뒤 다시 시도하세요.")
+        return 1
+    except StateError as error:
+        print(error.code)
+        return 1
+    print(f"대기 요청 APPLY 해제 · 생성 {str(released['time'])[:19]} UTC · Plan {released['plan']}"
+          + (f" · 오류 {released['error']}" if released["error"] else ""))
+    return 0
+
+
 def command_probe_stack(env, paths, args):
     """Read-only IAM scope probe: a GET on a different Stack must be refused."""
     if len(args) != 1 or not args[0].startswith("ocid1.ormstack."):
@@ -1319,11 +1397,13 @@ def main(argv=None, env=None):
             return command_approve(env, paths, argv[1:])
         if command == "clear-halt":
             return command_clear_halt(env, paths, argv[1:])
+        if command == "release-pending":
+            return command_release_pending(env, paths, argv[1:])
         if command == "probe-stack":
             return command_probe_stack(env, paths, argv[1:])
         if command not in COMMANDS:
             print("usage: micro_retry.py "
-                  + " | ".join([*COMMANDS, "approve", "clear-halt", "probe-stack"]))
+                  + " | ".join([*COMMANDS, "approve", "clear-halt", "release-pending", "probe-stack"]))
             return 2
         return globals()[COMMANDS[command]](env, paths)
     except Exception as error:

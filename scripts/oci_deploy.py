@@ -32,6 +32,10 @@ update    Program update on a Micro whose retry may be ACTIVE. The retry must be
 clear-halt  Releases the halt on the Micro, only when its reason is PERMISSION_ERROR, the retry
           is idle and no Stack job is in progress. Approval, target and activation records, the
           timer and the pending record are left as they are; nothing is run or submitted.
+release-pending  One use per approval. Removes the pending record of an Apply request that
+          OCI never accepted, and nothing else. Only on a DISABLED Micro, only when the record
+          is an APPLY without a job id, and only after OCI itself shows no job of that name,
+          no job in progress and no A1 instance (dry-run with plan=release-pending).
 fix-policy  One use per approval. In the policy oci-retry-micro, replaces the `manage orm-jobs`
           statements with the planned one(s) (dry-run with plan=fix-policy). Refused unless
           every other statement already equals the plan; the registered statements are put
@@ -135,12 +139,14 @@ VERIFY_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 300, 300],
 #   deactivate     emergency stop: needs only the Micro itself, no check, Telegram or approval
 #   diagnose       reads how the scheduled retry runs went; installs and changes nothing
 #   clear-halt     releases a PERMISSION_ERROR halt only; records and pending are kept
+#   release-pending  one use: on a DISABLED Micro, removes one Apply request OCI never accepted
 #   update         verify for a Micro that may be ACTIVE: idle retry, run lock, records kept,
 #                  previous release restored (or the retry stopped) when it cannot be confirmed
 CHECK_ONLY_MODES = ("verify", "telegram-test", "activate", "approve", "update")
 # Plans that need only the Micro itself: their pre-check reads nothing else, so cost, jobs in
 # progress or the Stack's state can neither block them nor be touched by them.
-MICRO_ONLY_MODES = ("deactivate", "diagnose", "clear-halt")
+RELEASE_PENDING = "release-pending"
+MICRO_ONLY_MODES = ("deactivate", "diagnose", "clear-halt", RELEASE_PENDING)
 # The only halt this tool releases: OCI refused a request for lack of permission, and the
 # policy has since been corrected by hand. Any other halt needs a person to look at it.
 CLEARABLE_HALT = "PERMISSION_ERROR"
@@ -957,6 +963,43 @@ class Deploy:
                                  "installed_first": False},
                 "code": code_digests(),
             }
+        if self.plan_kind == RELEASE_PENDING:
+            micro = f.get("existing_micro") or []
+            if len(micro) != 1:
+                raise Stop("release-pending 계획은 기존 Micro가 있어야 합니다")
+            return {
+                "mode": RELEASE_PENDING,
+                "instance": {"id": micro[0].id, "display_name": MICRO_NAME, "shape": MICRO_SHAPE,
+                             "availability_domain": f["ad"], "freeform_tags": TAGS},
+                "access": {"metadata_key": KEY_METADATA, "public_key": ONE_TIME_KEY,
+                           "remove_stale_comments": STALE_KEY_PREFIX},
+                "console": dict(VERIFY_CONSOLE),
+                "steps": ["host_keys", "ssh", "keysync_check(read-only)", "state_before",
+                          "activation_state_is_DISABLED", "retry_idle",
+                          "pending_is_APPLY_without_job_id", "oci:no_job_of_that_name",
+                          "oci:no_stack_job_in_progress", "oci:no_a1_instance",
+                          "release_pending", "only_the_pending_record_changed", "revoke_key"],
+                "writes": ["update_instance:oci-retry-ssh-keys", "console capture+delete",
+                           "server:oci-retryctl release-pending --yes --name <checked name>",
+                           "server:removal of this run's one-time key"],
+                "release_pending": {"activation_state_must_be": "DISABLED",
+                                    "pending_must_be": "APPLY without a job id, not external",
+                                    "oci_jobs_named_like_it_must_be": 0,
+                                    "stack_jobs_in_progress_must_be": 0,
+                                    "a1_instances_must_be": 0,
+                                    "kept": list(KEPT_RECORDS) + ["halt", "counters",
+                                                                  "activation state", "timer",
+                                                                  "release"],
+                                    "recorded": "operation, creation time, last 6 of the Plan id",
+                                    "one_use": True},
+                "never": ["release a halt", "release a Plan or an accepted request",
+                          "start a run", "submit a Plan or an Apply",
+                          "install or update the program", "enable the timer", "change IAM",
+                          "reboot"],
+                "one_time_key": {"ttl_s": KEY_TTL_S, "server_expiry": KEYSYNC_PATH,
+                                 "installed_first": False},
+                "code": code_digests(),
+            }
         if self.plan_kind == "diagnose":
             micro = f.get("existing_micro") or []
             if len(micro) != 1:
@@ -1206,6 +1249,10 @@ class Deploy:
             self.row("모드", f"clear-halt · 기존 Micro {mask(requests['instance']['id'])} · HALT 사유가 "
                            f"{CLEARABLE_HALT}일 때만 해제 · 재시도가 쉬는 중이고 진행 중 Job이 0건일 때만 · "
                            "승인·대상·활성화 기록과 대기 요청 보존 · 실행·제출 없음")
+        elif requests["mode"] == RELEASE_PENDING:
+            self.row("모드", f"release-pending · 기존 Micro {mask(requests['instance']['id'])} · 1회용 · "
+                           "DISABLED일 때만 · Job ID 없는 APPLY 대기 요청만 · OCI에 그 이름의 Job 0건·"
+                           "진행 중 0건·A1 0개일 때만 · 대기 요청 외에는 아무것도 바꾸지 않음 · 실행·제출 없음")
         elif requests["mode"] == "diagnose":
             self.row("모드", f"diagnose · 기존 Micro {mask(requests['instance']['id'])} · 예약 실행의 "
                            f"읽기 전용 진단 {len(requests['diagnostics'])}항목 · 프로그램 갱신·unit 시작·"
@@ -2743,6 +2790,85 @@ class Deployment:
         self.log("HALT 해제", f"완료 · {CLEARABLE_HALT} 해제 · 대기 요청과 기록 그대로 · 이 실행이 시작한 "
                             "재시도·Plan·Apply 없음 · 다음 동작은 예약 실행이 결정")
 
+    # -------------------------------------------------------------- pending release
+
+    def server_state(self, remote):
+        code, out = remote.run("sudo -n cat /var/lib/oci-retry/state.json", timeout=30)
+        try:
+            state = json.loads((out or b"").decode("utf-8", errors="replace")) if code == 0 else None
+        except ValueError:
+            state = None
+        return state if isinstance(state, dict) else None
+
+    def release_pending(self, remote):
+        """One use. Removes the pending record of an Apply request OCI never accepted, on a
+        DISABLED Micro, after OCI itself shows that nothing of it exists. Everything else on
+        the server must read the same afterwards; it starts nothing and enables nothing."""
+        self.stage("6 해제 전 상태(바꾸지 않고 기록)")
+        before = self.update_facts(remote)
+        state = self.server_state(remote)
+        self.log("해제 전", f"활성화 상태 {before['state'] or '확인 불가'} · 타이머 {before['enabled']}/"
+                         f"{before['timer']} · 재시도 서비스 {before['service']} · HALT "
+                         f"{before['halt'] or '없음'} · 대기 요청 {before['pending']}")
+        unknown = [name for name in ("state", "enabled", "timer", "service", "release", "records",
+                                     "env") if before[name] is None]
+        if unknown or state is None or before["pending"] == "확인 불가":
+            raise Stop("해제 전 상태를 모두 읽지 못했습니다 · 아무것도 바꾸지 않음 · "
+                       + ", ".join(unknown or ["상태 파일"]))
+        if (before["state"] != "DISABLED" or before["timer"] == "active"
+                or before["enabled"] == "enabled" or before["service"] != "inactive"):
+            raise Stop("서버가 DISABLED이고 타이머와 재시도 서비스가 멈춰 있을 때만 해제합니다 · "
+                       "아무것도 바꾸지 않음")
+        pending = state.get("pending")
+        name = pending.get("name") if isinstance(pending, dict) else None
+        if (not isinstance(pending, dict) or pending.get("operation") != "APPLY"
+                or pending.get("id") or pending.get("external")
+                or not re.fullmatch(re.escape(core.MICRO_PREFIX) + r"[0-9a-f-]{36}", str(name))):
+            raise Stop("Job ID가 없는 APPLY 대기 요청이 아닙니다 · 아무것도 바꾸지 않음")
+        self.log("대기 요청", f"APPLY · 생성 {str(pending.get('time', ''))[:19]} UTC · Plan "
+                          f"{core.tail(pending.get('plan_id'))} · 오류 {pending.get('error') or '기록 없음'}")
+        self.stage("7 OCI 직접 확인(읽기 전용)")
+        jobs = list(pages(self.d.rm.list_jobs, stack_id=self.d.stack_id,
+                          sort_by="TIMECREATED", sort_order="DESC"))
+        named = [j for j in jobs if j.display_name == name]
+        active = [j for j in jobs if j.lifecycle_state in core.ACTIVE]
+        arm = [i for i in pages(self.d.compute.list_instances, self.d.tenancy)
+               if i.lifecycle_state != "TERMINATED" and i.shape == core.SHAPE]
+        self.log("OCI", f"그 이름의 Job {len(named)}건 · 진행 중 Stack Job {len(active)}건 · "
+                        f"A1 인스턴스 {len(arm)}개")
+        if named or active or arm:
+            raise Stop("OCI에 그 이름의 Job, 진행 중인 Job 또는 A1 인스턴스가 있습니다 · "
+                       "아무것도 바꾸지 않음")
+        self.stage("8 대기 요청 해제")
+        code, output = remote.run(f"sudo -n oci-retryctl release-pending --yes --name {name}",
+                                  timeout=60)
+        self.show("oci-retryctl release-pending", output or b"")
+        after = self.update_facts(remote)
+        now = self.server_state(remote)
+        changed = [key for key in ("state", "enabled", "timer", "service", "release", "venv",
+                                   "records", "env")
+                   if after[key] is None or after[key] != before[key]]
+        if after["halt"] != before["halt"]:     # no halt reads as None on both sides
+            changed.append("halt")
+        if now is None:
+            changed.append("state file")
+        else:
+            ignore = ("pending", "pending_released")
+            if {k: v for k, v in now.items() if k not in ignore} != \
+                    {k: v for k, v in state.items() if k not in ignore}:
+                changed.append("state file fields")
+            trail = now.get("pending_released") or []
+            if now.get("pending") is not None or not trail or trail[-1].get("time") != pending.get("time"):
+                changed.append("pending record")
+        self.log("해제 후", f"활성화 상태 {after['state'] or '확인 불가'} · 타이머 {after['enabled']}/"
+                         f"{after['timer']} · HALT {after['halt'] or '없음'} · 대기 요청 "
+                         f"{after['pending']} · 승인·활성화·대상 기록과 누적 횟수 "
+                         f"{'변경 없음' if not changed else '변경됨 또는 확인 불가'}")
+        if code != 0 or changed:
+            raise Stop("대기 요청 해제를 확인하지 못했습니다 · " + (", ".join(changed) or f"exit {code}"))
+        self.log("대기 요청 해제", "완료 · APPLY 대기 요청 1건 해제 · 해제 기록 남김 · 서버는 DISABLED 그대로 · "
+                              "이 실행이 시작한 재시도·Plan·Apply 없음")
+
     # -------------------------------------------------------------- read-only diagnosis
 
     def keysync_check(self, remote):
@@ -2944,6 +3070,7 @@ class Deployment:
                                          "diagnose": "예약 실행 진단(읽기 전용, 설치·변경 없음)",
                                          "update": "프로그램 갱신(ACTIVE 보존, 실패 시 복구)",
                                          "clear-halt": f"HALT 해제({CLEARABLE_HALT}일 때만)",
+                                         RELEASE_PENDING: "대기 요청 해제(1회용, DISABLED일 때만)",
                                          "telegram-test": "점검 후 Telegram 설정·시험 메시지",
                                          "activate": "점검 후 자동 재시도 활성화",
                                          "resume": "재개(기존 Micro, 신규 생성 없음)",
@@ -2978,6 +3105,11 @@ class Deployment:
                 self.stage("5 keysync 확인(읽기 전용, 설치 없음)")
                 self.keysync_check(self.remote)
                 self.clear_halt(self.remote)
+                return 1 if self.failures or self.d.stops else 0
+            if mode == RELEASE_PENDING:
+                self.stage("5 keysync 확인(읽기 전용, 설치 없음)")
+                self.keysync_check(self.remote)
+                self.release_pending(self.remote)
                 return 1 if self.failures or self.d.stops else 0
             if mode == "diagnose":
                 self.stage("5 keysync 확인(읽기 전용, 설치 없음)")

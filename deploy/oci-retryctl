@@ -62,6 +62,8 @@ sudo oci-retryctl <명령>
   stop-now               진행 중 실행 즉시 종료(사전 기록으로 다음 실행이 복구)
   clear-halt --yes [--force]
                          HALT 해제(SUCCESS는 --force 필요)
+  release-pending --yes --name <Job 이름>
+                         DISABLED일 때만: Job ID가 없는 APPLY 대기 요청 1건 해제(다른 상태는 그대로)
   heartbeat              생존 알림 즉시 1회 전송
   telegram-set           표준 입력 2줄(봇 토큰, 채팅 ID)을 env에 기록(값은 출력하지 않음)
   telegram-test          확인 코드가 든 시험 메시지 1건 전송
@@ -178,6 +180,9 @@ EOF
     ;;
   clear-halt)
     as_service clear-halt "$@"
+    ;;
+  release-pending)
+    as_service release-pending "$@"
     ;;
   probe-stack)
     as_service probe-stack "$@"
