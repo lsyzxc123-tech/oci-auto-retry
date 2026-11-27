@@ -1,3 +1,3 @@
-mode=dry-run
-plan=clear-halt
-approved=2026-11-27 KST read-only re-check of the clear-halt plan hash right before the approved run
+mode=clear-halt
+plan_sha256=ebf854fba4475e8acd68bf00352070ac9b316bd96efcafd99122239e93c9420f
+approved=2026-11-27 KST release of the PERMISSION_ERROR halt after the policy fix, one run
