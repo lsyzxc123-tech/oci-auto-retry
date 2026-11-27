@@ -630,7 +630,7 @@ class UnchangedGuardsTests(unittest.TestCase):
         self.assertIn("OnCalendar=*-*-* *:00/20:00", timer)
         statements = "\n".join(deploy.policy_statements("ocid1.ormstack.oc1..x"))
         self.assertNotRegex(statements, r"manage all-resources|INSTANCE_DELETE|to manage policies")
-        self.assertEqual(len(deploy.policy_statements("x")), 12)
+        self.assertEqual(len(deploy.policy_statements("x")), 11)
 
 
 if __name__ == "__main__":

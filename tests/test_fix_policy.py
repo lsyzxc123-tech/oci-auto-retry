@@ -20,9 +20,10 @@ import oci_probe as probe  # noqa: E402
 import oci_retry as retry  # noqa: E402
 import test_oci_deploy as dry  # noqa: E402
 
-PLANNED = deploy.policy_statements(dry.STACK)
-SHORT = dry.STACK[:27] + dry.STACK[28:]            # the OCID with one character missing
-BROKEN = [s.replace(dry.STACK, SHORT) if " manage orm-jobs " in s else s for s in PLANNED]
+from test_clear_halt import flat_form  # noqa: E402
+
+PLANNED = deploy.policy_statements(dry.STACK)       # eleven statements
+BROKEN = flat_form(dry.STACK)                       # the twelve registered before this change
 POLICY_ID = "ocid1.policy.oc1..aaaaaaaafixturepolicy"
 
 
@@ -81,32 +82,33 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(code, 0, report)
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
         self.assertEqual(report.count("교체 전 "), 2)
-        self.assertEqual(report.count("교체 후 "), 2)
+        self.assertEqual(report.count("교체 후 "), 1)
+        self.assertIn("교체 후 1 · Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy "
+                      "where any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}", report)
         self.assertIn("그대로 두는 문장 · 10개 · 계획과 글자 단위로 같음", report)
-        self.assertIn(f"OCID · 길이 계획 {len(dry.STACK)}자 / 등록 {len(dry.STACK) - 1}자", report)
-        self.assertIn("OCID 안(OCID의 28번째 글자)", report)
+        self.assertIn("문장 수 · 12개 → 11개", report)
         self.assertNotIn(dry.STACK, report)
-        self.assertNotIn(SHORT, report)
         self.assertEqual(tenancy.sent, [])
         d.identity.update_policy.assert_not_called()
 
     def test_hash_binds_the_registered_statements_and_the_code(self):
         _, _, oci = prepared()
         first = deploy.fix_policy(prepared()[0], oci)[1]
-        other = [s.replace(dry.STACK, dry.STACK[:-1]) if " manage orm-jobs " in s else s for s in PLANNED]
+        other = [s.replace(dry.STACK, dry.STACK[:-1]) for s in BROKEN]
         self.assertNotEqual(deploy.fix_policy(prepared(Tenancy(other))[0], oci)[1], first)
         with patch.object(deploy, "code_digests", return_value={"x": "y"}):
             self.assertNotEqual(deploy.fix_policy(prepared()[0], oci)[1], first)
 
-    def test_refused_unless_only_the_two_job_statements_differ(self):
+    def test_refused_unless_only_the_job_statements_differ(self):
         _, _, oci = prepared()
         cases = {
             "another statement differs": [s.replace("inspect tenancies", "manage all-resources")
                                           for s in BROKEN],
-            "a statement was removed": BROKEN[:-1],
+            "another statement was removed": BROKEN[1:],
             "a statement was added": BROKEN + ["Allow group x to manage all-resources in tenancy"],
-            "only one job statement differs": PLANNED[:8] + BROKEN[8:],
-            "old nested single statement": PLANNED[:7] + ["nested"] + PLANNED[9:],
+            "an extra statement that is not a job statement": PLANNED[:7] + PLANNED[8:] + [
+                "Allow group x to use orm-stacks in tenancy"],
+            "a kept statement is duplicated": BROKEN + [BROKEN[0]],
         }
         for name, statements in cases.items():
             d, tenancy, _ = prepared(Tenancy(statements))
@@ -130,12 +132,13 @@ class PlanTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
-    def test_replaces_the_two_statements_and_verifies_all_twelve(self):
+    def test_replaces_the_job_statements_and_verifies_all_eleven(self):
         done = run()
         self.assertEqual(done.code, 0, done.report)
         self.assertEqual(done.tenancy.statements, PLANNED)
-        self.assertEqual(done.tenancy.sent, [(POLICY_ID, PLANNED)])        # one request, 12 statements
-        self.assertIn("교체 · 확인 · 등록된 12문장이 계획과 글자 단위로 같음", done.report)
+        self.assertEqual(done.tenancy.sent, [(POLICY_ID, PLANNED)])        # one request, 11 statements
+        self.assertEqual(len(done.tenancy.statements), 11)
+        self.assertIn("교체 · 확인 · 등록된 11문장이 계획과 글자 단위로 같음", done.report)
         self.assertIn("되돌리기용 기록 · 현재 12문장", done.report)
         self.assertNotIn(dry.STACK, done.report)
         self.assertEqual(done.guard.call_args_list[-1].args[1], {})        # writes closed again
@@ -148,7 +151,7 @@ class RunTests(unittest.TestCase):
         changed = Tenancy()
         d, _, oci = prepared()
         approved = deploy.fix_policy(d, oci)[1]
-        changed.statements = [s.replace(SHORT, SHORT[:-2]) for s in BROKEN]   # edited since approval
+        changed.statements = [s.replace(dry.STACK, dry.STACK[:-2]) for s in BROKEN]   # edited since approval
         self.assertEqual(run(changed, approved).tenancy.sent, [])
 
     def test_unconfirmed_replacement_puts_the_recorded_statements_back(self):

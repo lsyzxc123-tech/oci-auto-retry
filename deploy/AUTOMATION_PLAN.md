@@ -557,8 +557,7 @@ Allow dynamic-group oci-retry-micro to read volume-family in tenancy
 Allow dynamic-group oci-retry-micro to read virtual-network-family in tenancy
 Allow dynamic-group oci-retry-micro to read orm-jobs in tenancy
 Allow dynamic-group oci-retry-micro to use orm-stacks in tenancy
-Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where all {target.stack.id = '<STACK_OCID>', target.job.operation = 'PLAN'}
-Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where all {target.stack.id = '<STACK_OCID>', target.job.operation = 'APPLY'}
+Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}
 Allow dynamic-group oci-retry-micro to manage instances in tenancy where any {request.permission = 'INSTANCE_CREATE', request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}
 Allow dynamic-group oci-retry-micro to use subnets in tenancy
 Allow dynamic-group oci-retry-micro to use vnics in tenancy

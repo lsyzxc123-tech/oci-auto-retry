@@ -25,9 +25,16 @@ from test_update_mode import LiveMicro, records  # noqa: E402
 
 KEYSYNC = (ROOT / deploy.KEYSYNC_FILE).read_text()
 PENDING = {"name": "oci-micro-9cb19560", "operation": "PLAN", "time": "2026-11-27T05:01:15+00:00"}
-OLD_NESTED = ("Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where all "
-              "{{target.stack.id = '{stack}', any {{target.job.operation = 'PLAN', "
-              "target.job.operation = 'APPLY'}}}}")
+FLAT = ("Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where all "
+        "{{target.stack.id = '{stack}', target.job.operation = '{operation}'}}")
+
+
+def flat_form(stack):
+    """The twelve statements registered on 2026-11-27 17:08 KST: one flat statement per
+    operation with the stack condition. OCI refused CreateJob under it."""
+    planned = deploy.policy_statements(stack)
+    return planned[:7] + [FLAT.format(stack=stack, operation=op) for op in ("PLAN", "APPLY")] \
+        + planned[8:]
 
 
 class HaltedMicro(LiveMicro):
@@ -281,22 +288,20 @@ class ClearHaltTests(unittest.TestCase):
 class PolicyComparisonTests(unittest.TestCase):
     STACK = "ocid1.ormstack.oc1.ap-osaka-1.aaaaaaaafixturestackid"
 
-    def test_plan_is_twelve_statements_with_two_flat_job_statements(self):
+    def test_plan_is_eleven_statements_with_the_documented_job_statement(self):
         planned = deploy.policy_statements(self.STACK)
-        self.assertEqual(len(planned), 12)
-        self.assertEqual(planned[7:9], [
-            "Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where all "
-            f"{{target.stack.id = '{self.STACK}', target.job.operation = 'PLAN'}}",
-            "Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where all "
-            f"{{target.stack.id = '{self.STACK}', target.job.operation = 'APPLY'}}"])
+        self.assertEqual(len(planned), 11)
+        self.assertEqual(planned[7],
+                         "Allow dynamic-group oci-retry-micro to manage orm-jobs in tenancy where any "
+                         "{target.job.operation = 'PLAN', target.job.operation = 'APPLY'}")
+        self.assertNotIn(self.STACK, planned[7])
 
     def test_registered_policy_is_compared_statement_by_statement(self):
         planned = deploy.policy_statements(self.STACK)
         self.assertEqual(deploy.policy_diff(planned, self.STACK), ([], []))
         self.assertEqual(deploy.policy_diff(list(reversed(planned)), self.STACK), ([], []))
-        old = planned[:7] + [OLD_NESTED.format(stack=self.STACK)] + planned[9:]
-        missing, extra = deploy.policy_diff(old, self.STACK)
-        self.assertEqual((missing, extra), (planned[7:9], [OLD_NESTED.format(stack=self.STACK)]))
+        missing, extra = deploy.policy_diff(flat_form(self.STACK), self.STACK)
+        self.assertEqual((missing, len(extra)), ([planned[7]], 2))
         typo = [s.replace("'APPLY'", "'APLLY'") for s in planned]
         missing, extra = deploy.policy_diff(typo, self.STACK)
         self.assertEqual((len(missing), len(extra)), (1, 1))
@@ -317,18 +322,17 @@ class PolicyComparisonTests(unittest.TestCase):
 
     def test_inspect_reports_what_differs_with_identifiers_masked(self):
         planned = deploy.policy_statements(dry.STACK)
-        self.assertIn("문장 12개(계획 12개) · 계획과 같음", self.inspect(planned))
-        old = planned[:7] + [OLD_NESTED.format(stack=dry.STACK)] + planned[9:]
-        report = self.inspect(old)
-        self.assertIn("문장 11개(계획 12개) · 계획과 다름", report)
-        self.assertEqual(report.count("계획에 있는데 등록되지 않은 문장"), 2)
-        self.assertIn("등록됐는데 계획에 없는 문장", report)
-        self.assertIn("any {target.job.operation = 'PLAN'", report)
+        self.assertIn("문장 11개(계획 11개) · 계획과 같음", self.inspect(planned))
+        report = self.inspect(flat_form(dry.STACK))
+        self.assertIn("문장 12개(계획 11개) · 계획과 다름", report)
+        self.assertEqual(report.count("계획에 있는데 등록되지 않은 문장"), 1)
+        self.assertEqual(report.count("등록됐는데 계획에 없는 문장"), 2)
+        self.assertNotIn(dry.STACK, report)
         duplicate = planned + [planned[0]]
-        self.assertIn("문장 13개(계획 12개) · 계획과 다름", self.inspect(duplicate))
+        self.assertIn("문장 12개(계획 11개) · 계획과 다름", self.inspect(duplicate))
 
     def test_difference_is_located_without_showing_the_ocid(self):
-        plan = deploy.policy_statements(self.STACK)[7]
+        plan = FLAT.format(stack=self.STACK, operation="PLAN")   # a statement that carries an OCID
         secret = self.STACK.split(".")[-1]
 
         def lines(registered):
@@ -362,12 +366,12 @@ class PolicyComparisonTests(unittest.TestCase):
 
     def test_inspect_gives_both_verdicts_and_separates_fact_from_estimate(self):
         planned = deploy.policy_statements(dry.STACK)
-        spaced = [s.replace("stack.id = '", "stack.id =\u00a0'") for s in planned]
+        spaced = [s.replace("operation = 'PLAN'", "operation =\u00a0'PLAN'") for s in planned]
         report = self.inspect(spaced)
         self.assertIn("계획과 다름", report)
-        self.assertIn("판정(확인된 사실) · 엄격 비교 불일치 2문장 · 의미 비교 모두 일치", report)
+        self.assertIn("판정(확인된 사실) · 엄격 비교 불일치 1문장 · 의미 비교 모두 일치", report)
         self.assertIn("판정(추정) · 공백 차이뿐이라 OCI 동작에는 영향이 없을 가능성이 높음", report)
-        self.assertEqual(report.count("U+00A0 NO-BREAK SPACE"), 4)
+        self.assertEqual(report.count("U+00A0 NO-BREAK SPACE"), 2)
         self.assertNotIn(dry.STACK, report)
         wrong = [s.replace("'APPLY'", "'APLLY'") for s in planned]
         report = self.inspect(wrong)
@@ -377,8 +381,7 @@ class PolicyComparisonTests(unittest.TestCase):
 
     def test_plans_that_need_the_policy_stop_while_it_differs(self):
         planned = deploy.policy_statements(dry.STACK)
-        old = planned[:7] + [OLD_NESTED.format(stack=dry.STACK)] + planned[9:]
-        for statements, expected in ((old, 1), (list(reversed(planned)), 0)):
+        for statements, expected in ((flat_form(dry.STACK), 1), (list(reversed(planned)), 0)):
             d, _ = installed()
             d.identity.list_policies.return_value = dry.page(NS(
                 name=deploy.POLICY_NAME, statements=statements))

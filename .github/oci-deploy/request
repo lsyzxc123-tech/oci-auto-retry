@@ -1,2 +1,3 @@
-mode=inspect
-approved=2026-11-27 KST read-only inspect: every Resource Manager stack in the tenancy (093547)
+mode=dry-run
+plan=fix-policy
+approved=2026-11-27 KST read-only dry-run of the 12-to-11 policy replacement plan

@@ -155,8 +155,7 @@ Allow dynamic-group oci-retry-micro to read virtual-network-family in compartmen
 #    않으므로 문서 권고대로 read orm-jobs를 조건 없이 따로 둡니다.
 Allow dynamic-group oci-retry-micro to read orm-jobs in compartment <STACK_COMPARTMENT>
 Allow dynamic-group oci-retry-micro to use orm-stacks in compartment <STACK_COMPARTMENT>
-Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where all {target.stack.id = '<STACK_OCID>', target.job.operation = 'PLAN'}
-Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where all {target.stack.id = '<STACK_OCID>', target.job.operation = 'APPLY'}
+Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}
 
 # D. Apply가 인스턴스 하나를 만드는 데 필요한 최소 권한(삭제·변경 없음)
 Allow dynamic-group oci-retry-micro to manage instances in compartment <TARGET_COMPARTMENT> where any {request.permission = 'INSTANCE_CREATE', request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}
@@ -283,12 +282,14 @@ sudo oci-retryctl status                          # 상태 요약
   - 이 단계에서 실패하면 요청이 나가지 않은 것이 확실하므로 대기 기록을 쓰지 않고 `SUBMIT_INVALID`로 HALT하며 Telegram으로 알립니다.
   - 전송 단계에서 생긴 오류는 종류와 관계없이 대기 기록을 유지합니다(시간 초과, 응답 유실, 409, 5xx). 같은 요청을 다시 보내지 않습니다.
   - journal에는 `submit_error stage=… type=… status=… code=… at=파일:줄`만 남깁니다. 오류 메시지는 남기지 않습니다.
-- **Job 권한 문장**: PLAN과 APPLY를 조건 하나씩의 두 문장으로 둡니다. `all { …, any { … } }`처럼 조건을 중첩한 문장은 실제 Job 생성에서 404로 거부됐고, 정책 문서에도 중첩 형태가 없습니다.
-- **정책 문장 교체(fix-policy, 1회용)**: `mode=dry-run` + `plan=fix-policy`로 해시를 받고, `mode=fix-policy` + `plan_sha256`으로 실행합니다.
-  - 정책 `oci-retry-micro`의 Job 문장 2개만 계획 문장으로 바꿉니다. 나머지 10문장이 계획과 글자 단위로 같을 때만 진행합니다.
-  - 문장 추가·삭제, 다른 정책, 동적 그룹, 사용자, 한도 변경은 쓰기 가드가 막습니다.
-  - 교체 후 12문장이 계획과 같아야 성공입니다. 확인하지 못하면 원래 문장으로 되돌립니다.
-  - 2026-11-27의 교체 1회를 위해 만든 모드입니다. 교체 뒤에는 할 일이 없어 스스로 멈추며, **다시 쓰려면 새 승인이 필요합니다.**
+- **Job 권한 문장**: `manage orm-jobs … where any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}` 한 문장입니다. Resource Manager 보안 문서의 예시와 같은 형태입니다.
+  - `target.stack.id`를 넣은 형태(중첩, 작업별 `all { }`)는 실제 Job 생성에서 모두 404로 거부됐습니다.
+  - Stack 제한은 IAM이 아니라 프로그램이 합니다. 요청을 보내기 전에 본문의 Stack, 작업 종류, Plan ID가 정해진 값과 같은지 비교하고, PLAN·APPLY 외의 작업은 만들 수 없습니다.
+- **정책 문장 교체(fix-policy, 승인 1회당 1회)**: `mode=dry-run` + `plan=fix-policy`로 해시를 받고, `mode=fix-policy` + `plan_sha256`으로 실행합니다.
+  - 정책 `oci-retry-micro`의 `manage orm-jobs` 문장만 계획 문장으로 바꿉니다. 나머지 문장이 계획과 글자 단위로 같을 때만 진행합니다.
+  - 다른 문장, 다른 정책, 동적 그룹, 사용자, 한도 변경은 쓰기 가드가 막습니다.
+  - 교체 후 전체 문장이 계획과 같아야 성공입니다. 확인하지 못하면 원래 문장으로 되돌립니다.
+  - 2026-11-27에 두 번 승인받아 쓴 모드입니다. 교체 뒤에는 할 일이 없어 스스로 멈추며, **다시 쓰려면 새 승인이 필요합니다.**
 - **HALT 해제(clear-halt)**: `mode=dry-run` + `plan=clear-halt`로 해시를 받고, `mode=clear-halt` + `plan_sha256`으로 실행합니다.
   - HALT 사유가 `PERMISSION_ERROR`일 때만 해제합니다. 다른 사유는 거부합니다.
   - 재시도 서비스가 쉬는 중이고 진행 중인 Stack Job이 0건일 때만 실행합니다.

@@ -351,6 +351,99 @@ class SubmitFlowTests(RealSdkCase):
         self.assertIn("중단 · SUBMIT_INVALID", text)
 
 
+class OnlyPlanAndApplyOnTheConfiguredStackTests(RealSdkCase):
+    """With the stack condition gone from the IAM policy, this is what binds the job requests:
+    the program can form only a PLAN or an APPLY, and only for the stack it was configured
+    with. Anything else stops before a request exists."""
+
+    OTHER = "ocid1.ormstack.oc1.ap-osaka-1.aaaaaaaaanotherstack"
+
+    def test_no_other_operation_can_be_prepared_or_sent(self):
+        for operation in ("DESTROY", "IMPORT_TF_STATE", "PLAN_ROLLBACK", "APPLY_ROLLBACK",
+                          "destroy", "plan", "", None):
+            api, wire = adapter()
+            with self.assertRaises(ValueError):
+                api.prepare(operation, "oci-micro-x", PLAN_ID)
+            for kind, prefix in SubmitFlowTests.MODES:
+                api, wire = adapter()
+                run, store = runner(kind, api)
+                error, printed = submit(run, operation, PLAN_ID)
+                self.assertIsInstance(error, retry.Halt, operation)
+                self.assertEqual(error.args[0], "SUBMIT_INVALID")
+                self.assertEqual(wire.sent, [])
+                self.assertNotIn("pending", store.data)
+
+    def test_apply_needs_the_validated_plan_id(self):
+        api, wire = adapter()
+        for plan in (None, ""):
+            with self.assertRaises(ValueError):
+                api.prepare("APPLY", "oci-micro-x", plan)
+        self.assertEqual(wire.sent, [])
+
+    def test_request_for_another_stack_is_refused_before_it_is_sent(self):
+        for operation, plan in (("PLAN", None), ("APPLY", PLAN_ID)):
+            api, wire = adapter()
+            good = api.job_request
+
+            def elsewhere(op, name, plan_id=None, good=good):
+                request = good(op, name, plan_id)
+                request.stack_id = self.OTHER
+                return request
+            api.job_request = elsewhere
+            with self.assertRaises(ValueError):
+                api.prepare(operation, "oci-micro-x", plan)
+            run, store = runner(micro.BoundedRetry, api)
+            error, printed = submit(run, operation, plan)
+            self.assertEqual(error.args[0], "SUBMIT_INVALID")
+            self.assertEqual(wire.sent, [])
+
+    def test_every_sent_request_names_the_configured_stack(self):
+        for operation, plan in (("PLAN", None), ("APPLY", PLAN_ID)):
+            api, wire = adapter()
+            run, store = runner(micro.BoundedRetry, api)
+            self.assertIsNone(submit(run, operation, plan)[0])
+            self.assertEqual([sent.body["stackId"] for sent in wire.sent], [STACK])
+            self.assertEqual(wire.sent[0].body["jobOperationDetails"]["operation"], operation)
+
+    def test_answer_for_another_stack_or_operation_halts(self):
+        """OCI answering with a different stack or operation is never accepted as ours."""
+        api, wire = adapter()
+        original = api.rm.base_client.session.request
+
+        def other_stack(method, url, **kwargs):
+            answer = original(method, url, **kwargs)
+            body = json.loads(answer._content)
+            body["stackId"] = self.OTHER
+            answer._content = json.dumps(body).encode()
+            return answer
+        api.rm.base_client.session.request = other_stack
+        run, store = runner(micro.BoundedRetry, api)
+        error, printed = submit(run, "PLAN")
+        self.assertIsInstance(error, retry.Halt)
+        self.assertEqual(error.args[0], "UNKNOWN_ERROR")
+
+    def test_program_source_has_no_other_job_kind(self):
+        """Only two operation names reach submit(), and no destroy or import model is used."""
+        for name in ("oci_retry.py", "micro_retry.py"):
+            source = (ROOT / "scripts" / name).read_text()
+            self.assertEqual(set(re.findall(r"""\.submit\(\s*["'](\w+)["']""", source)) - {"PLAN", "APPLY"},
+                             set(), name)
+            for word in ("Destroy", "DESTROY", "ImportTfState", "Rollback", "delete_stack",
+                         "update_stack", "create_stack", "cancel_job"):
+                self.assertNotIn(word, source, name)
+
+    def test_changed_stack_or_target_halts_before_any_request(self):
+        """The state file is bound to the stack and target it was first used with."""
+        api, wire = adapter()
+        api.inspect = Mock(return_value=([], False, [], []))
+        api.jobs = Mock(return_value=[])
+        run, store = runner(micro.BoundedRetry, api, {"binding": "0" * 64})
+        with self.assertRaises(retry.Halt):
+            run.run()
+        self.assertEqual(wire.sent, [])
+        api.inspect.assert_not_called()
+
+
 class MicroRunTests(MicroCase):
     """Whole timer ticks of the shipped Micro runner (fake OCI, real state files)."""
 

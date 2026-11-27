@@ -32,10 +32,10 @@ update    Program update on a Micro whose retry may be ACTIVE. The retry must be
 clear-halt  Releases the halt on the Micro, only when its reason is PERMISSION_ERROR, the retry
           is idle and no Stack job is in progress. Approval, target and activation records, the
           timer and the pending record are left as they are; nothing is run or submitted.
-fix-policy  One use. In the policy oci-retry-micro, replaces the two job statements with the
-          planned ones (dry-run with plan=fix-policy). Refused unless the other ten statements
-          already equal the plan; never adds or removes a statement; the registered statements
-          are put back when the result cannot be confirmed. Using it again needs a new approval.
+fix-policy  One use per approval. In the policy oci-retry-micro, replaces the `manage orm-jobs`
+          statements with the planned one(s) (dry-run with plan=fix-policy). Refused unless
+          every other statement already equals the plan; the registered statements are put
+          back when the result cannot be confirmed. Each use needs its own approval.
 diagnose  Read-only diagnosis of the scheduled retry runs on the Micro: timer, service results,
           journal, records and their permissions. No program update, no unit is started, no
           setting or state changes; the one-time key is the only thing added and removed.
@@ -327,11 +327,11 @@ def policy_statements(stack_id):
         f"{dg} read virtual-network-family in tenancy",
         f"{dg} read orm-jobs in tenancy",
         f"{dg} use orm-stacks in tenancy",
-        # One flat `all {}` per operation. A nested `any {}` inside `all {}` was refused by OCI
-        # for CreateJob (404), and the policy reference shows no nested form.
-        f"{dg} manage orm-jobs in tenancy where all {{target.stack.id = '{stack_id}', "
-        "target.job.operation = 'PLAN'}",
-        f"{dg} manage orm-jobs in tenancy where all {{target.stack.id = '{stack_id}', "
+        # Exactly the form of the one complete example in the Resource Manager security
+        # guide. Every form with target.stack.id (nested, and one flat `all {}` per operation
+        # with the correct OCID) was refused by OCI for CreateJob with 404. The stack is
+        # therefore bound by the program (OCI.prepare compares the request body), not by IAM.
+        f"{dg} manage orm-jobs in tenancy where any {{target.job.operation = 'PLAN', "
         "target.job.operation = 'APPLY'}",
         f"{dg} manage instances in tenancy where any {{request.permission = 'INSTANCE_CREATE', "
         "request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}",
@@ -1644,9 +1644,9 @@ def statements_digest(statements):
 def policy_fix_plan(deploy):
     """(plan, policy), or (None, policy) with a stop or a 'nothing to do' row.
 
-    The only change this plan can describe: in the one policy named oci-retry-micro, the two
-    job statements become the planned ones. Every other statement must already equal the plan
-    character for character, and the number of statements must not change."""
+    The only change this plan can describe: in the one policy named oci-retry-micro, the
+    `manage orm-jobs` statements become the planned one(s). Every other statement must
+    already equal the plan character for character and stays as it is."""
     d = deploy
     d.section("정책 문장 교체 계획(읽기만)")
     policies = d.read("Policy", lambda: [p for p in pages(d.identity.list_policies, d.tenancy)
@@ -1665,9 +1665,12 @@ def policy_fix_plan(deploy):
     if not missing and not extra and len(registered) == len(planned):
         d.row("결과", "교체할 것 없음 · 등록된 정책이 이미 계획과 같음")
         return None, policy
-    if policy.lifecycle_state != "ACTIVE" or len(registered) != len(planned) or missing != jobs \
-            or len(extra) != len(jobs):
-        d.stop("교체 조건이 아닙니다 · Job 문장 2개 외의 문장이 계획과 다르거나 문장 수가 다릅니다 · "
+    kept = [item for item in planned if item not in jobs]
+    rest = [item for item in registered if item not in extra]
+    if policy.lifecycle_state != "ACTIVE" or missing != jobs or not extra \
+            or sorted(rest) != sorted(kept) \
+            or not all(" manage orm-jobs " in item for item in extra):
+        d.stop("교체 조건이 아닙니다 · Job 문장 외의 문장이 계획과 다르거나 빠졌거나 더 있습니다 · "
                f"계획에 없는 문장 {len(extra)}개 · 등록되지 않은 계획 문장 {len(missing)}개")
         for item in extra:
             d.row("등록됐는데 계획에 없는 문장", masked(item))
@@ -1678,7 +1681,8 @@ def policy_fix_plan(deploy):
             d.row(f"차이 {number}", line)
     for number, item in enumerate(jobs, 1):
         d.row(f"교체 후 {number}", masked(item))
-    d.row("그대로 두는 문장", f"{len(planned) - len(jobs)}개 · 계획과 글자 단위로 같음")
+    d.row("그대로 두는 문장", f"{len(kept)}개 · 계획과 글자 단위로 같음")
+    d.row("문장 수", f"{len(registered)}개 → {len(planned)}개")
     plan = {
         "mode": FIX_POLICY,
         "policy": {"id": policy.id, "name": POLICY_NAME, "compartment_id": d.tenancy},
@@ -1687,7 +1691,8 @@ def policy_fix_plan(deploy):
         "replaced": [hashlib.sha256(item.encode()).hexdigest() for item in extra],
         "writes": ["update_policy:statements of this one policy (the planned 12, or the "
                    "recorded 12 again when the result cannot be confirmed)"],
-        "never": ["add or remove a statement", "any other policy", "a dynamic group", "a user",
+        "never": ["change, add or remove any statement other than manage orm-jobs",
+                  "any other policy", "a dynamic group", "a user",
                   "a limit or quota", "a name, description or compartment of the policy"],
         "one_use": "after this replacement the plan has nothing to do; using the mode again "
                    "needs a new approval",
@@ -1706,7 +1711,8 @@ def fix_policy(deploy, oci, approved=None):
     digest = plan_hash(plan)
     d.section("판정")
     if approved is None:
-        d.row("결과", "진행 가능 · 정책 1개의 문장 2개만 교체 · 문장 수 12개 유지")
+        d.row("결과", f"진행 가능 · 정책 1개의 Job 문장만 교체 · 문장 {plan['before']['count']}개 → "
+                    f"{plan['after']['count']}개")
         d.row("plan_sha256", digest)
         return 0, digest
     if digest != approved:
