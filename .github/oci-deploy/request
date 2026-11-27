@@ -1,3 +1,2 @@
-mode=fix-policy
-plan_sha256=0d5ed6548466cbc627200aeb32b0c5096b27379ab953f3b430307b23de7f7c83
-approved=2026-11-27 KST one-use replacement of the two job statements of the policy, one run
+mode=inspect
+approved=2026-11-27 KST read-only inspect after the policy fix (080918)
