@@ -1,3 +1,2 @@
-mode=dry-run
-plan=diagnose
-approved=2026-11-27 KST read-only dry-run (resets the request file after the diagnosis)
+mode=inspect
+approved=2026-11-27 KST read-only inspect: every Resource Manager stack in the tenancy (093547)

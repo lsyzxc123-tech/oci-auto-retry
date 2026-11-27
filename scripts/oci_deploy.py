@@ -342,6 +342,18 @@ def policy_statements(stack_id):
     ]
 
 
+def tenancy_stacks(d):
+    """Every Resource Manager stack that is not deleted, in the tenancy and all compartments."""
+    compartments = [d.tenancy] + [c.id for c in pages(
+        d.identity.list_compartments, d.tenancy, compartment_id_in_subtree=True,
+        access_level="ANY") if c.lifecycle_state != "DELETED"]
+    found = []
+    for compartment in compartments:
+        found += [x for x in pages(d.rm.list_stacks, compartment_id=compartment)
+                  if x.lifecycle_state != "DELETED"]
+    return found
+
+
 def policy_diff(registered, stack_id):
     """(missing, extra) against the plan. The order of statements has no meaning in IAM, and
     spacing is compared exactly: a statement typed differently is reported, not guessed at."""
@@ -1301,6 +1313,16 @@ def inspect(deploy):
     d.row(f"복구 키({KEY_METADATA})", f"{len(key_comments(metadata.get(KEY_METADATA)))}개")
 
     network_exposure(d, instance)
+
+    d.section("Resource Manager Stack 목록(테넌시 전체, 읽기 전용)")
+    stacks = d.read("Stack 목록", lambda: tenancy_stacks(d))
+    for stack in stacks or []:
+        d.row("Stack", f"{stack.display_name} · {stack.lifecycle_state} · {mask(stack.id)}"
+                       + (" · 대상" if stack.id == d.stack_id else ""))
+    if stacks is not None:
+        others = [x for x in stacks if x.id != d.stack_id]
+        d.row("Stack 수", f"{len(stacks)}개 · 대상 외 {len(others)}개"
+                         + ("" if any(x.id == d.stack_id for x in stacks) else " · 대상 Stack이 목록에 없음"))
 
     d.section("IAM(읽기 전용)")
     policies = d.read("Policy", lambda: [p for p in pages(
