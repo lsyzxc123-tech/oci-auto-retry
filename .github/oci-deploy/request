@@ -1,2 +1,3 @@
-mode=inspect
-approved=2026-11-27 KST read-only inspect before the approved policy replacement (190030)
+mode=fix-policy
+plan_sha256=69ea1921ffd48c886fba1d0d1be061f7a39fcf2c19d30515f4a5513426fd712b
+approved=2026-11-27 KST one-use replacement of the job statements (12 to 11), one run
