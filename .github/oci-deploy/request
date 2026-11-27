@@ -1,3 +1,3 @@
-mode=dry-run
-plan=deactivate
-approved=2026-11-27 KST step 0: read-only re-check of the deactivate plan hash
+mode=deactivate
+plan_sha256=5a1be88840abf6a6b769bc284b2849bcdda66013a3a7704bb6de7c3369c40887
+approved=2026-11-27 KST step 1: remote stop before the program update, one run
