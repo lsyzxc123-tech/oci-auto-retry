@@ -1,2 +1,3 @@
-mode=inspect
-approved=2026-11-27 KST scheduled read-only cost re-check after 24 hours (211640)
+mode=dry-run
+plan=diagnose
+approved=2026-11-27 KST read-only dry-run of the diagnose plan after the probe change (hash only)
