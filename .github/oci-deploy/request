@@ -1,3 +1,2 @@
-mode=dry-run
-plan=clear-halt
-approved=2026-11-27 KST read-only dry-run for the clear-halt plan hash (nothing runs on the server)
+mode=inspect
+approved=2026-11-27 KST read-only inspect: the policy as registered after the manual replacement
