@@ -1,3 +1,2 @@
-mode=dry-run
-plan=clear-halt
-approved=2026-11-27 KST read-only dry-run of the clear-halt plan after the policy plan change
+mode=inspect
+approved=2026-11-27 KST read-only inspect before the approved policy replacement (190030)
