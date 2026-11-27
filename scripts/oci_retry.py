@@ -62,8 +62,8 @@ class Ambiguous(Exception):
 
 
 class Throttled(Ambiguous):
-    """A Plan request answered with HTTP 429. Its record stays, marked, so a later run sends
-    the same request again (same name, same retry token) instead of waiting it out."""
+    """A Plan or Apply request answered with HTTP 429. Its record stays, marked, so a later run
+    sends the same request again (same name, same retry token) instead of waiting it out."""
 
 
 # A throttled Plan request is only sent again while its retry token is far from its documented
@@ -681,18 +681,34 @@ class Retry:
                 raise Halt(status) from None
             if getattr(error, "status", None) == 429:
                 self.state["submit_429"] = self.state.get("submit_429", 0) + 1
-                if operation == "PLAN":
-                    pending["throttled"] = (resend or {}).get("throttled", 0) + 1
+                pending["throttled"] = (resend or {}).get("throttled", 0) + 1
                 self.store.save()
-                if operation == "PLAN":
-                    raise Throttled from None
-            # A timeout, 409 or 5xx (and a 429 on an Apply) can leave the outcome unknown.
+                raise Throttled from None
+            # A timeout, 409 or 5xx can leave the submission outcome unknown.
             raise Ambiguous from None
         require(job.stack_id == self.api.stack_id and job.display_name == name
                 and job.operation == operation and job.id, "UNKNOWN_ERROR")
         pending["id"] = job.id
         self.store.save()
         return job
+
+    def resendable_plan(self, pending, jobs):
+        """The Plan a throttled Apply request was made for, when sending that request again is
+        still right: it is this program's own succeeded Plan, the newest job of the Stack, and
+        not older than the limit a Plan is trusted for. None otherwise."""
+        dated = [job for job in jobs if getattr(job, "time_created", None)]
+        newest = max(dated, key=lambda job: job.time_created, default=None)
+        if (newest is None or len(dated) != len(jobs) or not pending.get("plan_id")
+                or newest.id != pending["plan_id"] or newest.operation != "PLAN"
+                or newest.lifecycle_state != "SUCCEEDED"
+                or newest.stack_id != self.api.stack_id
+                or not str(newest.display_name or "").startswith(self.job_prefix)):
+            return None
+        now = utcnow()
+        if (now - newest.time_created > THROTTLED_KEEP
+                or now - datetime.fromisoformat(pending["time"]) > THROTTLED_KEEP):
+            return None
+        return newest
 
     def poll(self, job):
         while job.lifecycle_state in ACTIVE and self.available(self.poll_seconds + 11):
@@ -770,7 +786,22 @@ class Retry:
                 self.state.pop("pending")
                 return "JOB_IN_PROGRESS"
             resend, pending = pending, None
-        if pending:
+        resend_apply = None
+        if (pending and not pending.get("id") and pending["operation"] == "APPLY"
+                and pending.get("throttled") and not pending.get("external") and not instances
+                and not any(job.display_name == pending["name"] for job in jobs)):
+            # OCI answered this Apply request with 429 and no job of that name exists. It is
+            # sent again only for the very Plan it was made for, and only while that Plan is
+            # still the newest job of the Stack and fresh; the checks below run again first.
+            # Otherwise the record is released and the next run starts from a new Plan.
+            job = self.resendable_plan(pending, jobs)
+            if job is None:
+                self.state.pop("pending")
+                return "JOB_IN_PROGRESS"
+            resend_apply, pending = pending, {"time": job.time_created.isoformat()}
+        if resend_apply:
+            pass
+        elif pending:
             if pending.get("id"):
                 job = self.api.job(pending["id"])
             else:
@@ -836,7 +867,7 @@ class Retry:
         self.api.check_cost(self.target, self.approval, inventory, utcnow())
         if not self.available(20, work=True):
             return "JOB_IN_PROGRESS"
-        apply = self.submit("APPLY", job.id)
+        apply = self.submit("APPLY", job.id, resend=resend_apply)
         sent = self.state["pending"].get("plan_id")
         print(f"apply_submitted plan={tail(sent)} "
               f"plan_id_match={'yes' if sent == job.id else 'no'}")

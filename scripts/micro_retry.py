@@ -37,7 +37,7 @@ MIN_FREE_MB = 50
 AUTH_UNAVAILABLE_LIMIT = 3
 STREAK_ALERT = 3
 COOLDOWN_MINUTES = (20, 40, 80, 120)
-# After consecutive 429 answers to a Plan request: the first is retried at the next scheduled
+# After consecutive 429 answers to a Plan or Apply request: the first is retried at the next scheduled
 # run, later ones skip one, two, then five runs (the timer fires every 20 minutes).
 SUBMIT_COOLDOWN_MINUTES = (0, 30, 50, 110)
 BACKOFF_DELAYS = (5, 20)
@@ -60,7 +60,7 @@ REASONS = dict(core.REASONS, **{
     "STATE_UNWRITABLE": "상태 파일을 저장하지 못했습니다. 사전 기록된 요청만 다음 실행에서 조회합니다.",
     "RATE_LIMITED": "OCI API 요청 한도(429)로 이번 실행을 중단하고 대기 시간을 늘렸습니다.",
     "COOLDOWN": "429 이후 대기 시간이라 OCI를 호출하지 않습니다.",
-    "SUBMIT_THROTTLED": "Plan 요청이 429로 거절되어 이후 예약 실행에서 같은 요청을 다시 보냅니다.",
+    "SUBMIT_THROTTLED": "Job 요청이 429로 거절되어 이후 예약 실행에서 같은 요청을 다시 보냅니다.",
     "AUTH_UNAVAILABLE": "Instance Principal 인증서를 받지 못했습니다(메타데이터·네트워크).",
     "TRANSIENT_ERROR": "일시적인 OCI 조회 오류입니다. 제출된 요청이 없어 다음 실행에서 다시 확인합니다.",
 })
@@ -615,7 +615,7 @@ def locked_run(env, paths, now, started, clock):
     elif kind == "rate" and state["rate_limit"]["strikes"] == STREAK_ALERT:
         send(env, "RATE_LIMITED · 429가 연속되어 대기 시간을 늘렸습니다", state)
     elif throttles == STREAK_ALERT:
-        send(env, f"SUBMIT_THROTTLED · Plan 요청 429가 {throttles}회 연속 · 재시도 간격을 늘렸습니다",
+        send(env, f"SUBMIT_THROTTLED · Job 요청 429가 {throttles}회 연속 · 재시도 간격을 늘렸습니다",
              state)
     elif streak == STREAK_ALERT:
         send(env, f"TRANSIENT_ERROR · OCI 조회 오류 {streak}회 연속 · 제출된 요청 없음", state)

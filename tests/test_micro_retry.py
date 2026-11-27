@@ -466,15 +466,22 @@ class RecordingOCI(FakeOCI):
         super().__init__(*args, **kwargs)
         self.sent_names = []
         self.refuse = []
+        self.refuse_by = {}
+        self.applied_plans = []
+        self.validations = []
         self.validated = 1
 
     def submit(self, operation, name, plan_id=None):
         self.sent_names.append((operation, name))
-        if self.refuse:
-            raise self.refuse.pop(0)
+        if operation == "APPLY":
+            self.applied_plans.append(plan_id)
+        queue = self.refuse_by.get(operation) or self.refuse
+        if queue:
+            raise queue.pop(0)
         return super().submit(operation, name, plan_id)
 
-    def validate(self, *args):
+    def validate(self, job_id, *args):
+        self.validations.append(job_id)
         return self.validated
 
 
@@ -579,25 +586,150 @@ class ThrottledPlanTests(MicroCase):
                 self.assertNotIn("pending", self.state())
                 self.assertEqual(len(self.api.sent_names), 1)
 
-    def test_throttled_apply_is_never_sent_again(self):
-        self.api.refuse = [None]
-        original = RecordingOCI.submit
 
-        def submit(api, operation, name, plan_id=None):
-            if operation == "APPLY":
-                api.sent_names.append((operation, name))
-                raise throttle()
-            api.refuse = []
-            return original(api, operation, name, plan_id)
-        with patch.object(RecordingOCI, "submit", submit):
-            self.assertEqual(self.go(), 0)
-            self.assertIn("result=JOB_IN_PROGRESS", self.last_line())
-            pending = self.state()["pending"]
-            self.assertEqual(pending["operation"], "APPLY")
-            self.assertNotIn("throttled", pending)
-            for _ in range(3):
+class ThrottledApplyTests(MicroCase):
+    """An Apply request answered with 429 is sent again at a later scheduled run, as the same
+    request for the same Plan, and only while that Plan is still the right one to apply."""
+
+    def setUp(self):
+        super().setUp()
+        self.api = RecordingOCI()
+        self.api.refuse_by = {"APPLY": [throttle()]}
+
+    def applies(self):
+        return [name for op, name in self.api.sent_names if op == "APPLY"]
+
+    def plans(self):
+        return [name for op, name in self.api.sent_names if op == "PLAN"]
+
+    def test_throttled_apply_is_kept_and_sent_again_for_the_same_plan(self):
+        self.assertEqual(self.go(), 0)
+        self.assertIn("result=SUBMIT_THROTTLED", self.last_line())
+        pending = self.state()["pending"]
+        plan, = self.plans()
+        self.assertEqual((pending["operation"], pending["throttled"], pending["plan_id"]),
+                         ("APPLY", 1, plan))
+        self.assertEqual(self.sent, [])
+        self.assertEqual(len(self.applies()), 1)                 # no resend inside the run
+
+        self.assertEqual(self.go(after=20), 0)
+        first, second = self.applies()[:2]
+        self.assertEqual(first, second)                           # same name = same token
+        self.assertEqual(self.api.applied_plans[:2], [plan, plan])
+        self.assertEqual(self.api.sent_names[:3],
+                         [("PLAN", plan), ("APPLY", first), ("APPLY", first)])
+        self.assertEqual(self.api.validations.count(plan), 2)     # validated again before it
+        self.assertNotIn("submit_throttle", self.state())
+        text = self.output.getvalue()
+        self.assertEqual(text.count(f"apply_submitted plan=…{plan[-6:]} plan_id_match=yes"), 1)
+
+    def test_resend_is_the_runs_only_apply_request(self):
+        self.go()
+        before = len(self.applies())
+        self.go(after=20)
+        self.assertEqual(len(self.applies()) - before, 1)
+
+    def test_existing_instance_means_no_resend(self):
+        self.go()
+        self.api.instances = [NS(lifecycle_state="RUNNING")]
+        self.go(after=20)
+        self.assertEqual(len(self.applies()), 1)
+        self.assertEqual(self.state()["halt"], "SUCCESS")
+
+    def test_job_in_progress_means_no_resend(self):
+        self.go()
+        self.api.extra_jobs = [NS(id="x", operation="PLAN", lifecycle_state="IN_PROGRESS",
+                                  display_name="manual", stack_id="stack",
+                                  time_created=retry.utcnow())]
+        self.go(after=20)
+        self.assertEqual(len(self.applies()), 1)
+        self.assertEqual(self.state()["pending"]["operation"], "APPLY")
+
+    def test_newer_job_on_the_stack_releases_the_request_and_starts_from_a_new_plan(self):
+        self.go()
+        self.api.extra_jobs = [NS(id="later", operation="PLAN", lifecycle_state="SUCCEEDED",
+                                  display_name="manual-plan", stack_id="stack",
+                                  time_created=NOW + timedelta(minutes=10))]
+        self.go(after=20)
+        self.assertEqual(len(self.applies()), 1)
+        self.assertNotIn("pending", self.state())
+        self.go(after=20)
+        self.assertEqual(len(self.plans()), 2)                     # a new Plan, then its Apply
+        self.assertNotEqual(self.applies()[1], self.applies()[0])
+        self.assertEqual(self.api.applied_plans[1], self.plans()[1])
+
+    def test_plan_older_than_two_hours_is_not_applied(self):
+        self.go()
+        state = self.state()
+        state.pop("submit_throttle", None)
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.go(after=121)
+        self.assertEqual(len(self.applies()), 1)
+        self.assertNotIn("pending", self.state())
+
+    def test_plan_that_is_not_this_programs_succeeded_plan_is_not_applied(self):
+        for change in ({"lifecycle_state": "FAILED"}, {"display_name": "someone-else"},
+                       {"stack_id": "other"}, {"operation": "APPLY"}):
+            with self.subTest(change=change):
+                (self.state_dir / "state.json").write_text('{"version": 1}')
+                self.api = RecordingOCI()
+                self.api.refuse_by = {"APPLY": [throttle()]}
+                self.clock = NOW
+                self.go()
+                plan, = self.plans()
+                for key, value in change.items():
+                    setattr(self.api.records[plan], key, value)
                 self.go(after=20)
-        self.assertEqual([op for op, _ in self.api.sent_names].count("APPLY"), 1)
+                self.assertEqual(self.applies().count(self.applies()[0]), 1)
+
+    def test_apply_that_did_appear_is_adopted_and_not_sent_again(self):
+        self.go()
+        name = self.state()["pending"]["name"]
+        self.api.records[name] = NS(id=name, operation="APPLY", lifecycle_state="ACCEPTED",
+                                    display_name=name, stack_id="stack",
+                                    time_created=retry.utcnow())
+        self.go(after=20)
+        self.assertEqual(self.applies().count(name), 1)
+
+    def test_consecutive_apply_throttles_space_out_and_alert_once(self):
+        self.api.refuse_by = {"APPLY": [throttle() for _ in range(3)]}
+        self.go()
+        self.go(after=20)
+        self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
+        self.go(after=20)
+        self.assertEqual(self.made, 0)                             # one run skipped
+        self.go(after=20)
+        self.assertEqual(self.state()["submit_throttle"]["strikes"], 3)
+        self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
+        self.assertEqual(len(set(self.applies())), 1)
+        self.assertEqual(len(self.plans()), 1)
+        self.assertNotIn("halt", self.state())
+
+    def test_other_unclear_apply_errors_are_never_sent_again(self):
+        for error in (base.FakeServiceError(503, "ServiceUnavailable"), TimeoutError("x")):
+            with self.subTest(error=type(error).__name__):
+                (self.state_dir / "state.json").write_text('{"version": 1}')
+                self.api = RecordingOCI()
+                self.api.refuse_by = {"APPLY": [error]}
+                self.clock = NOW
+                self.assertEqual(self.go(), 0)
+                self.assertIn("result=JOB_IN_PROGRESS", self.last_line())
+                self.assertNotIn("throttled", self.state()["pending"])
+                for _ in range(4):
+                    self.go(after=20)
+                self.assertEqual(len(self.applies()), 1)
+                self.assertEqual(self.state()["pending"]["operation"], "APPLY")
+                self.assertEqual(len(self.plans()), 1)
+
+    def test_unmarked_apply_request_from_an_older_release_keeps_the_old_rule(self):
+        self.go()
+        state = self.state()
+        state["pending"].pop("throttled")
+        state.pop("submit_throttle", None)
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        for _ in range(3):
+            self.go(after=20)
+        self.assertEqual(len(self.applies()), 1)
         self.assertEqual(self.state()["pending"]["operation"], "APPLY")
 
 

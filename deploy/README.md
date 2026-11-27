@@ -48,7 +48,7 @@ systemd 단위:
 | `CAPACITY_UNAVAILABLE`, `CAPACITY_REPLANNED`, `JOB_IN_PROGRESS`, `INSTANCE_PROVISIONING` | 다음 실행에서 계속 |
 | `AUTH_UNAVAILABLE`(메타데이터·인증서 수신 실패) | 계속. 3회 연속이면 `AUTH_ERROR`로 중단 |
 | `RATE_LIMITED`(재시도 후에도 429) | 대기 시간을 20→40→80→120분으로 늘림. 3회째 Telegram 알림. 429가 아닌 실행이 끝나면 초기화 |
-| `SUBMIT_THROTTLED`(Plan 요청이 429로 거절) | 대기 기록을 남기고, 이후 실행이 같은 이름(재시도 토큰)으로 다시 보냄. 1회째는 다음 실행, 연속 2·3·4회째는 30·50·110분 쉼. 3회째 Telegram 한 번. 다른 결과로 끝나면 초기화 |
+| `SUBMIT_THROTTLED`(Plan 또는 Apply 요청이 429로 거절) | 대기 기록을 남기고, 이후 실행이 같은 이름(재시도 토큰)으로 다시 보냄. 1회째는 다음 실행, 연속 2·3·4회째는 30·50·110분 쉼. 3회째 Telegram 한 번. 다른 결과로 끝나면 초기화 |
 | `TRANSIENT_ERROR`(제출 요청이 없는 상태의 일시 오류) | 계속. 3회 연속이면 Telegram 한 번 |
 | `STATE_UNWRITABLE` | 중단 기록 없이 끝남. 이미 제출된 요청은 사전 기록된 이름으로 다음 실행이 찾음 |
 
@@ -282,7 +282,9 @@ sudo oci-retryctl status                          # 상태 요약
 - **Job 요청 오류 처리**: Plan·Apply 요청은 보내기 전에 먼저 만들어 직렬화해 봅니다.
   - 이 단계에서 실패하면 요청이 나가지 않은 것이 확실하므로 대기 기록을 쓰지 않고 `SUBMIT_INVALID`로 HALT하며 Telegram으로 알립니다.
   - 전송 단계에서 생긴 오류는 종류와 관계없이 대기 기록을 유지합니다(시간 초과, 응답 유실, 409, 5xx). 같은 요청을 다시 보내지 않습니다.
-  - 예외는 Plan 요청의 429 하나입니다. 대기 기록에 표시를 남기고, 이후 예약 실행이 Job 목록에 그 이름이 없음을 확인한 뒤 같은 이름·같은 재시도 토큰으로 한 번 다시 보냅니다. 한 실행 안에서는 다시 보내지 않고, 다시 보낸 요청도 그 실행의 Plan 1회로 셉니다. 2시간이 지난 기록은 다시 보내지 않고 풉니다. Apply의 429, 시간 초과, 5xx는 위 규칙 그대로입니다.
+  - 예외는 429입니다. 대기 기록에 표시를 남기고, 이후 예약 실행이 Job 목록에 그 이름이 없음을 확인한 뒤 같은 이름·같은 재시도 토큰으로 한 번 다시 보냅니다. 한 실행 안에서는 다시 보내지 않고, 다시 보낸 요청도 그 실행의 Plan 1회·Apply 1회로 셉니다. 2시간이 지난 기록은 다시 보내지 않고 풉니다.
+  - Apply를 다시 보내는 조건은 더 좁습니다. 인스턴스 0개, 진행 중 Job 0건이고, 그 Apply가 가리키는 Plan이 이 프로그램이 만든 성공한 Plan이며 Stack의 가장 최근 Job이고 2시간 이내일 때만 보냅니다. 보내기 전에 Plan 검증·구성 확인·비용 확인을 다시 합니다. 조건이 맞지 않으면 기록을 풀고 다음 실행이 새 Plan부터 시작합니다.
+  - 시간 초과와 5xx는 위 규칙 그대로입니다(Plan은 30분 뒤 해제, Apply는 다시 보내지도 풀지도 않고 24시간 뒤 HALT).
   - journal에는 `submit_error stage=… type=… status=… code=… at=파일:줄`과, 전송 단계라면 OCI 요청 번호(`request_id=`)와 대기 시간 헤더(`retry-after=` 등, 없으면 `wait_headers=none`)만 남깁니다. 오류 메시지, 인증 헤더, OCID는 남기지 않습니다.
   - Plan 검증을 통과하면 `plan_validated creates=1 plan=…끝6자`, Apply를 제출하면 `apply_submitted plan=…끝6자 plan_id_match=yes`를 남깁니다.
 - **알림과 하루 요약**: 용량 부족(`CAPACITY_UNAVAILABLE`)은 재시도 대상이라 알림을 보내지 않습니다. 서버 확보(`SUCCESS`)와 HALT는 즉시 알립니다. 매일 생존 알림에 최근 이틀(KST)의 요약이 붙습니다: 실행 수, Plan·Apply 제출 수, 용량 부족·429 횟수(연속 최대 횟수 포함), 마지막 결과.
