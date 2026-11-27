@@ -47,6 +47,7 @@ in the Stack's Terraform state.
 
 import base64
 import copy
+import difflib
 import hashlib
 import json
 import math
@@ -55,6 +56,7 @@ import re
 import signal
 import sys
 import time
+import unicodedata
 from datetime import timedelta
 from pathlib import Path
 
@@ -343,6 +345,74 @@ def policy_diff(registered, stack_id):
     registered = [str(item) for item in registered or []]
     return ([item for item in planned if item not in registered],
             [item for item in registered if item not in planned])
+
+
+OCID_IN_TEXT = re.compile(r"ocid1\.[A-Za-z0-9_.-]+")
+
+
+def char_kind(char):
+    """A character named so that look-alikes can be told apart in a log."""
+    if char == " ":
+        return "일반 공백(U+0020)"
+    try:
+        name = unicodedata.name(char)
+    except ValueError:
+        name = "이름 없는 제어 문자"
+    shown = repr(char) if char.isprintable() and not char.isspace() else "보이지 않는 글자"
+    return f"{shown} · U+{ord(char):04X} {name}"
+
+
+def meaning_of(statement):
+    """The statement with runs of any whitespace made one plain space and the ends trimmed."""
+    return re.sub(r"\s+", " ", str(statement)).strip()
+
+
+def statement_difference(planned, registered):
+    """Where two statements part, described without printing an OCID: the position, whether
+    it lies inside the OCID, what the characters are, and the OCIDs' lengths and digests."""
+    planned, registered = str(planned), str(registered)
+    lines = []
+    strict = planned == registered
+    same_meaning = meaning_of(planned) == meaning_of(registered)
+    lines.append(f"엄격 비교(글자 단위) · {'일치' if strict else '불일치'} · 길이 계획 {len(planned)}자 / "
+                 f"등록 {len(registered)}자")
+    lines.append("의미 비교(연속 공백·줄 끝 공백 정리 후) · " + (
+        "일치" if same_meaning else "불일치"))
+    ends = [name for name, text in (("앞", registered[:1]), ("끝", registered[-1:])) if text.isspace()]
+    lines.append("등록된 문장의 줄 앞·끝 공백 · " + (" · ".join(ends) + "에 있음" if ends else "없음"))
+    odd = sorted({char for char in registered if (char.isspace() and char != " ") or ord(char) > 126})
+    lines.append("등록된 문장의 특수 글자 · " + (", ".join(char_kind(c) for c in odd) or "없음"))
+    ids = [OCID_IN_TEXT.search(text) for text in (planned, registered)]
+    if all(ids):
+        a, b = ids[0].group(0), ids[1].group(0)
+        digest = [hashlib.sha256(x.encode()).hexdigest()[:8] for x in (a, b)]
+        lines.append(f"OCID · 길이 계획 {len(a)}자 / 등록 {len(b)}자 · 해시 앞자리 계획 {digest[0]} / "
+                     f"등록 {digest[1]} · {'같은 값' if a == b else '다른 값'}"
+                     + ("" if a == b or a.lower() != b.lower() else " · 대소문자만 다름"))
+    else:
+        lines.append("OCID · " + " / ".join(
+            f"{name} {'있음' if found else '없음'}" for name, found in zip(("계획", "등록"), ids)))
+    if not strict:
+        at = next((i for i, (x, y) in enumerate(zip(planned, registered)) if x != y),
+                  min(len(planned), len(registered)))
+        inside = bool(ids[1] and ids[1].start() <= at < ids[1].end()) or \
+            bool(ids[0] and ids[0].start() <= at < ids[0].end())
+        if inside:
+            offset = at - (ids[1].start() if ids[1] else ids[0].start())
+            lines.append(f"처음 달라지는 위치 · {at + 1}번째 글자 · OCID 안(OCID의 {offset + 1}번째 글자) · "
+                         "글자는 표시하지 않음")
+        else:
+            before = planned[max(0, at - 18):at]
+            want = char_kind(planned[at]) if at < len(planned) else "문장 끝"
+            have = char_kind(registered[at]) if at < len(registered) else "문장 끝"
+            lines.append(f"처음 달라지는 위치 · {at + 1}번째 글자 · OCID 밖 · 앞부분 \"…{masked(before)}\" 다음 · "
+                         f"계획 {want} / 등록 {have}")
+    return strict, same_meaning, lines
+
+
+def closest(statement, candidates):
+    return max(candidates, key=lambda other: difflib.SequenceMatcher(
+        None, meaning_of(statement), meaning_of(other)).ratio(), default=None)
 
 
 # Files sent to the Micro and run by install.sh.
@@ -1240,8 +1310,23 @@ def inspect(deploy):
               f"(계획 {planned}개) · 계획과 {'같음' if same else '다름'}")
         for item in missing:
             d.row("계획에 있는데 등록되지 않은 문장", masked(item))
-        for item in extra:
+        meanings = []
+        for number, item in enumerate(extra, 1):
             d.row("등록됐는데 계획에 없는 문장", masked(item))
+            partner = closest(item, missing)
+            if partner is None:
+                meanings.append(False)
+                continue
+            _, same_meaning, lines = statement_difference(partner, item)
+            meanings.append(same_meaning)
+            for line in lines:
+                d.row(f"차이 {number}", line)
+        if extra or missing:
+            harmless = bool(extra) and len(extra) == len(missing) and all(meanings)
+            d.row("판정(확인된 사실)", f"엄격 비교 불일치 {max(len(extra), len(missing))}문장 · 의미 비교 "
+                                 f"{'모두 일치' if harmless else '불일치 있음'}")
+            d.row("판정(추정)", "공백 차이뿐이라 OCI 동작에는 영향이 없을 가능성이 높음 · 실제 Job 생성으로 "
+                              "확인된 것은 아님" if harmless else "문장의 뜻이 계획과 다를 수 있음 · 수정 필요")
     if policies == []:
         d.row(f"Policy {POLICY_NAME}", "없음")
     domains = d.read("Identity Domain", lambda: [x for x in pages(

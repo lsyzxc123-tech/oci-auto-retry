@@ -327,6 +327,54 @@ class PolicyComparisonTests(unittest.TestCase):
         duplicate = planned + [planned[0]]
         self.assertIn("문장 13개(계획 12개) · 계획과 다름", self.inspect(duplicate))
 
+    def test_difference_is_located_without_showing_the_ocid(self):
+        plan = deploy.policy_statements(self.STACK)[7]
+        secret = self.STACK.split(".")[-1]
+
+        def lines(registered):
+            strict, meaning, text = deploy.statement_difference(plan, registered)
+            self.assertNotIn(secret, "\n".join(text))
+            return strict, meaning, "\n".join(text)
+        self.assertEqual(lines(plan)[:2], (True, True))
+        strict, meaning, text = lines(plan.replace("stack.id = '", "stack.id =\u00a0'"))
+        self.assertEqual((strict, meaning), (False, True))     # a no-break space, same meaning
+        self.assertIn("OCID 밖", text)
+        self.assertIn("U+00A0 NO-BREAK SPACE", text)
+        self.assertIn("계획 일반 공백(U+0020)", text)
+        self.assertIn("같은 값", text)
+        strict, meaning, text = lines(plan + " ")
+        self.assertEqual((strict, meaning), (False, True))
+        self.assertIn("줄 앞·끝 공백 · 끝에 있음", text)
+        strict, meaning, text = lines(plan.replace("stack.id = '", "stack.id =  '"))
+        self.assertEqual((strict, meaning), (False, True))     # two spaces
+        other = plan.replace("fixturestackid", "fixturestackiD")
+        strict, meaning, text = lines(other)
+        self.assertEqual((strict, meaning), (False, False))
+        self.assertIn("OCID 안", text)
+        self.assertIn("다른 값 · 대소문자만 다름", text)
+        self.assertIn("글자는 표시하지 않음", text)
+        shorter = plan.replace("fixturestackid", "fixturestacki")
+        self.assertIn(f"길이 계획 {len(self.STACK)}자 / 등록 {len(self.STACK) - 1}자", lines(shorter)[2])
+        strict, meaning, text = lines(plan.replace("'PLAN'", "\u2018PLAN\u2019"))
+        self.assertEqual((strict, meaning), (False, False))    # curly quotes change the meaning
+        self.assertIn("U+2018 LEFT SINGLE QUOTATION MARK", text)
+        self.assertEqual(lines(plan.replace("id = '", "id ='"))[:2], (False, False))  # a missing space
+
+    def test_inspect_gives_both_verdicts_and_separates_fact_from_estimate(self):
+        planned = deploy.policy_statements(dry.STACK)
+        spaced = [s.replace("stack.id = '", "stack.id =\u00a0'") for s in planned]
+        report = self.inspect(spaced)
+        self.assertIn("계획과 다름", report)
+        self.assertIn("판정(확인된 사실) · 엄격 비교 불일치 2문장 · 의미 비교 모두 일치", report)
+        self.assertIn("판정(추정) · 공백 차이뿐이라 OCI 동작에는 영향이 없을 가능성이 높음", report)
+        self.assertEqual(report.count("U+00A0 NO-BREAK SPACE"), 4)
+        self.assertNotIn(dry.STACK, report)
+        wrong = [s.replace("'APPLY'", "'APLLY'") for s in planned]
+        report = self.inspect(wrong)
+        self.assertIn("의미 비교 불일치 있음", report)
+        self.assertIn("판정(추정) · 문장의 뜻이 계획과 다를 수 있음 · 수정 필요", report)
+        self.assertNotIn("판정", self.inspect(planned))
+
     def test_plans_that_need_the_policy_stop_while_it_differs(self):
         planned = deploy.policy_statements(dry.STACK)
         old = planned[:7] + [OLD_NESTED.format(stack=dry.STACK)] + planned[9:]
