@@ -437,6 +437,20 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
   - 서버 안의 결과(실행 여부, 결과 코드, HALT, pending, Telegram 전송)는 SSH 없이 볼 수 없어 **미확인**입니다. 원인을 추측으로 고치지 않았습니다.
   - 진단 계획 해시(run 45944278276): `e21ccbe081a8bff3f28d52388092958071e96b91e501c4b5f63ffe70c2c11b63`. 실행하지 않았습니다.
 
+### PERMISSION_ERROR HALT 진단(2026-11-27 15:46–15:53 KST, run 45954386739)
+
+사용자 확인: 14:01 KST에 Telegram으로 `PERMISSION_ERROR … 자동 재시도 HALT` 알림 수신.
+
+- 재확인(15:46–15:48): 새 Job 없음(4건·진행 중 0건), 비용 0.00 SGD, 미납 0.00, A1 없음, 해시 일치. Policy `oci-retry-micro`는 ACTIVE·문장 11개·계획과 같음, Dynamic Group 규칙은 이 Micro와 일치.
+- `diagnose`(해시 `e21ccbe0…`): **완료**, 21/21항목 수집, 키 정리 5개 항목 확인, 서버 코드 7개 파일이 저장소와 같음(릴리스 `1e420dd4c849`).
+- 활성화(13:45:07) 뒤 예약 실행 6회: 14:01, 14:20, 14:40, 15:00, 15:20, 15:40. 타이머는 20분마다 돌았습니다.
+  - 14:01:12 실행: `submit_error stage=send operation=PLAN type=ServiceError status=404 code=NotAuthorizedOrNotFound at=base_client.py:1443` → `result=PERMISSION_ERROR`, 종료 코드 1.
+  - 이후 5회: `result=STOPPED`, 종료 코드 0, OCI 호출 없음.
+- 상태: `halt=PERMISSION_ERROR`(14:01:15), 누적 실행 31회, Apply 시도 0회, 대기 기록 PLAN(Job ID 없음, 14:01:15 생성). OCI에 Micro가 제출한 Job 0건.
+- **판정**: 거부된 호출은 Plan Job 생성(CreateJob)입니다. 수정 전 프로그램은 요청을 보내기 전에 실패했으므로, 이것이 Instance Principal로 보낸 첫 쓰기 요청입니다. 읽기 호출은 모두 통과했습니다.
+- OCI 문서 기준 CreateJob에는 `ORM_JOB_MANAGE`와 `ORM_STACK_USE`가 필요합니다. `use orm-stacks` 문장은 조건이 없으므로, `manage orm-jobs` 문장의 조건이 참이 되지 않은 것으로 보입니다. 현재 문장은 `all { …, any { … } }`로 조건을 중첩하는데, 문서에는 중첩 예가 없습니다. 조건의 어느 부분이 거부를 만들었는지는 **미확인**입니다.
+- IAM, HALT, 대기 기록은 바꾸지 않았습니다. 배포 도구에는 정책 문장을 고치는 모드와 HALT를 해제하는 모드가 없습니다.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.

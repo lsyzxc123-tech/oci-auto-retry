@@ -1,3 +1,3 @@
-mode=diagnose
-plan_sha256=e21ccbe081a8bff3f28d52388092958071e96b91e501c4b5f63ffe70c2c11b63
-approved=2026-11-27 KST read-only diagnosis of the scheduled runs after the PERMISSION_ERROR halt, one run
+mode=dry-run
+plan=deactivate
+approved=2026-11-27 KST read-only dry-run (resets the request file after the diagnosis; nothing runs on the server)
