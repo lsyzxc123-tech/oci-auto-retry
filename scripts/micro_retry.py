@@ -37,6 +37,9 @@ MIN_FREE_MB = 50
 AUTH_UNAVAILABLE_LIMIT = 3
 STREAK_ALERT = 3
 COOLDOWN_MINUTES = (20, 40, 80, 120)
+# After consecutive 429 answers to a Plan request: the first is retried at the next scheduled
+# run, later ones skip one, two, then five runs (the timer fires every 20 minutes).
+SUBMIT_COOLDOWN_MINUTES = (0, 30, 50, 110)
 BACKOFF_DELAYS = (5, 20)
 STALE_MINUTES = 70
 CONFIG_LIMIT = 256 * 1024
@@ -57,6 +60,7 @@ REASONS = dict(core.REASONS, **{
     "STATE_UNWRITABLE": "상태 파일을 저장하지 못했습니다. 사전 기록된 요청만 다음 실행에서 조회합니다.",
     "RATE_LIMITED": "OCI API 요청 한도(429)로 이번 실행을 중단하고 대기 시간을 늘렸습니다.",
     "COOLDOWN": "429 이후 대기 시간이라 OCI를 호출하지 않습니다.",
+    "SUBMIT_THROTTLED": "Plan 요청이 429로 거절되어 이후 예약 실행에서 같은 요청을 다시 보냅니다.",
     "AUTH_UNAVAILABLE": "Instance Principal 인증서를 받지 못했습니다(메타데이터·네트워크).",
     "TRANSIENT_ERROR": "일시적인 OCI 조회 오류입니다. 제출된 요청이 없어 다음 실행에서 다시 확인합니다.",
 })
@@ -343,12 +347,13 @@ class BoundedRetry(core.Retry):
         self.foreign_since = foreign_since
         self.submitted = set()
 
-    def submit(self, operation, plan_id=None):
+    def submit(self, operation, plan_id=None, resend=None):
         # Checked before Retry.submit writes the pending record, so no phantom request remains.
+        # A request sent again counts like any other: one Plan and one Apply per run.
         if operation in self.submitted:
             raise RunLimit(operation)
         self.submitted.add(operation)
-        return super().submit(operation, plan_id)
+        return super().submit(operation, plan_id, resend)
 
     def run(self):
         try:
@@ -405,6 +410,41 @@ def success_text(server):
             "자동 재시도는 HALT 상태입니다. 타이머 정리: sudo oci-retryctl disable")
 
 
+KST = timedelta(hours=9)
+DAILY_KEPT = 2
+CAPACITY_RESULTS = ("CAPACITY_UNAVAILABLE", "CAPACITY_REPLANNED")
+
+
+def counters(state):
+    return {key: state.get(key, 0) for key in ("plans", "attempts", "submit_429")}
+
+
+def tally(state, now, before, result):
+    """Per-day (KST) counts for the daily summary: what was really submitted and how the runs
+    ended. Kept for two days inside the state file; nothing is sent from here."""
+    day = (now + KST).strftime("%Y-%m-%d")
+    daily = state.get("daily") if isinstance(state.get("daily"), dict) else {}
+    row = dict(daily.get(day) or {})
+    after = counters(state)
+    for name, key in (("plans", "plans"), ("applies", "attempts"), ("rate", "submit_429")):
+        row[name] = row.get(name, 0) + max(0, after[key] - before[key])
+    if result == "RATE_LIMITED":
+        row["rate"] += 1
+    row["capacity"] = row.get("capacity", 0) + (result in CAPACITY_RESULTS)
+    row["runs"] = row.get("runs", 0) + 1
+    row["last"] = result
+    daily[day] = row
+    state["daily"] = {key: daily[key] for key in sorted(daily)[-DAILY_KEPT:]}
+
+
+def summary_lines(state):
+    daily = state.get("daily") if isinstance(state.get("daily"), dict) else {}
+    return [f"요약 {day}(KST) · 실행 {row.get('runs', 0)}회 · Plan 제출 {row.get('plans', 0)} · "
+            f"Apply 제출 {row.get('applies', 0)} · 용량 부족 {row.get('capacity', 0)} · "
+            f"429 {row.get('rate', 0)} · 마지막 결과 {row.get('last', '없음')}"
+            for day, row in sorted(daily.items()) if isinstance(row, dict)]
+
+
 def execute(env, store, target, approval, since, started):
     """Returns (result, terminal, kind) where kind marks retryable error streaks."""
     state = store.data
@@ -417,6 +457,8 @@ def execute(env, store, target, approval, since, started):
         return result, result in core.TERMINAL, None
     except core.Halt as error:
         return error.args[0], True, None
+    except core.Throttled:
+        return "SUBMIT_THROTTLED", False, "submit_rate"
     except core.Ambiguous:
         return "JOB_IN_PROGRESS", False, None
     except core.AuthUnavailable:
@@ -495,7 +537,9 @@ def locked_run(env, paths, now, started, clock):
         if alerts.due("DISK_LOW", now):
             send(env, f"DISK_LOW · 여유 {free_mb(paths.state)} MB · " + REASONS["DISK_LOW"])
         return 1
-    cooldown = parse_time((state.get("rate_limit") or {}).get("until"))
+    waits = [parse_time((state.get(key) or {}).get("until"))
+             for key in ("rate_limit", "submit_throttle")]
+    cooldown = max((moment for moment in waits if moment), default=None)
     if cooldown and now < cooldown:
         report("COOLDOWN", state)
         return 0
@@ -523,8 +567,10 @@ def locked_run(env, paths, now, started, clock):
     except StateError:
         return state_failure(env, paths, "STATE_UNWRITABLE", now)
 
+    before = counters(state)
     result, terminal, kind = execute(env, store, target, approval, since, started)
     finished = core.utcnow()
+    tally(state, now, before, result)
 
     if kind != "auth":
         state.pop("auth_unavailable", None)
@@ -535,6 +581,15 @@ def locked_run(env, paths, now, started, clock):
                                "until": (finished + timedelta(minutes=minutes)).isoformat()}
     else:
         state.pop("rate_limit", None)
+    throttles = None
+    if kind == "submit_rate":
+        throttles = state.get("submit_throttle", {}).get("strikes", 0) + 1
+        minutes = SUBMIT_COOLDOWN_MINUTES[min(throttles, len(SUBMIT_COOLDOWN_MINUTES)) - 1]
+        state["submit_throttle"] = {"strikes": throttles}
+        if minutes:
+            state["submit_throttle"]["until"] = (finished + timedelta(minutes=minutes)).isoformat()
+    else:
+        state.pop("submit_throttle", None)
     streak = None
     if kind == "transient":
         streak = state["transient_streak"] = state.get("transient_streak", 0) + 1
@@ -554,6 +609,9 @@ def locked_run(env, paths, now, started, clock):
                   "확인: sudo oci-retryctl status", state)
     elif kind == "rate" and state["rate_limit"]["strikes"] == STREAK_ALERT:
         send(env, "RATE_LIMITED · 429가 연속되어 대기 시간을 늘렸습니다", state)
+    elif throttles == STREAK_ALERT:
+        send(env, f"SUBMIT_THROTTLED · Plan 요청 429가 {throttles}회 연속 · 재시도 간격을 늘렸습니다",
+             state)
     elif streak == STREAK_ALERT:
         send(env, f"TRANSIENT_ERROR · OCI 조회 오류 {streak}회 연속 · 제출된 요청 없음", state)
     if not terminal:
@@ -643,6 +701,7 @@ def status_lines(env, paths, now):
         pending = state.get("pending")
         lines.append("대기 요청 · " + (f"{pending.get('operation')} ({pending.get('time', '')[:16]} UTC)"
                                     if pending else "없음"))
+        lines.extend(summary_lines(state))
         if state.get("server"):
             server = state["server"]
             lines.append(f"서버 · {server['name']} · {server['ip'] or '공인 IP 미할당'} · "
@@ -889,7 +948,27 @@ class MicroCheck(core.Check):
                     f" · 최근 {core.time_pair(latest)}" if latest else ""))
                 if self.since and latest and latest >= self.since:
                     self.items.append(("활성화 이후 GitHub Job", "MODE_CONFLICT", False))
+            self.stack_count()
         return self.result()
+
+    def stack_count(self):
+        """The job policy is not tied to one stack, so a second stack is worth a warning. A
+        listing that cannot be read is said to be unread and never fails the check."""
+        name = "Stack 수(정책이 Stack을 한정하지 않음)"
+        self.log.begin(name)
+        try:
+            target = json.loads(self.env["OCI_TARGET"])
+            places = dict.fromkeys((target["compartment"], self.api.tenancy))
+            stacks = {stack.id for place in places
+                      for stack in self.api.pages(self.api.rm.list_stacks, compartment_id=place)
+                      if stack.lifecycle_state != "DELETED"}
+        except Exception as error:
+            outcome = f"확인 불가 · {core.failure_kind(error)}"
+        else:
+            outcome = (f"{len(stacks)}개" if len(stacks) <= 1 else
+                       f"경고 · {len(stacks)}개 · Micro의 PLAN·APPLY 권한이 다른 Stack에도 적용됩니다")
+        self.items.append((name, outcome, None))
+        self.log.end(name, outcome)
 
 
 def with_time_limit(seconds, action):

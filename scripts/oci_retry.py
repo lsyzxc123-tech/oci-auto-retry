@@ -61,6 +61,16 @@ class Ambiguous(Exception):
     pass
 
 
+class Throttled(Ambiguous):
+    """A Plan request answered with HTTP 429. Its record stays, marked, so a later run sends
+    the same request again (same name, same retry token) instead of waiting it out."""
+
+
+# A throttled Plan request is only sent again while its retry token is far from its documented
+# 24-hour life; past this it is released like any other unseen Plan request.
+THROTTLED_KEEP = timedelta(hours=2)
+
+
 class StateUnwritable(Exception):
     """The ledger could not be written, so this run must not reach OCI or record a halt."""
 
@@ -227,6 +237,7 @@ def validate_plan(plan, target):
             require(not any(values[0].get(field) for field in known))
             require(all(not values[0].get(field) or unset_in_config(expressions, field, block)
                         for field in computed))
+    return len(creates)
 
 
 def api_status(error):
@@ -264,6 +275,12 @@ def can_wait_for_existing_job(error):
         return False
     return (type(error).__name__ == "RequestException"
             or getattr(error, "status", None) in {409, 429, 502, 503, 504})
+
+
+def tail(identifier):
+    """An identifier as its last six characters, for log lines."""
+    text = str(identifier or "")
+    return "…" + text[-6:] if text else "-"
 
 
 def job_failure(log):
@@ -481,7 +498,7 @@ class OCI:
         self.reviewed_archive(target, job_id)
         payload = read_payload(self.rm.get_job_tf_plan(job_id, tf_plan_format="JSON"))
         try:
-            validate_plan(json.loads(payload), target)
+            return validate_plan(json.loads(payload), target)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise Halt("PLAN_VALIDATION_FAILED") from None
 
@@ -606,8 +623,10 @@ class Retry:
         limit = self.work_deadline if work else self.deadline
         return time.monotonic() + seconds < limit
 
-    def submit(self, operation, plan_id=None):
-        name = self.job_prefix + str(uuid.uuid4())
+    def submit(self, operation, plan_id=None, resend=None):
+        # A throttled Plan request is sent again under its own name, which is also its retry
+        # token, so OCI can recognise it if the first one was accepted after all.
+        name = resend["name"] if resend else self.job_prefix + str(uuid.uuid4())
         # Stage 1, local: the request is built and serialized before anything is recorded. A
         # failure here is a program error and nothing has been sent, so no pending record is
         # written (an earlier one is left alone) and the run halts instead of trying again.
@@ -622,6 +641,8 @@ class Retry:
         if plan_id:
             pending["plan_id"] = plan_id
             self.state["attempts"] = self.state.get("attempts", 0) + 1
+        else:
+            self.state["plans"] = self.state.get("plans", 0) + 1
         self.state["pending"] = pending
         self.store.save()
         # Stage 2, the request itself. Whatever is raised from here on, of whatever type, may
@@ -633,7 +654,14 @@ class Retry:
             status = api_status(error)
             if status in {"AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR"}:
                 raise Halt(status) from None
-            # A timeout, 409, 429 or 5xx can leave the submission outcome unknown.
+            if getattr(error, "status", None) == 429:
+                self.state["submit_429"] = self.state.get("submit_429", 0) + 1
+                if operation == "PLAN":
+                    pending["throttled"] = (resend or {}).get("throttled", 0) + 1
+                self.store.save()
+                if operation == "PLAN":
+                    raise Throttled from None
+            # A timeout, 409 or 5xx (and a 429 on an Apply) can leave the outcome unknown.
             raise Ambiguous from None
         require(job.stack_id == self.api.stack_id and job.display_name == name
                 and job.operation == operation and job.id, "UNKNOWN_ERROR")
@@ -707,6 +735,16 @@ class Retry:
                                          "operation": "APPLY", "time": timestamp(),
                                          "external": True}
             return "JOB_IN_PROGRESS"
+        resend = None
+        if (pending and not pending.get("id") and pending["operation"] == "PLAN"
+                and pending.get("throttled") and not instances
+                and not any(job.display_name == pending["name"] for job in jobs)):
+            # OCI answered this Plan request with 429 and no job of that name exists. It is
+            # sent again below, after every pre-submit check, as this run's one Plan request.
+            if utcnow() - datetime.fromisoformat(pending["time"]) > THROTTLED_KEEP:
+                self.state.pop("pending")
+                return "JOB_IN_PROGRESS"
+            resend, pending = pending, None
         if pending:
             if pending.get("id"):
                 job = self.api.job(pending["id"])
@@ -746,7 +784,7 @@ class Retry:
             self.api.reviewed_archive(self.target)
             if not self.available(12, work=True):
                 return "JOB_IN_PROGRESS"
-            job = self.submit("PLAN")
+            job = self.submit("PLAN", resend=resend)
             pending = self.state["pending"]
         job = self.poll(job)
         if job.lifecycle_state in ACTIVE:
@@ -759,7 +797,9 @@ class Retry:
             raise Halt("PLAN_VALIDATION_FAILED")
         if not self.available(40, work=True):
             return "JOB_IN_PROGRESS"
-        self.api.validate(job.id, self.target)
+        creates = self.api.validate(job.id, self.target)
+        # One line for the journal: what was validated. Identifiers are cut to their tail.
+        print(f"plan_validated creates={creates} plan={tail(job.id)}")
         self.api.reviewed_archive(self.target)
         inventory = self.api.inspect(self.target)
         if inventory[0]:
@@ -772,6 +812,9 @@ class Retry:
         if not self.available(20, work=True):
             return "JOB_IN_PROGRESS"
         apply = self.submit("APPLY", job.id)
+        sent = self.state["pending"].get("plan_id")
+        print(f"apply_submitted plan={tail(sent)} "
+              f"plan_id_match={'yes' if sent == job.id else 'no'}")
         return self.finish_apply(apply, [], self.state["pending"])
 
     def finish_apply(self, job, instances, pending):

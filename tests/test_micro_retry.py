@@ -459,6 +459,196 @@ class ErrorTests(MicroCase):
         self.assertIn("MODE_CONFLICT", self.sent[-1])
 
 
+class RecordingOCI(FakeOCI):
+    """Notes the name of every request that is sent, including the refused ones."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.sent_names = []
+        self.refuse = []
+        self.validated = 1
+
+    def submit(self, operation, name, plan_id=None):
+        self.sent_names.append((operation, name))
+        if self.refuse:
+            raise self.refuse.pop(0)
+        return super().submit(operation, name, plan_id)
+
+    def validate(self, *args):
+        return self.validated
+
+
+def throttle():
+    return base.FakeServiceError(429, "TooManyRequests")
+
+
+class ThrottledPlanTests(MicroCase):
+    """A Plan request answered with 429 is sent again at a later scheduled run, as the same
+    request. Nothing else about unclear submissions changes."""
+
+    def setUp(self):
+        super().setUp()
+        self.api = RecordingOCI()
+
+    def test_throttled_plan_is_kept_and_sent_again_at_the_next_run_under_the_same_name(self):
+        self.api.refuse = [throttle()]
+        self.assertEqual(self.go(), 0)
+        self.assertIn("result=SUBMIT_THROTTLED", self.last_line())
+        state = self.state()
+        first = state["pending"]["name"]
+        self.assertEqual((state["pending"]["operation"], state["pending"]["throttled"]), ("PLAN", 1))
+        self.assertNotIn("until", state["submit_throttle"])
+        self.assertNotIn("halt", state)
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.api.sent_names, [("PLAN", first)])     # no resend inside the run
+
+        self.assertEqual(self.go(after=20), 0)
+        self.assertEqual([op for op, _ in self.api.sent_names], ["PLAN", "PLAN", "APPLY"])
+        self.assertEqual(self.api.sent_names[1], ("PLAN", first))     # same name = same token
+        self.assertEqual(self.api.submitted, ["PLAN", "APPLY"])
+        state = self.state()
+        self.assertNotIn("submit_throttle", state)
+        self.assertEqual(state["last"], "CAPACITY_UNAVAILABLE")
+
+    def test_resend_is_the_runs_only_plan_request(self):
+        self.api.refuse = [throttle()]
+        self.go()
+        self.go(after=20)
+        plans = [name for op, name in self.api.sent_names[1:] if op == "PLAN"]
+        self.assertEqual(len(plans), 1)
+
+    def test_consecutive_throttles_space_out_and_alert_once(self):
+        self.api.refuse = [throttle() for _ in range(4)]
+        self.go()                                   # 1st: next run retries
+        self.go(after=20)                           # 2nd: skip one run
+        self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
+        self.assertEqual(self.go(after=20), 0)
+        self.assertEqual(self.made, 0)
+        self.assertIn("COOLDOWN", self.last_line())
+        self.go(after=20)                           # 3rd: alert, skip two runs
+        state = self.state()
+        self.assertEqual(state["submit_throttle"]["strikes"], 3)
+        self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
+        for _ in range(2):
+            self.go(after=20)
+            self.assertEqual(self.made, 0)
+        self.go(after=20)                           # 4th
+        self.assertEqual(self.state()["submit_throttle"]["strikes"], 4)
+        self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
+        names = {name for _, name in self.api.sent_names}
+        self.assertEqual(len(names), 1)             # always the same request
+        self.assertEqual(len(self.api.sent_names), 4)
+        self.assertNotIn("halt", self.state())
+
+    def test_job_that_did_appear_is_adopted_and_not_sent_again(self):
+        self.api.refuse = [throttle()]
+        self.go()
+        name = self.state()["pending"]["name"]
+        self.api.records[name] = NS(id=name, operation="PLAN", lifecycle_state="ACCEPTED",
+                                    display_name=name, stack_id="stack",
+                                    time_created=retry.utcnow())
+        self.go(after=20)
+        self.assertEqual(self.api.sent_names.count(("PLAN", name)), 1)
+        self.assertEqual([op for op, _ in self.api.sent_names][:2], ["PLAN", "APPLY"])
+
+    def test_old_throttled_request_is_released_not_sent_again(self):
+        self.api.refuse = [throttle()]
+        self.go()
+        state = self.state()
+        state["pending"]["time"] = (NOW - timedelta(hours=3)).isoformat()
+        state.pop("submit_throttle")
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.go(after=20)
+        self.assertEqual(len(self.api.sent_names), 1)
+        self.assertNotIn("pending", self.state())
+
+    def test_other_unclear_plan_errors_keep_the_thirty_minute_rule(self):
+        for error in (base.FakeServiceError(503, "ServiceUnavailable"), TimeoutError("x")):
+            with self.subTest(error=type(error).__name__):
+                (self.state_dir / "state.json").write_text('{"version": 1}')
+                self.api = RecordingOCI()
+                self.clock = NOW
+                self.api.refuse = [error]
+                self.assertEqual(self.go(), 0)
+                self.assertIn("result=JOB_IN_PROGRESS", self.last_line())
+                self.assertNotIn("throttled", self.state()["pending"])
+                self.go(after=20)
+                self.assertEqual(len(self.api.sent_names), 1)       # waited, nothing sent
+                self.assertIn("pending", self.state())
+                self.go(after=20)                                   # 40 minutes: released
+                self.assertNotIn("pending", self.state())
+                self.assertEqual(len(self.api.sent_names), 1)
+
+    def test_throttled_apply_is_never_sent_again(self):
+        self.api.refuse = [None]
+        original = RecordingOCI.submit
+
+        def submit(api, operation, name, plan_id=None):
+            if operation == "APPLY":
+                api.sent_names.append((operation, name))
+                raise throttle()
+            api.refuse = []
+            return original(api, operation, name, plan_id)
+        with patch.object(RecordingOCI, "submit", submit):
+            self.assertEqual(self.go(), 0)
+            self.assertIn("result=JOB_IN_PROGRESS", self.last_line())
+            pending = self.state()["pending"]
+            self.assertEqual(pending["operation"], "APPLY")
+            self.assertNotIn("throttled", pending)
+            for _ in range(3):
+                self.go(after=20)
+        self.assertEqual([op for op, _ in self.api.sent_names].count("APPLY"), 1)
+        self.assertEqual(self.state()["pending"]["operation"], "APPLY")
+
+
+class RunLogAndSummaryTests(MicroCase):
+    def setUp(self):
+        super().setUp()
+        self.api = RecordingOCI()
+
+    def test_run_log_says_what_was_validated_and_which_plan_was_applied(self):
+        self.go()
+        text = self.output.getvalue()
+        plan = next(name for op, name in self.api.sent_names if op == "PLAN")
+        self.assertIn(f"plan_validated creates=1 plan=…{plan[-6:]}", text)
+        self.assertIn(f"apply_submitted plan=…{plan[-6:]} plan_id_match=yes", text)
+        self.assertNotIn(plan, text)
+        self.assertLess(text.index("plan_validated"), text.index("apply_submitted"))
+
+    def test_capacity_shortage_sends_no_message(self):
+        for _ in range(3):
+            self.go(after=20)
+        self.assertEqual(self.state()["last"], "CAPACITY_UNAVAILABLE")
+        self.assertEqual(self.sent, [])
+
+    def test_success_sends_one_message(self):
+        self.api.apply_result = "success"
+        self.go()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("SUCCESS · ARM 서버 확보", self.sent[0])
+
+    def test_daily_summary_counts_real_requests_by_kst_day(self):
+        self.api.refuse = [throttle()]
+        self.go()                 # 429
+        self.go(after=20)         # Plan + Apply, capacity
+        self.go(after=20)         # Plan + Apply, capacity
+        day = (NOW + timedelta(hours=9)).strftime("%Y-%m-%d")
+        row = self.state()["daily"][day]
+        self.assertEqual((row["runs"], row["plans"], row["applies"], row["capacity"], row["rate"],
+                          row["last"]), (3, 3, 2, 2, 1, "CAPACITY_UNAVAILABLE"))
+        with patch.object(micro, "timer_state", return_value="active"):
+            self.go("heartbeat")
+        text = self.sent[-1]
+        self.assertIn(f"요약 {day}(KST) · 실행 3회 · Plan 제출 3 · Apply 제출 2 · 용량 부족 2 · "
+                      "429 1 · 마지막 결과 CAPACITY_UNAVAILABLE", text)
+        self.assertEqual(len(self.sent), 1)
+
+    def test_only_two_days_of_summary_are_kept(self):
+        for _ in range(3):
+            self.go(after=24 * 60)
+        self.assertEqual(len(self.state()["daily"]), 2)
+
+
 class TelegramTests(MicroCase):
     def test_delivery_failure_never_changes_the_result(self):
         self.api.apply_result = "success"
@@ -604,6 +794,31 @@ class CheckTests(MicroCase):
         self.assertIn("실패 · 자동화 서버 Shape", text)
         self.assertIn("MODE_CONFLICT", text)
         self.assertIn("CHECK_FAILED", text)
+
+    def stacks(self, *states):
+        api = base.read_only_api()
+        api.rm.list_stacks.return_value = NS(data=[
+            NS(id=f"ocid1.ormstack.oc1..s{i}", lifecycle_state=state)
+            for i, state in enumerate(states)], next_page=None)
+        return api
+
+    def test_check_warns_when_there_is_more_than_one_stack(self):
+        self.assertEqual(self.check(self.stacks("ACTIVE", "ACTIVE", "DELETED")), 0)
+        text = self.output.getvalue()
+        self.assertIn("정보 · Stack 수(정책이 Stack을 한정하지 않음) · 경고 · 2개", text)
+        self.assertIn("CHECK_PASSED", text)
+
+    def test_check_with_one_stack_has_no_warning(self):
+        self.assertEqual(self.check(self.stacks("ACTIVE")), 0)
+        text = self.output.getvalue()
+        self.assertIn("Stack 수(정책이 Stack을 한정하지 않음) · 1개", text)
+        self.assertNotIn("경고 · ", text)
+
+    def test_unreadable_stack_list_is_unread_and_does_not_fail_the_check(self):
+        api = base.read_only_api()
+        api.rm.list_stacks.side_effect = base.FakeServiceError(404, "NotAuthorizedOrNotFound")
+        self.assertEqual(self.check(api), 0)
+        self.assertIn("Stack 수(정책이 Stack을 한정하지 않음) · 확인 불가", self.output.getvalue())
 
     def test_check_reports_iam_gaps_without_halting(self):
         api = base.read_only_api()
