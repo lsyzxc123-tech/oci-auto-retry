@@ -1,3 +1,2 @@
-mode=dry-run
-plan=clear-halt
-approved=2026-11-27 KST read-only dry-run for the clear-halt plan hash after the fix-policy mode was added
+mode=inspect
+approved=2026-11-27 KST read-only inspect before the approved fix-policy run (080350)
