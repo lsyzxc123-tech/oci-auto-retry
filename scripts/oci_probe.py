@@ -72,6 +72,23 @@ def mask(value):
     return text
 
 
+FAILED_JOBS_READ = 2
+ERROR_LINE_LIMIT = 200
+
+
+def first_error(log):
+    """The first error line of a Terraform job log, safe to print: colour codes dropped, OCIDs
+    and IPv4 addresses masked, cut to a fixed length."""
+    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    found = re.search(r"(?im)error:\s*([^\r\n]+)", log)
+    if not found:
+        return "오류 줄 없음"
+    line = re.sub(r"ocid1\.[A-Za-z0-9._-]+", lambda m: mask(m.group(0)), found.group(1))
+    line = re.sub(r"\b\d+\.\d+\.\d+\.\d+\b", lambda m: mask(m.group(0)), line)
+    line = re.sub(r"\s+", " ", line).strip()
+    return line if len(line) <= ERROR_LINE_LIMIT else line[:ERROR_LINE_LIMIT] + "…"
+
+
 def ad_suffix(name):
     return str(name).split(":")[-1]
 
@@ -401,8 +418,23 @@ class Probe:
                 created = getattr(job, "time_created", None)
                 r.row(f"최근 Job · {core.time_pair(created) if created else '?'}",
                       f"{getattr(job, 'operation', '?')} · {job.lifecycle_state}")
+            for job in [j for j in jobs[:5] if j.lifecycle_state == "FAILED"][:FAILED_JOBS_READ]:
+                created = getattr(job, "time_created", None)
+                r.row(f"실패 사유 · {core.time_pair(created) if created else '?'}",
+                      f"{getattr(job, 'operation', '?')} · {self.failure_line(job)}")
         if stack is not None:
             self.step("OCI_TARGET 초안", lambda: self.target_draft(stack))
+
+    def failure_line(self, job):
+        """Read-only: why a failed job failed, as the program's own category plus the first
+        error line of the job log with identifiers and addresses masked. A log that cannot be
+        read is said to be unread; it never fails the probe."""
+        try:
+            log = core.read_payload(self.rm.get_job_logs_content(job.id)).decode(
+                "utf-8", errors="replace")
+        except Exception as error:
+            return f"사유 미확인(로그 읽기 실패 · {core.api_status(error)})"
+        return f"{core.job_failure(log)} · {first_error(log)}"
 
     def target_draft(self, stack):
         """OCI_TARGET inputs from the Stack. Prints resource names and hashes, never values."""

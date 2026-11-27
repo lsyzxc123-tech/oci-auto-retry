@@ -201,6 +201,53 @@ class ProbeRunTests(unittest.TestCase):
         verdict = self.verdict(p.run().text())
         self.assertIn("Micro 배치 가능한 공개 Subnet 있음 · 아니오", verdict)
 
+    def failed_jobs(self, log=None, error=None):
+        jobs = [NS(id=f"ocid1.ormjob.oc1..job{i}", display_name=f"oci-micro-{i}", operation=op,
+                   lifecycle_state=state, time_created=NOW)
+                for i, (op, state) in enumerate((("APPLY", "FAILED"), ("PLAN", "SUCCEEDED"),
+                                                 ("APPLY", "FAILED"), ("APPLY", "FAILED")))]
+        p = fake_probe()
+        p.rm.list_jobs.return_value = page(*jobs)
+        if error is not None:
+            p.rm.get_job_logs_content.side_effect = error
+        else:
+            p.rm.get_job_logs_content.return_value = NS(data=log.encode())
+        return p
+
+    def test_failed_job_shows_category_and_masked_first_error_line(self):
+        log = ("\x1b[31mError: 500-InternalError, Out of host capacity.\x1b[0m for "
+               "ocid1.instance.oc1.ap-osaka-1.abcdefsecretsuffix at 10.0.0.25\nnext line\n")
+        p = self.failed_jobs(log)
+        text = p.run().text()
+        self.assertIn("CAPACITY_UNAVAILABLE · 500-InternalError, Out of host capacity.", text)
+        self.assertIn("…suffix", text)
+        self.assertIn("10.0.x.x", text)
+        self.assertNotIn("abcdefsecret", text)
+        self.assertNotIn("10.0.0.25", text)
+        self.assertNotIn("next line", text)
+        self.assertEqual(text.count("- 실패 사유 · "), probe.FAILED_JOBS_READ)
+        self.assertEqual(p.rm.get_job_logs_content.call_count, probe.FAILED_JOBS_READ)
+
+    def test_failed_job_line_is_cut_and_other_errors_are_named(self):
+        p = self.failed_jobs("Error: 404-NotAuthorizedOrNotFound " + "x" * 500 + "\n")
+        text = p.run().text()
+        line = next(l for l in text.splitlines() if l.startswith("- 실패 사유 · "))
+        self.assertIn("PERMISSION_ERROR", line)
+        self.assertLess(len(line), 330)
+        self.assertTrue(line.endswith("…"))
+
+    def test_unreadable_job_log_is_reported_as_unread_without_failing_the_probe(self):
+        p = self.failed_jobs(error=RuntimeError("secret-marker"))
+        text = p.run().text()
+        self.assertIn("사유 미확인(로그 읽기 실패", text)
+        self.assertNotIn("secret-marker", text)
+        self.assertIn("확인 실패 항목 수 · 0", text)
+
+    def test_no_failed_job_reads_no_log(self):
+        p = fake_probe()
+        p.run()
+        p.rm.get_job_logs_content.assert_not_called()
+
     def test_target_draft_prints_names_and_hashes_only(self):
         import hashlib
 
