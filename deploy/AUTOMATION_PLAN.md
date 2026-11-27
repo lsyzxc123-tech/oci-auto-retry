@@ -377,6 +377,33 @@ GitHub 쪽 재시도:
 | `diagnose` | 45880637532 | `8390b78fc5434223557e0165a6434bf41c27840b9b87d24cebcee81ea8c543a6` |
 | `deactivate` | 45880891101 | `053232932b9c2b7a35a8a4750eb7699e492e66eadda5b3d0d68c0dd9c21188cc` |
 
+### diagnose 실행 결과와 원인(2026-11-27 08:31–08:43 KST, run 45911537555)
+
+해시 `8390b78f…`로 1회 실행, 결과 **완료**. 진단 21/21항목 수집, 키 정리 5개 항목 확인, 서버 코드 7개 파일이 저장소와 같음.
+
+- 타이머 정상(enabled/active). 재시도 서비스 16회 시작·16회 정상 종료, 매번 2–4초.
+- 16회 모두 `result=JOB_IN_PROGRESS attempts=0`. `pending`이 PLAN → PLAN → 없음으로 반복(제출 시도 6회).
+- OCI에 Micro가 제출한 Plan·Apply 0건. 상태 파일의 대기 기록에 Job ID 없음.
+- 제출 전 조건(활성화 ACTIVE, 승인 2026-11·2026-12, 대상 설정, 디스크, 대기, HALT)은 모두 통과. 권한·잠금·OOM·격리 거부·인증 실패 없음.
+- **원인**: `scripts/oci_retry.py`가 Job 요청에 응답용 모델(`PlanJobOperationDetails`, `ApplyJobOperationDetails`)을 넣었습니다. SDK 2.192.0은 직렬화 단계에서 `TypeError`를 내고 요청을 보내지 않습니다. 이 오류가 "제출 결과 불명"으로 처리돼 조용히 반복됐습니다. 같은 SDK 버전으로 로컬에서 재현했습니다.
+
+### 요청 모델·오류 처리 수정과 update 모드(2026-11-27 08:45–09:02 KST)
+
+코드·테스트·드라이런만 했습니다. 서버에는 반영하지 않았습니다. 테스트는 598개 통과, 2개 건너뜀입니다.
+
+- 요청 모델을 `CreatePlanJobOperationDetails`, `CreateApplyJobOperationDetails`로 교체.
+- 제출을 두 단계로 나눔: 요청을 만들어 직렬화해 보는 단계(실패 시 대기 기록 없이 `SUBMIT_INVALID` HALT·Telegram)와 전송 단계(어떤 오류든 대기 기록 유지).
+- journal에 오류 종류·상태·위치만 기록(`submit_error …`, `run_error …`).
+- 새 테스트는 SDK의 HTTP 세션만 가짜로 바꿔 직렬화 경로를 실제로 지납니다. 수정 전 코드에서는 16개가 실패했습니다.
+- 새 모드 `update`: ACTIVE 서버의 프로그램 갱신. 재시도가 쉬는 중이고 진행 중 Job이 0건일 때만 설치, `install.sh`가 실행 잠금을 쥠, 기록·타이머 보존 확인, 실패 시 잠금을 쥔 채 이전 릴리스 복구 또는 안전 중단.
+
+| 계획 | run | plan_sha256 |
+| --- | --- | --- |
+| `update` | 45914059435 | `17811a31e145083f2a81f0cd82c51e67a4adabc27840077c9b853f69d06d47db` |
+| `deactivate` | 45914255043 | `5a1be88840abf6a6b769bc284b2849bcdda66013a3a7704bb6de7c3369c40887` |
+
+이전 해시(`8390b78f…` diagnose, `05323293…` deactivate)는 코드 변경으로 더 이상 맞지 않습니다.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
