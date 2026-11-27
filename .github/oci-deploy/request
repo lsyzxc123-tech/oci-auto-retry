@@ -1,3 +1,3 @@
-mode=dry-run
-plan=activate
-approved=2026-11-27 KST read-only re-check of the activate plan hash, cost and invoices before the approved run
+mode=activate
+plan_sha256=3b27700d50eb5baf427f4a8db7259854273d69fa14c1af3615fe448c9dbf9e40
+approved=2026-11-27 KST activation of the retry timer with the updated program, one run
