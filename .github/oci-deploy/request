@@ -1,3 +1,3 @@
 mode=dry-run
-plan=update
-approved=2026-11-27 KST read-only dry-run for the update plan hash (nothing runs on the server)
+plan=deactivate
+approved=2026-11-27 KST read-only dry-run for the deactivate plan hash after the request-model fix
