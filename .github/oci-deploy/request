@@ -1,3 +1,3 @@
-mode=activate
-plan_sha256=9e00c1b5de265705734b5b96deea1cb5072e0ff75ae40891674e7dc5bab275af
-approved=2026-11-28 KST activation of the automatic retry on release 5ed25d9c6e1e, one run
+mode=dry-run
+plan=diagnose
+approved=2026-11-28 KST read-only dry-run of the diagnose plan (hash only, nothing runs on the server)
