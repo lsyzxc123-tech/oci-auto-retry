@@ -1,3 +1,2 @@
-mode=dry-run
-plan=diagnose
-approved=2026-11-27 KST read-only dry-run for the diagnose plan hash with the current code (nothing runs on the server)
+mode=inspect
+approved=2026-11-27 KST read-only inspect: cost, invoices, IAM policy and dynamic group as registered
