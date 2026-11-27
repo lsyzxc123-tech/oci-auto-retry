@@ -532,6 +532,14 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - 켠 채 update의 남은 경로: 설치가 끝난 뒤 점검·복구 전에 연결이 끊기면 점검 전 릴리스가 다음 예약 실행에 쓰임(`test_lost_connection_after_installation_is_reported_as_unconfirmed`가 "보고됨"만 고정).
 - 22:20 실행: Micro의 세 번째 시도, Apply 22:21:02 CAPACITY_UNAVAILABLE(update Dry-run 출력).
 
+### 개선 묶음 반영: 끄고 갱신(2026-11-27 23:25 – 2026-11-28 00:25 KST)
+
+- 사전 확인: 두 해시 일치(23:26·23:27 Dry-run), 비용 0.00, 미납 0, A1 0. 23:43 조사에서 23:40 실행의 새 Job이 없어 대기 요청을 배제하지 못해 시작하지 않음. 00:03 조사에서 00:00 실행이 Plan → Apply(용량 부족 00:02:24)로 끝난 것을 확인하고 시작.
+- deactivate `e8eab85d…`(run 46021724940): 00:09:29 DISABLED, 타이머 disabled/inactive, 대기 요청 없음, 누적 48회·Apply 5회, 진행 중 Job 0건, 키 회수 5항목 확인.
+- update `69a831a9…`(run 46022892930): 릴리스 1e420dd4c849 → 5ed25d9c6e1e, 가상환경 66a61cbd6983 → 372d3093bbd2. check·security·status PASS, 서버 코드 저장소와 같음, 승인·활성화·대상 기록 변경 없음, Stack 수 1개, 키 회수 5항목 확인.
+- activate Dry-run `9e00c1b5…b275af`(run 46024443884): 진행 가능. 실행하지 않음, 승인 대기. 서버는 DISABLED.
+- 22:20 이후 Micro의 시도: 22:20, 22:40, 00:00(모두 Apply 용량 부족). 23:00–23:40에는 Job 없음(사유는 갱신 전 로그로 미확인).
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
