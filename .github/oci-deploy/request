@@ -1,3 +1,3 @@
 mode=dry-run
-plan=deactivate
-approved=2026-11-27 KST read-only dry-run (resets the request file after the diagnosis; nothing runs on the server)
+plan=clear-halt
+approved=2026-11-27 KST read-only dry-run for the clear-halt plan hash (nothing runs on the server)

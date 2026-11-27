@@ -155,7 +155,8 @@ Allow dynamic-group oci-retry-micro to read virtual-network-family in compartmen
 #    않으므로 문서 권고대로 read orm-jobs를 조건 없이 따로 둡니다.
 Allow dynamic-group oci-retry-micro to read orm-jobs in compartment <STACK_COMPARTMENT>
 Allow dynamic-group oci-retry-micro to use orm-stacks in compartment <STACK_COMPARTMENT>
-Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where all {target.stack.id = '<STACK_OCID>', any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}}
+Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where all {target.stack.id = '<STACK_OCID>', target.job.operation = 'PLAN'}
+Allow dynamic-group oci-retry-micro to manage orm-jobs in compartment <STACK_COMPARTMENT> where all {target.stack.id = '<STACK_OCID>', target.job.operation = 'APPLY'}
 
 # D. Apply가 인스턴스 하나를 만드는 데 필요한 최소 권한(삭제·변경 없음)
 Allow dynamic-group oci-retry-micro to manage instances in compartment <TARGET_COMPARTMENT> where any {request.permission = 'INSTANCE_CREATE', request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}
@@ -282,6 +283,12 @@ sudo oci-retryctl status                          # 상태 요약
   - 이 단계에서 실패하면 요청이 나가지 않은 것이 확실하므로 대기 기록을 쓰지 않고 `SUBMIT_INVALID`로 HALT하며 Telegram으로 알립니다.
   - 전송 단계에서 생긴 오류는 종류와 관계없이 대기 기록을 유지합니다(시간 초과, 응답 유실, 409, 5xx). 같은 요청을 다시 보내지 않습니다.
   - journal에는 `submit_error stage=… type=… status=… code=… at=파일:줄`만 남깁니다. 오류 메시지는 남기지 않습니다.
+- **Job 권한 문장**: PLAN과 APPLY를 조건 하나씩의 두 문장으로 둡니다. `all { …, any { … } }`처럼 조건을 중첩한 문장은 실제 Job 생성에서 404로 거부됐고, 정책 문서에도 중첩 형태가 없습니다.
+- **HALT 해제(clear-halt)**: `mode=dry-run` + `plan=clear-halt`로 해시를 받고, `mode=clear-halt` + `plan_sha256`으로 실행합니다.
+  - HALT 사유가 `PERMISSION_ERROR`일 때만 해제합니다. 다른 사유는 거부합니다.
+  - 재시도 서비스가 쉬는 중이고 진행 중인 Stack Job이 0건일 때만 실행합니다.
+  - 승인·대상·활성화 기록, 타이머, 대기 요청 기록을 그대로 둡니다. 실행을 시작하지 않고 Plan·Apply를 제출하지 않습니다.
+  - 해제 뒤의 동작은 예약 실행이 정합니다. OCI에 없는 Plan 요청 기록은 30분이 지나야 풀립니다.
 - **예약 실행 진단(diagnose)**: `mode=dry-run` + `plan=diagnose`로 해시를 받고, `mode=diagnose` + `plan_sha256`으로 실행합니다.
   - 타이머의 마지막·다음 실행 시각, 재시도 서비스의 종료 코드와 journal, 활성화·승인 기록과 권한, 상태 파일, 잠금, 보안 격리 설정을 읽습니다.
   - 프로그램을 갱신하지 않고, unit을 시작하지 않고, 설정·기록·활성화 상태를 바꾸지 않습니다. 서버에서 OCI를 호출하지 않습니다.

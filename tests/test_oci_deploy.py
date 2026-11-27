@@ -181,9 +181,16 @@ class DryRunTests(unittest.TestCase):
                           "manage virtual-network", "manage orm-stacks", "use instances"):
             self.assertNotIn(forbidden, joined)
         manage = [s for s in statements if " manage " in s]
-        self.assertEqual(len(manage), 2)
+        self.assertEqual(len(manage), 3)
         self.assertTrue(all(" where " in s for s in manage))
-        self.assertIn(f"target.stack.id = '{STACK}'", manage[0])
+        jobs = [s for s in manage if " orm-jobs " in s]
+        self.assertEqual(len(jobs), 2)          # one flat statement per operation, same stack
+        self.assertTrue(all(f"target.stack.id = '{STACK}'" in s for s in jobs))
+        self.assertEqual([s.rsplit("target.job.operation = ", 1)[1] for s in jobs],
+                         ["'PLAN'}", "'APPLY'}"])
+        for statement in statements:            # no condition block inside another one
+            self.assertLessEqual(statement.count("{"), 1, statement)
+        self.assertNotIn("destroy", joined)
         for verb in ("use vnics", "use subnets"):
             line = next(s for s in statements if verb in s)
             self.assertIn("request.permission", line)

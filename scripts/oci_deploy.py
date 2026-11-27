@@ -29,6 +29,9 @@ update    Program update on a Micro whose retry may be ACTIVE. The retry must be
           skips itself. Approval and activation records and the timer must come through
           unchanged. If anything cannot be confirmed the previous release is restored under the
           same lock, or else the retry is stopped (dry-run with plan=update).
+clear-halt  Releases the halt on the Micro, only when its reason is PERMISSION_ERROR, the retry
+          is idle and no Stack job is in progress. Approval, target and activation records, the
+          timer and the pending record are left as they are; nothing is run or submitted.
 diagnose  Read-only diagnosis of the scheduled retry runs on the Micro: timer, service results,
           journal, records and their permissions. No program update, no unit is started, no
           setting or state changes; the one-time key is the only thing added and removed.
@@ -125,12 +128,16 @@ VERIFY_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 300, 300],
 #   approve        verify (no program update), then one month's usage approval is recorded
 #   deactivate     emergency stop: needs only the Micro itself, no check, Telegram or approval
 #   diagnose       reads how the scheduled retry runs went; installs and changes nothing
+#   clear-halt     releases a PERMISSION_ERROR halt only; records and pending are kept
 #   update         verify for a Micro that may be ACTIVE: idle retry, run lock, records kept,
 #                  previous release restored (or the retry stopped) when it cannot be confirmed
 CHECK_ONLY_MODES = ("verify", "telegram-test", "activate", "approve", "update")
 # Plans that need only the Micro itself: their pre-check reads nothing else, so cost, jobs in
 # progress or the Stack's state can neither block them nor be touched by them.
-MICRO_ONLY_MODES = ("deactivate", "diagnose")
+MICRO_ONLY_MODES = ("deactivate", "diagnose", "clear-halt")
+# The only halt this tool releases: OCI refused a request for lack of permission, and the
+# policy has since been corrected by hand. Any other halt needs a person to look at it.
+CLEARABLE_HALT = "PERMISSION_ERROR"
 NO_IAM_MODES = CHECK_ONLY_MODES + MICRO_ONLY_MODES
 EXISTING_MODES = ("resume",) + NO_IAM_MODES
 PLAN_KINDS = NO_IAM_MODES
@@ -314,8 +321,12 @@ def policy_statements(stack_id):
         f"{dg} read virtual-network-family in tenancy",
         f"{dg} read orm-jobs in tenancy",
         f"{dg} use orm-stacks in tenancy",
+        # One flat `all {}` per operation. A nested `any {}` inside `all {}` was refused by OCI
+        # for CreateJob (404), and the policy reference shows no nested form.
         f"{dg} manage orm-jobs in tenancy where all {{target.stack.id = '{stack_id}', "
-        "any {target.job.operation = 'PLAN', target.job.operation = 'APPLY'}}",
+        "target.job.operation = 'PLAN'}",
+        f"{dg} manage orm-jobs in tenancy where all {{target.stack.id = '{stack_id}', "
+        "target.job.operation = 'APPLY'}",
         f"{dg} manage instances in tenancy where any {{request.permission = 'INSTANCE_CREATE', "
         "request.permission = 'INSTANCE_READ', request.permission = 'INSTANCE_INSPECT'}",
         f"{dg} use vnics in tenancy where any {{request.permission = 'VNIC_CREATE', "
@@ -323,6 +334,15 @@ def policy_statements(stack_id):
         f"{dg} use subnets in tenancy where any {{request.permission = 'SUBNET_ATTACH', "
         "request.permission = 'SUBNET_READ'}",
     ]
+
+
+def policy_diff(registered, stack_id):
+    """(missing, extra) against the plan. The order of statements has no meaning in IAM, and
+    spacing is compared exactly: a statement typed differently is reported, not guessed at."""
+    planned = policy_statements(stack_id)
+    registered = [str(item) for item in registered or []]
+    return ([item for item in planned if item not in registered],
+            [item for item in registered if item not in planned])
 
 
 # Files sent to the Micro and run by install.sh.
@@ -801,7 +821,8 @@ class Deploy:
         self.facts["existing_policy"], self.facts["existing_group"] = policies, groups
         self.row(f"Policy {POLICY_NAME}", "있음(내용 비교 후 재사용)" if policies else "없음")
         self.row(f"Dynamic Group {DG_NAME}", "있음(규칙 비교 후 재사용)" if groups else "없음")
-        if policies and policies[0].statements != policy_statements(self.stack_id):
+        if policies and (any(policy_diff(policies[0].statements, self.stack_id))
+                         or len(policies[0].statements) != len(policy_statements(self.stack_id))):
             self.stop("같은 이름의 Policy 내용이 계획과 다릅니다")
         micro = self.facts.get("existing_micro") or []
         if groups and (not micro or groups[0].matching_rule
@@ -821,6 +842,35 @@ class Deploy:
     def requests(self):
         """The exact plan. With our Micro present it is a resume plan that never launches."""
         f = self.facts
+        if self.plan_kind == "clear-halt":
+            micro = f.get("existing_micro") or []
+            if len(micro) != 1:
+                raise Stop("clear-halt 계획은 기존 Micro가 있어야 합니다")
+            return {
+                "mode": "clear-halt",
+                "instance": {"id": micro[0].id, "display_name": MICRO_NAME, "shape": MICRO_SHAPE,
+                             "availability_domain": f["ad"], "freeform_tags": TAGS},
+                "access": {"metadata_key": KEY_METADATA, "public_key": ONE_TIME_KEY,
+                           "remove_stale_comments": STALE_KEY_PREFIX},
+                "console": dict(VERIFY_CONSOLE),
+                "steps": ["host_keys", "ssh", "keysync_check(read-only)", "state_before",
+                          "halt_reason_is_" + CLEARABLE_HALT, "retry_idle",
+                          "no_stack_job_in_progress", "clear_halt", "records_and_pending_unchanged",
+                          "revoke_key"],
+                "writes": ["update_instance:oci-retry-ssh-keys", "console capture+delete",
+                           "server:oci-retryctl clear-halt --yes",
+                           "server:removal of this run's one-time key"],
+                "clear_halt": {"only_reason": CLEARABLE_HALT, "retry_service_must_be": "inactive",
+                               "stack_jobs_in_progress_must_be": 0,
+                               "kept": list(KEPT_RECORDS) + ["pending record", "activation state",
+                                                             "timer enabled/active", "release"],
+                               "boundary_guard_s": BOUNDARY_GUARD_S},
+                "never": ["release any other halt", "start a run", "submit a Plan or an Apply",
+                          "install or update the program", "change IAM", "reboot"],
+                "one_time_key": {"ttl_s": KEY_TTL_S, "server_expiry": KEYSYNC_PATH,
+                                 "installed_first": False},
+                "code": code_digests(),
+            }
         if self.plan_kind == "diagnose":
             micro = f.get("existing_micro") or []
             if len(micro) != 1:
@@ -1066,6 +1116,10 @@ class Deploy:
             self.row("모드", f"deactivate · 기존 Micro {mask(requests['instance']['id'])} · 타이머 끄기와 "
                            "진행 중 실행 종료 · 이미 제출된 OCI Job은 취소하지 않음 · "
                            "점검·Telegram·승인 상태와 무관")
+        elif requests["mode"] == "clear-halt":
+            self.row("모드", f"clear-halt · 기존 Micro {mask(requests['instance']['id'])} · HALT 사유가 "
+                           f"{CLEARABLE_HALT}일 때만 해제 · 재시도가 쉬는 중이고 진행 중 Job이 0건일 때만 · "
+                           "승인·대상·활성화 기록과 대기 요청 보존 · 실행·제출 없음")
         elif requests["mode"] == "diagnose":
             self.row("모드", f"diagnose · 기존 Micro {mask(requests['instance']['id'])} · 예약 실행의 "
                            f"읽기 전용 진단 {len(requests['diagnostics'])}항목 · 프로그램 갱신·unit 시작·"
@@ -1178,10 +1232,16 @@ def inspect(deploy):
     policies = d.read("Policy", lambda: [p for p in pages(
         d.identity.list_policies, d.tenancy) if p.name == POLICY_NAME])
     for policy in policies or []:
-        same = policy.statements == policy_statements(d.stack_id)
+        missing, extra = policy_diff(policy.statements, d.stack_id)
+        planned = len(policy_statements(d.stack_id))
+        same = not missing and not extra and len(policy.statements) == planned
         d.row(f"Policy {POLICY_NAME}", f"{policy.lifecycle_state} · 등록 "
-              f"{core.time_pair(policy.time_created)} · 문장 {len(policy.statements)}개 · "
-              f"계획과 {'같음' if same else '다름'}")
+              f"{core.time_pair(policy.time_created)} · 문장 {len(policy.statements)}개"
+              f"(계획 {planned}개) · 계획과 {'같음' if same else '다름'}")
+        for item in missing:
+            d.row("계획에 있는데 등록되지 않은 문장", masked(item))
+        for item in extra:
+            d.row("등록됐는데 계획에 없는 문장", masked(item))
     if policies == []:
         d.row(f"Policy {POLICY_NAME}", "없음")
     domains = d.read("Identity Domain", lambda: [x for x in pages(
@@ -2392,6 +2452,52 @@ class Deployment:
         self.warn("프로그램 갱신 실패 · " + ("이전 버전으로 복구됨 · 활성화 상태 유지" if restored
                                         else "자동 재시도를 껐음(재활성화 필요)"))
 
+    # -------------------------------------------------------------- halt release
+
+    def clear_halt(self, remote):
+        """Releases a PERMISSION_ERROR halt and nothing else. It starts no run: the timer's
+        next tick decides what happens, with the pending record exactly as it was."""
+        self.stage("6 해제 전 상태(바꾸지 않고 기록)")
+        before = self.update_facts(remote)
+        self.log("해제 전", f"활성화 상태 {before['state'] or '확인 불가'} · 타이머 {before['enabled']}/"
+                         f"{before['timer']} · 재시도 서비스 {before['service']} · HALT "
+                         f"{before['halt'] or '없음'} · 대기 요청 {before['pending']}")
+        unknown = [name for name in ("state", "enabled", "timer", "service", "release", "records",
+                                     "env") if before[name] is None]
+        if unknown or before["pending"] == "확인 불가":
+            raise Stop("해제 전 상태를 모두 읽지 못했습니다 · 아무것도 바꾸지 않음 · "
+                       + ", ".join(unknown or ["상태 파일"]))
+        if before["halt"] != CLEARABLE_HALT:
+            raise Stop(f"HALT 사유가 {before['halt'] or '없음'}입니다 · {CLEARABLE_HALT}일 때만 해제 · "
+                       "아무것도 바꾸지 않음")
+        wait = boundary_wait(self.clock())
+        if wait:
+            self.log("대기", f"{wait}초 · 타이머 경계(:00/:20/:40 UTC) 직전에는 해제하지 않음")
+            self.sleep(wait)
+        _, service = remote.run("systemctl is-active oci-retry.service", timeout=30)
+        service = (service or b"").decode("utf-8", errors="replace").strip()
+        active = self.jobs_in_progress()
+        self.log("해제 직전", f"재시도 서비스 {service or '확인 불가'} · 진행 중 Stack Job {active}건")
+        if service != "inactive" or active:
+            raise Stop("재시도가 실행 중이거나 진행 중인 Stack Job이 있습니다 · 아무것도 바꾸지 않음")
+        self.stage("7 HALT 해제")
+        code, output = remote.run("sudo -n oci-retryctl clear-halt --yes", timeout=60)
+        self.show("oci-retryctl clear-halt", output or b"")
+        after = self.update_facts(remote)
+        changed = [name for name in ("state", "enabled", "timer", "release", "venv", "records", "env",
+                                     "pending") if after[name] is None or after[name] != before[name]]
+        # The activation state reads HALTED while halted and ACTIVE once released.
+        if "state" in changed and (before["state"], after["state"]) == ("HALTED", "ACTIVE"):
+            changed.remove("state")
+        self.log("해제 후", f"활성화 상태 {after['state'] or '확인 불가'} · 타이머 {after['enabled']}/"
+                         f"{after['timer']} · HALT {after['halt'] or '없음'} · 대기 요청 "
+                         f"{after['pending']} · 승인·활성화·대상 기록 "
+                         f"{'변경 없음' if 'records' not in changed else '변경됨 또는 확인 불가'}")
+        if code != 0 or after["halt"] or after["pending"] == "확인 불가" or changed:
+            raise Stop("HALT 해제를 확인하지 못했습니다 · " + (", ".join(changed) or f"exit {code}"))
+        self.log("HALT 해제", f"완료 · {CLEARABLE_HALT} 해제 · 대기 요청과 기록 그대로 · 이 실행이 시작한 "
+                            "재시도·Plan·Apply 없음 · 다음 동작은 예약 실행이 결정")
+
     # -------------------------------------------------------------- read-only diagnosis
 
     def keysync_check(self, remote):
@@ -2592,6 +2698,7 @@ class Deployment:
                                          "deactivate": "원격 중단(점검·Telegram·승인과 무관)",
                                          "diagnose": "예약 실행 진단(읽기 전용, 설치·변경 없음)",
                                          "update": "프로그램 갱신(ACTIVE 보존, 실패 시 복구)",
+                                         "clear-halt": f"HALT 해제({CLEARABLE_HALT}일 때만)",
                                          "telegram-test": "점검 후 Telegram 설정·시험 메시지",
                                          "activate": "점검 후 자동 재시도 활성화",
                                          "resume": "재개(기존 Micro, 신규 생성 없음)",
@@ -2622,6 +2729,11 @@ class Deployment:
             self.connected = True
             self.log("SSH", "검증된 호스트 키로 접속")
             mode = self.r["mode"]
+            if mode == "clear-halt":
+                self.stage("5 keysync 확인(읽기 전용, 설치 없음)")
+                self.keysync_check(self.remote)
+                self.clear_halt(self.remote)
+                return 1 if self.failures or self.d.stops else 0
             if mode == "diagnose":
                 self.stage("5 keysync 확인(읽기 전용, 설치 없음)")
                 self.keysync_check(self.remote)
