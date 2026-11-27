@@ -546,6 +546,7 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - activate `9e00c1b5…`(run 46035955396): 조건 15개 충족, 01:49:21 ACTIVE 확정. 타이머 enabled/active, 릴리스 5ed25d9c6e1e·가상환경 372d3093bbd2, 누적 48회·Apply 5회, HALT·대기 요청 없음, 키 회수 5항목 확인.
 - 02:00 실행(새 릴리스 첫 실행): PLAN 02:01:15 SUCCEEDED, APPLY 02:02:02 FAILED(`500-InternalError, Out of host capacity.`). Plan 1건·Apply 1건, 진행 중 0건, A1 없음, 비용 0.00.
 - diagnose Dry-run `2169ff25…a577eb`(run 46037142205): 승인 대기. 첫 429 뒤 1회 실행 예정.
+- 02:20 실행: PLAN 02:20:15 SUCCEEDED, 02:25 조사 시점까지 APPLY 없음(run 46041559468). 사유 미확인, 진단 승인 요청.
 
 ### Telegram 등록 안내(배포와 분리)
 
