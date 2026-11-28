@@ -564,6 +564,14 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - Dry-run(모두 "진행 가능", 실행 안 함): deactivate `9fe82ffd…62e7c4`(run 46049443041), update `31163de0…0ee84f`(run 46049613693), release-pending `e6ef6a8e…7704de`(run 46049779257). activate는 update 뒤에 받음.
 - 순서: deactivate → update → release-pending → 대기 요청 없음 확인 → activate 해시 보고 후 대기.
 
+### 끄고 갱신하고 대기 요청 해제(2026-11-28 13:12–13:52 KST)
+
+- 사전 확인(13:12–13:18): 세 해시 일치, 비용 0.00, 미납 0, 진행 중 Job 0건, A1 0, Stack 1개, 정책 11문장 "계획과 같음", 02:20 이후 새 Job 없음.
+- deactivate `9fe82ffd…`(run 46107283455): 13:24:43 DISABLED, 타이머 disabled/inactive, HALT 없음, 대기 요청 APPLY 보존, 누적 83회·Apply 7회, 키 회수 5항목 확인.
+- update `31163de0…`(run 46107780575): 릴리스 5ed25d9c6e1e → 1049fee6c0e9, 가상환경 372d3093bbd2 → 9a1ecb91af54, check·security·status PASS, 서버 코드(oci-retryctl 포함) 저장소와 같음, 기록 변경 없음, 키 회수 5항목 확인.
+- release-pending `e6ef6a8e…`(run 46108794917): 직전 Dry-run 해시 일치. OCI에 그 이름의 Job 0건·진행 중 0건·A1 0개 확인 뒤 13:45:10 APPLY 대기 요청(02:20:47 생성, Plan …aafiha, 오류 기록 없음) 해제. 해제 후 DISABLED, HALT 없음, 대기 요청 없음, 기록·누적 횟수 변경 없음, 키 회수 5항목 확인.
+- activate Dry-run `f2a6a338…c32a1d`(run 46109410487): 진행 가능. 실행하지 않음, 승인 대기. 서버는 DISABLED.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
