@@ -572,6 +572,17 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - release-pending `e6ef6a8e…`(run 46108794917): 직전 Dry-run 해시 일치. OCI에 그 이름의 Job 0건·진행 중 0건·A1 0개 확인 뒤 13:45:10 APPLY 대기 요청(02:20:47 생성, Plan …aafiha, 오류 기록 없음) 해제. 해제 후 DISABLED, HALT 없음, 대기 요청 없음, 기록·누적 횟수 변경 없음, 키 회수 5항목 확인.
 - activate Dry-run `f2a6a338…c32a1d`(run 46109410487): 진행 가능. 실행하지 않음, 승인 대기. 서버는 DISABLED.
 
+### 새 릴리스 1049fee6c0e9 활성화와 예약 실행 4회 관찰(2026-11-28 14:01–15:25 KST)
+
+- 사전 확인(14:01–14:04): 해시 일치, 비용 0.00, 미납 0, 진행 중 Job 0건, A1 0, Stack 1개, 정책 11문장 "계획과 같음".
+- activate `f2a6a338…`(run 46110457852): 조건 16개 충족, 14:13:51 ACTIVE 확정. 타이머 enabled/active, 누적 83회·Apply 7회, HALT·대기 요청 없음, 키 회수 5항목 확인.
+- 14:20 실행: PLAN 14:20:26 SUCCEEDED → APPLY 14:21:29 FAILED(Out of host capacity).
+- 14:40 실행: PLAN 14:41:05 SUCCEEDED → APPLY 14:41:52 FAILED(Out of host capacity).
+- 15:00 실행: 새 Job 없음(15:04 조사). 429 추정, 서버 로그 미확인.
+- 15:20 실행: PLAN 15:20:15 SUCCEEDED → APPLY 15:20:47 FAILED(Out of host capacity). Job 없는 실행 다음 실행에서 재개됨.
+- 네 번 모두 진행 중 Job 0건, A1 없음, 비용 0.00, 실행당 Plan 1·Apply 1 이하.
+- diagnose Dry-run `b21fe27c…0db226`(run 46111300788): 승인 대기.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
