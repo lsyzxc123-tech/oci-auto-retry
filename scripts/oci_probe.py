@@ -403,6 +403,7 @@ class Probe:
                            f"구획 {mask(stack.compartment_id)}")
             self.facts["stack_ok"] = (stack.display_name == core.STACK
                                       and stack.lifecycle_state == "ACTIVE")
+            r.row("Stack 상태 파일", self.state_marks(stack_id))
         jobs = self.step("Stack Job", lambda: list(pages(
             self.rm.list_jobs, stack_id=stack_id, sort_by="TIMECREATED", sort_order="DESC")))
         if jobs is not None:
@@ -424,6 +425,26 @@ class Probe:
                       f"{getattr(job, 'operation', '?')} · {self.failure_line(job)}")
         if stack is not None:
             self.step("OCI_TARGET 초안", lambda: self.target_draft(stack))
+
+    def state_marks(self, stack_id):
+        """Read-only: the serial and the last six characters of the lineage of the Stack's
+        Terraform state, and nothing else of it. The state is held in memory only for these two
+        values; it is never printed, stored or kept. A missing or unreadable state is said so
+        and never fails the probe."""
+        try:
+            state = json.loads(core.read_payload(self.rm.get_stack_tf_state(stack_id)))
+            serial, lineage = state["serial"], state["lineage"]
+        except Exception as error:
+            if getattr(error, "status", None) == 404:
+                return "상태 없음"
+            code = core.api_status(error) if getattr(error, "status", None) else type(error).__name__
+            return f"읽기 불가({code})"
+        finally:
+            state = None
+        if not isinstance(serial, int) or isinstance(serial, bool) or not isinstance(lineage, str):
+            return "읽기 불가(형식)"
+        tail = re.sub(r"[^0-9A-Za-z-]", "", lineage)[-6:]
+        return f"일련번호 {serial} · 계보 …{tail}"
 
     def failure_line(self, job):
         """Read-only: why a failed job failed, as the program's own category plus the first

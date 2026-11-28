@@ -248,6 +248,73 @@ class ProbeRunTests(unittest.TestCase):
         p.run()
         p.rm.get_job_logs_content.assert_not_called()
 
+    STATE = {"version": 4, "serial": 17, "lineage": "0f3c9a1e-77aa-4b1c-9d2e-5a6b7c8d9e0f",
+             "outputs": {"secret_output": {"value": "state-secret-marker"}},
+             "resources": [{"type": "oci_core_subnet", "instances": [
+                 {"attributes": {"id": "ocid1.subnet.oc1.ap-osaka-1.statesecretsubnet"}}]}]}
+
+    def with_state(self, payload=None, error=None):
+        p = fake_probe()
+        if error is not None:
+            p.rm.get_stack_tf_state.side_effect = error
+        else:
+            p.rm.get_stack_tf_state.return_value = NS(data=payload)
+        return p
+
+    def test_state_line_shows_only_the_serial_and_the_end_of_the_lineage(self):
+        import json as jsonlib
+        p = self.with_state(jsonlib.dumps(self.STATE).encode())
+        report = p.run()
+        text = report.text()
+        self.assertIn("- Stack 상태 파일 · 일련번호 17 · 계보 …8d9e0f", text)
+        for leak in ("state-secret-marker", "statesecretsubnet", "0f3c9a1e", "secret_output",
+                     "5a6b7c"):
+            self.assertNotIn(leak, text)
+            self.assertNotIn(leak, repr(p.facts))
+            self.assertNotIn(leak, repr(vars(report)))
+        p.rm.get_stack_tf_state.assert_called_once()
+        self.assertIn("확인 실패 항목 수 · 0", text)
+
+    def test_state_is_not_kept_on_the_probe_or_written_anywhere(self):
+        import json as jsonlib
+        import tempfile
+        payload = jsonlib.dumps(self.STATE).encode()
+        p = self.with_state(payload)
+        with tempfile.TemporaryDirectory() as work, patch("os.getcwd", return_value=work), \
+                patch("builtins.open", side_effect=AssertionError("probe opened a file")) as opened:
+            p.run()
+            self.assertEqual(list(Path(work).iterdir()), [])
+        opened.assert_not_called()
+        held = [name for name, value in vars(p).items()
+                if "state-secret-marker" in repr(value) and name != "rm"]
+        self.assertEqual(held, [])
+
+    def test_missing_or_unreadable_state_is_said_so_and_does_not_fail_the_probe(self):
+        from test_oci_retry import FakeServiceError
+        for error, shown in ((FakeServiceError(404, "NotAuthorizedOrNotFound"), "상태 없음"),
+                             (FakeServiceError(403, "NotAuthorized"), "읽기 불가("),
+                             (TimeoutError("state-secret-marker"), "읽기 불가(TimeoutError)")):
+            with self.subTest(shown=shown):
+                text = self.with_state(error=error).run().text()
+                self.assertIn(f"- Stack 상태 파일 · {shown}", text)
+                self.assertNotIn("state-secret-marker", text)
+                self.assertIn("확인 실패 항목 수 · 0", text)
+
+    def test_state_in_an_unexpected_shape_is_unreadable_not_printed(self):
+        for payload in (b"state-secret-marker not json", b'{"serial": "state-secret-marker"}',
+                        b'{"serial": 3, "lineage": ["state-secret-marker"]}',
+                        b'{"serial": true, "lineage": "x"}'):
+            with self.subTest(payload=payload[:20]):
+                text = self.with_state(payload).run().text()
+                self.assertIn("- Stack 상태 파일 · 읽기 불가(", text)
+                self.assertNotIn("state-secret-marker", text)
+
+    def test_state_read_is_a_get_the_guard_lets_through(self):
+        self.assertTrue("get_stack_tf_state".startswith("get_"))
+        source = (ROOT / "scripts" / "oci_probe.py").read_text()
+        self.assertEqual(source.count("get_stack_tf_state("), 1)
+        self.assertNotIn("update_stack", source)
+
     def test_target_draft_prints_names_and_hashes_only(self):
         import hashlib
 
