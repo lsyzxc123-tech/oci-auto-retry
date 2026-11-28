@@ -41,6 +41,9 @@ COOLDOWN_MINUTES = (20, 40, 80, 120)
 # run, later ones skip one, two, then five runs (the timer fires every 20 minutes).
 SUBMIT_COOLDOWN_MINUTES = (0, 30, 50, 110)
 STALL_AFTER = timedelta(hours=3)
+# An Apply request without a job id is the one record that can hold every later attempt back.
+STALL_AFTER_UNSEEN_APPLY = timedelta(hours=1)
+REUSE_OFF_VALUES = ("0", "off", "false", "no")
 RELEASED_KEPT = 20
 BACKOFF_DELAYS = (5, 20)
 STALE_MINUTES = 70
@@ -419,7 +422,30 @@ CAPACITY_RESULTS = ("CAPACITY_UNAVAILABLE", "CAPACITY_REPLANNED")
 
 
 def counters(state):
-    return {key: state.get(key, 0) for key in ("plans", "attempts", "submit_429")}
+    return {key: state.get(key, 0) for key in ("plans", "attempts", "submit_429", "created",
+                                               "reuses", "reuse_failed")}
+
+
+def plan_reuse(env, state):
+    """Whether this run may apply a kept Plan again: on unless the env file says otherwise or
+    two failed reuses in a row turned it off. The setting is noted in the state file so that
+    `status`, which cannot read the root-only env file, can show it."""
+    configured = str(env.get("OCI_RETRY_PLAN_REUSE", "1")).strip().lower() not in REUSE_OFF_VALUES
+    reuse = state.get("reuse") if isinstance(state.get("reuse"), dict) else {}
+    if reuse.get("configured") != configured:
+        reuse["configured"] = configured
+        state["reuse"] = reuse
+    return configured and not reuse.get("off")
+
+
+def reuse_text(state):
+    reuse = state.get("reuse") if isinstance(state.get("reuse"), dict) else {}
+    if reuse.get("off"):
+        return (f"꺼짐(재사용 실패 {core.REUSE_FAILURES_OFF}회 연속 · {str(reuse['off'])[:16]} UTC · "
+                "다시 켜기: sudo oci-retryctl plan-reuse-on --yes)")
+    if reuse.get("configured") is False:
+        return "꺼짐(설정 OCI_RETRY_PLAN_REUSE)"
+    return "켜짐" if reuse.get("configured") else "기록 없음(다음 실행에서 결정)"
 
 
 def tally(state, now, before, result):
@@ -429,8 +455,15 @@ def tally(state, now, before, result):
     daily = state.get("daily") if isinstance(state.get("daily"), dict) else {}
     row = dict(daily.get(day) or {})
     after = counters(state)
-    for name, key in (("plans", "plans"), ("applies", "attempts"), ("rate", "submit_429")):
+    for name, key in (("plans", "plans"), ("applies", "attempts"), ("rate", "submit_429"),
+                      ("reuses", "reuses"), ("reuse_failed", "reuse_failed")):
         row[name] = row.get(name, 0) + max(0, after[key] - before[key])
+    sent = max(0, after["attempts"] - before["attempts"])
+    if sent:
+        hours = row.get("hours") if isinstance(row.get("hours"), dict) else {}
+        hour = (now + KST).strftime("%H")
+        hours[hour] = hours.get(hour, 0) + sent
+        row["hours"] = hours
     if result == "RATE_LIMITED":
         row["rate"] += 1
     # Consecutive runs that met a 429, and the longest such run of the day.
@@ -463,22 +496,53 @@ def stall(state, now, since, before):
     if not moments:
         return None
     last = max(moments)
-    if now - last <= STALL_AFTER or state.get("stall_alerted"):
+    if now - last <= stall_limit(state) or state.get("stall_alerted"):
         return None
     state["stall_alerted"] = now.isoformat()
-    hours = int((now - last).total_seconds() // 3600)
-    return (f"STALLED · ACTIVE인데 Plan 제출이 {hours}시간 넘게 없습니다 · 기준 "
+    return stall_text(state, now, last)
+
+
+def stall_limit(state):
+    pending = state.get("pending") if isinstance(state.get("pending"), dict) else {}
+    unseen_apply = (pending.get("operation") == "APPLY" and not pending.get("id")
+                    and not pending.get("external"))
+    return STALL_AFTER_UNSEEN_APPLY if unseen_apply else STALL_AFTER
+
+
+def stall_text(state, now, last):
+    hours = int(stall_limit(state).total_seconds() // 3600)
+    minutes = int((now - last).total_seconds() // 60)
+    return (f"STALLED · ACTIVE인데 Plan 제출이 {hours}시간 넘게 없습니다({minutes}분째) · 기준 "
             f"{core.time_pair(last)} · 대기 요청 {pending_text(state.get('pending'))} · "
             "확인: sudo oci-retryctl status")
 
 
+def note_cooldown(state, now):
+    """A run skipped because of a wait after 429 is counted for the day, and nothing else."""
+    day = (now + KST).strftime("%Y-%m-%d")
+    daily = state.get("daily") if isinstance(state.get("daily"), dict) else {}
+    row = dict(daily.get(day) or {})
+    row["cooldown"] = row.get("cooldown", 0) + 1
+    daily[day] = row
+    state["daily"] = {key: daily[key] for key in sorted(daily)[-DAILY_KEPT:]}
+
+
 def summary_lines(state):
     daily = state.get("daily") if isinstance(state.get("daily"), dict) else {}
-    return [f"요약 {day}(KST) · 실행 {row.get('runs', 0)}회 · Plan 제출 {row.get('plans', 0)} · "
+    lines = []
+    for day, row in sorted(daily.items()):
+        if not isinstance(row, dict):
+            continue
+        hours = row.get("hours") if isinstance(row.get("hours"), dict) else {}
+        by_hour = " ".join(f"{hour}시 {count}" for hour, count in sorted(hours.items()))
+        lines.append(
+            f"요약 {day}(KST) · 실행 {row.get('runs', 0)}회 · Plan 제출 {row.get('plans', 0)} · "
             f"Apply 제출 {row.get('applies', 0)} · 용량 부족 {row.get('capacity', 0)} · "
             f"429 {row.get('rate', 0)}(연속 최대 {row.get('rate_streak', 0)}) · "
-            f"마지막 결과 {row.get('last', '없음')}"
-            for day, row in sorted(daily.items()) if isinstance(row, dict)]
+            f"건너뜀 {row.get('cooldown', 0)} · Plan 재사용 {row.get('reuses', 0)}"
+            f"(실패 {row.get('reuse_failed', 0)}) · 마지막 결과 {row.get('last', '없음')}"
+            + (f"\n시간대별 Apply {day[5:]} · {by_hour}" if by_hour else ""))
+    return lines
 
 
 def execute(env, store, target, approval, since, started):
@@ -488,7 +552,8 @@ def execute(env, store, target, approval, since, started):
     try:
         api = make_api(oci_env, started + WORK_SECONDS)
         runner = BoundedRetry(store, api, target, approval, started + WAIT_SECONDS,
-                              started + WORK_SECONDS, foreign_since=since)
+                              started + WORK_SECONDS, foreign_since=since,
+                              plan_reuse=plan_reuse(env, state))
         result = runner.run()
         return result, result in core.TERMINAL, None
     except core.Halt as error:
@@ -577,6 +642,11 @@ def locked_run(env, paths, now, started, clock):
              for key in ("rate_limit", "submit_throttle")]
     cooldown = max((moment for moment in waits if moment), default=None)
     if cooldown and now < cooldown:
+        note_cooldown(state, now)
+        try:
+            store.save()
+        except StateError:
+            pass
         report("COOLDOWN", state)
         return 0
     choices = load_approvals(paths)
@@ -620,7 +690,10 @@ def locked_run(env, paths, now, started, clock):
         state.pop("rate_limit", None)
     throttles = None
     if kind == "submit_rate":
-        throttles = state.get("submit_throttle", {}).get("strikes", 0) + 1
+        # Consecutive refusals count only while nothing gets through. A run that had a job
+        # accepted before its next request was refused starts the count again at one.
+        made = state.get("created", 0) > before["created"]
+        throttles = 1 if made else state.get("submit_throttle", {}).get("strikes", 0) + 1
         minutes = SUBMIT_COOLDOWN_MINUTES[min(throttles, len(SUBMIT_COOLDOWN_MINUTES)) - 1]
         state["submit_throttle"] = {"strikes": throttles}
         if minutes:
@@ -646,6 +719,12 @@ def locked_run(env, paths, now, started, clock):
                   "확인: sudo oci-retryctl status", state)
     elif kind == "rate" and state["rate_limit"]["strikes"] == STREAK_ALERT:
         send(env, "RATE_LIMITED · 429가 연속되어 대기 시간을 늘렸습니다", state)
+    elif result == "REUSE_FAILED":
+        reuse = state.get("reuse") or {}
+        send(env, f"REUSE_FAILED · 다시 쓴 Plan의 Apply 실패 · {reuse.get('last_error', '-')} · "
+                  "그 Plan을 버리고 새 Plan부터 계속합니다"
+                  + (f" · 연속 {reuse.get('failures')}회라 Plan 재사용을 껐습니다"
+                     if reuse.get("off") else ""), state)
     elif stalled:
         send(env, stalled, state)
     elif throttles == STREAK_ALERT:
@@ -739,6 +818,7 @@ def status_lines(env, paths, now):
         lines.append(f"누적 실행 {state.get('runs', 0)}회 · Apply 시도 {state.get('attempts', 0)}회")
         pending = state.get("pending")
         lines.append("대기 요청 · " + pending_text(pending))
+        lines.append("Plan 재사용 · " + reuse_text(state))
         lines.extend(summary_lines(state))
         if state.get("server"):
             server = state["server"]
@@ -1346,6 +1426,58 @@ def command_release_pending(env, paths, args):
     return 0
 
 
+def command_plan_reuse_on(env, paths, args):
+    """Turns the Plan reuse back on after two failed reuses in a row turned it off. Only that
+    mark is removed; the setting in the env file is not touched."""
+    if "--yes" not in args:
+        print("plan-reuse-on --yes")
+        return 2
+    try:
+        with Lock(paths.state):
+            store = LocalState(paths.state, cleanup=True)
+            reuse = store.data.get("reuse") if isinstance(store.data.get("reuse"), dict) else {}
+            if not reuse.get("off"):
+                print("Plan 재사용이 꺼져 있지 않습니다 · " + reuse_text(store.data))
+                return 0
+            reuse.pop("off")
+            reuse.pop("failures", None)
+            reuse["turned_on_at"] = core.utcnow().isoformat()
+            store.data["reuse"] = reuse
+            store.save()
+    except Busy:
+        print("실행 중입니다. 끝난 뒤 다시 시도하세요.")
+        return 1
+    except StateError as error:
+        print(error.code)
+        return 1
+    print("Plan 재사용 다시 켬 · 다음 예약 실행부터 적용")
+    return 0
+
+
+def command_stall_test(env, paths):
+    """Sends the standstill message once, marked as a test, built from the state as it is.
+    Reads only: the state file is not written and no alert mark is set or cleared."""
+    values = env_file_values(paths)
+    if not all(values.get(key) for key in TELEGRAM_KEYS):
+        print("TELEGRAM_NOT_CONFIGURED")
+        return 1
+    now = core.utcnow()
+    try:
+        state = LocalState.read(paths.state)
+    except StateError as error:
+        print(error.code)
+        return 1
+    moments = [moment for moment in (parse_time(state.get("last_plan_at")), activation(paths))
+               if moment]
+    last = max(moments) if moments else now
+    sent = send(values, "[시험 · 실제 멈춤 아님] " + stall_text(state, now, last))
+    if sent is not True:
+        print("STALL_TEST_FAILED · 전송을 확인하지 못했습니다")
+        return 1
+    print(f"STALL_TEST_SENT · {core.time_pair(now)} · 상태 파일과 알림 기록은 바꾸지 않았습니다")
+    return 0
+
+
 def command_probe_stack(env, paths, args):
     """Read-only IAM scope probe: a GET on a different Stack must be refused."""
     if len(args) != 1 or not args[0].startswith("ocid1.ormstack."):
@@ -1399,11 +1531,16 @@ def main(argv=None, env=None):
             return command_clear_halt(env, paths, argv[1:])
         if command == "release-pending":
             return command_release_pending(env, paths, argv[1:])
+        if command == "plan-reuse-on":
+            return command_plan_reuse_on(env, paths, argv[1:])
+        if command == "stall-test":
+            return command_stall_test(env, paths)
         if command == "probe-stack":
             return command_probe_stack(env, paths, argv[1:])
         if command not in COMMANDS:
             print("usage: micro_retry.py "
-                  + " | ".join([*COMMANDS, "approve", "clear-halt", "release-pending", "probe-stack"]))
+                  + " | ".join([*COMMANDS, "approve", "clear-halt", "release-pending", "plan-reuse-on", "stall-test",
+                                         "probe-stack"]))
             return 2
         return globals()[COMMANDS[command]](env, paths)
     except Exception as error:

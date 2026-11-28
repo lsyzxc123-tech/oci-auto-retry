@@ -470,6 +470,8 @@ class RecordingOCI(FakeOCI):
         self.applied_plans = []
         self.validations = []
         self.validated = 1
+        self.invalid = False
+        self.apply_failures = []
 
     def submit(self, operation, name, plan_id=None):
         self.sent_names.append((operation, name))
@@ -482,7 +484,18 @@ class RecordingOCI(FakeOCI):
 
     def validate(self, job_id, *args):
         self.validations.append(job_id)
+        if self.invalid:
+            raise retry.Halt("PLAN_VALIDATION_FAILED")
         return self.validated
+
+    def failure_detail(self, job_id):
+        """What the log of a failed Apply says: scripted results first, then capacity."""
+        if self.apply_failures:
+            return self.apply_failures.pop(0)
+        return "CAPACITY_UNAVAILABLE", "500-InternalError, Out of host capacity."
+
+    def sent(self, operation):
+        return [name for op, name in self.sent_names if op == operation]
 
 
 def throttle():
@@ -733,6 +746,427 @@ class ThrottledApplyTests(MicroCase):
         self.assertEqual(self.state()["pending"]["operation"], "APPLY")
 
 
+STALE = ("UNKNOWN_ERROR", retry.first_error_line(
+    "Error: Saved plan is stale for ocid1.ormjob.oc1.ap-osaka-1.secretjobid at 10.0.0.9\n"))
+
+
+class PlanReuseTests(MicroCase):
+    """A validated Plan is applied again while capacity is short: at most three Apply requests
+    within sixty minutes, every check repeated each time, and never more than one per run."""
+
+    def setUp(self):
+        super().setUp()
+        self.api = RecordingOCI()
+
+    def per_run(self, runs, after=20):
+        """The requests each of `runs` runs sent, as lists of operations."""
+        sent = []
+        for _ in range(runs):
+            before = len(self.api.sent_names)
+            self.go(after=after)
+            sent.append([op for op, _ in self.api.sent_names[before:]])
+        return sent
+
+    def test_one_plan_is_applied_three_times_then_a_new_plan_is_made(self):
+        sent = self.per_run(5)
+        self.assertEqual(sent, [["PLAN", "APPLY"], ["APPLY"], ["APPLY", "PLAN"], ["APPLY"],
+                                ["APPLY"]])
+        first, second = self.api.sent("PLAN")
+        self.assertEqual(self.api.applied_plans, [first, first, first, second, second])
+        self.assertEqual(len(set(self.api.sent("APPLY"))), 5)       # a new request each time
+        text = self.output.getvalue()
+        self.assertIn(f"plan_reuse use=2/3 age_min=20 plan=…{first[-6:]}", text)
+        self.assertIn(f"plan_reuse use=3/3 age_min=40 plan=…{first[-6:]}", text)
+        self.assertNotIn("plan_reuse use=1/3", text)
+        self.assertEqual(text.count("plan_id_match=yes"), 5)
+        self.assertNotIn("plan_id_match=no", text)
+        self.assertNotIn("halt", self.state())
+        self.assertEqual(self.sent, [])
+
+    def test_every_reuse_validates_the_plan_again(self):
+        self.per_run(3)
+        plan, _next = self.api.sent("PLAN")
+        self.assertEqual(self.api.validations.count(plan), 3)
+        self.assertEqual(self.output.getvalue().count(f"plan_validated creates=1 plan=…{plan[-6:]}"), 3)
+
+    def test_never_more_than_one_apply_per_run(self):
+        for sent in self.per_run(9):
+            self.assertLessEqual(sent.count("APPLY"), 1)
+            self.assertLessEqual(sent.count("PLAN"), 1)
+
+    def test_plan_older_than_sixty_minutes_is_not_applied_again(self):
+        self.go()
+        self.assertEqual(self.per_run(1, after=61), [["PLAN", "APPLY"]])
+        self.assertEqual(len(set(self.api.applied_plans)), 2)
+
+    def test_switched_off_it_behaves_as_before(self):
+        self.env["OCI_RETRY_PLAN_REUSE"] = "0"
+        self.assertEqual(self.per_run(4), [["PLAN", "APPLY"]] * 4)
+        state = self.state()
+        self.assertNotIn("plan", state)
+        self.assertNotIn("reuses", state)
+        self.assertEqual(self.api.applied_plans, self.api.sent("PLAN"))
+        text = self.output.getvalue()
+        self.assertNotIn("plan_reuse", text)
+        self.assertEqual({line.split(" | ")[0].split()[0] for line in text.splitlines()
+                          if line.startswith("result=")}, {"result=CAPACITY_UNAVAILABLE"})
+        with patch.object(micro, "timer_state", return_value="active"):
+            self.go("status")
+        self.assertIn("Plan 재사용 · 꺼짐(설정 OCI_RETRY_PLAN_REUSE)", self.output.getvalue())
+
+    def test_switching_it_off_drops_a_kept_plan(self):
+        self.go()
+        self.assertIn("plan", self.state())
+        self.env["OCI_RETRY_PLAN_REUSE"] = "off"
+        self.assertEqual(self.per_run(1), [["PLAN", "APPLY"]])
+        self.assertNotIn("plan", self.state())
+
+    def test_another_job_after_the_plan_means_a_new_plan(self):
+        self.go()
+        self.api.extra_jobs = [NS(id="manual", operation="PLAN", lifecycle_state="SUCCEEDED",
+                                  display_name="manual-plan", stack_id="stack",
+                                  time_created=NOW + timedelta(minutes=5))]
+        self.assertEqual(self.per_run(1), [["PLAN", "APPLY"]])
+        self.assertEqual(len(set(self.api.applied_plans)), 2)
+
+    def test_plan_that_changed_or_is_not_ours_is_not_applied_again(self):
+        for change in ({"lifecycle_state": "FAILED"}, {"display_name": "someone-else"},
+                       {"stack_id": "other"}):
+            with self.subTest(change=change):
+                (self.state_dir / "state.json").write_text('{"version": 1}')
+                self.api = RecordingOCI()
+                self.clock = NOW
+                self.go()
+                plan, = self.api.sent("PLAN")
+                for key, value in change.items():
+                    setattr(self.api.records[plan], key, value)
+                self.go(after=20)
+                self.assertEqual(self.api.applied_plans.count(plan), 1)
+
+    def test_existing_instance_means_no_apply(self):
+        self.go()
+        self.api.instances = [NS(lifecycle_state="RUNNING")]
+        self.assertEqual(self.per_run(1), [[]])
+        self.assertEqual(self.state()["halt"], "SUCCESS")
+
+    def test_changed_target_halts_before_anything_is_applied(self):
+        self.go()
+        state = self.state()
+        state["binding"] = "0" * 64
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.assertEqual(self.per_run(1), [[]])
+        self.assertIn("halt", self.state())
+
+    def test_plan_that_no_longer_validates_halts_reused_or_not(self):
+        self.go()
+        self.api.invalid = True
+        self.assertEqual(self.per_run(1), [[]])
+        self.assertEqual(self.state()["halt"], "PLAN_VALIDATION_FAILED")
+
+    def test_failed_reuse_drops_the_plan_and_starts_again_without_halting(self):
+        self.go()
+        self.api.apply_failures = [STALE]
+        self.assertEqual(self.go(after=20), 0)
+        self.assertIn("result=REUSE_FAILED", self.last_line())
+        state = self.state()
+        self.assertNotIn("halt", state)
+        self.assertNotIn("plan", state)
+        self.assertNotIn("pending", state)
+        self.assertEqual(state["reuse"]["failures"], 1)
+        self.assertNotIn("off", state["reuse"])
+        message, = self.sent
+        self.assertIn("REUSE_FAILED · 다시 쓴 Plan의 Apply 실패 · Saved plan is stale for …tjobid at "
+                      "10.0.x.x", message)
+        line = next(l for l in self.output.getvalue().splitlines() if l.startswith("reuse_failed"))
+        self.assertIn("use=2/3", line)
+        self.assertIn("failures=1 off=no error=Saved plan is stale", line)
+        for leak in ("secretjobid", "10.0.0.9", "ocid1."):
+            self.assertNotIn(leak, line + message)
+        self.assertEqual(self.per_run(1), [["PLAN", "APPLY"]])        # a new Plan, as usual
+        self.assertEqual(len(self.sent), 1)
+
+    def test_same_failure_on_a_new_plan_still_halts(self):
+        self.api.apply_failures = [STALE]
+        self.assertEqual(self.go(), 1)
+        self.assertEqual(self.state()["halt"], "UNKNOWN_ERROR")
+        self.assertIn("UNKNOWN_ERROR", self.sent[-1])
+
+    def test_permission_and_quota_failures_halt_even_on_a_reused_plan(self):
+        for category in ("PERMISSION_ERROR", "AUTH_ERROR", "QUOTA_ERROR"):
+            with self.subTest(category=category):
+                (self.state_dir / "state.json").write_text('{"version": 1}')
+                self.api = RecordingOCI()
+                self.clock = NOW
+                self.go()
+                self.api.apply_failures = [(category, "x")]
+                self.assertEqual(self.go(after=20), 1)
+                self.assertEqual(self.state()["halt"], category)
+
+    def test_two_failed_reuses_in_a_row_turn_it_off_and_the_retry_goes_on(self):
+        self.go()
+        self.api.apply_failures = [STALE]
+        self.go(after=20)                           # failed reuse 1
+        self.go(after=20)                           # new Plan + Apply
+        self.api.apply_failures = [STALE]
+        self.go(after=20)                           # failed reuse 2: off
+        state = self.state()
+        self.assertEqual(state["reuse"]["failures"], 2)
+        self.assertIn("off", state["reuse"])
+        self.assertIn("연속 2회라 Plan 재사용을 껐습니다", self.sent[-1])
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.per_run(3), [["PLAN", "APPLY"]] * 3)    # the old way, still running
+        self.assertNotIn("halt", self.state())
+        with patch.object(micro, "timer_state", return_value="active"):
+            self.go("heartbeat")
+        text = self.sent[-1]
+        self.assertIn("Plan 재사용 · 꺼짐(재사용 실패 2회 연속", text)
+        self.assertIn("Plan 재사용 2(실패 2)", text)
+
+    def test_reuse_that_works_clears_the_failure_count(self):
+        self.go()
+        self.api.apply_failures = [STALE]
+        self.go(after=20)
+        self.go(after=20)                           # new Plan + Apply
+        self.go(after=20)                           # reuse reaches capacity: it worked
+        self.assertNotIn("failures", self.state()["reuse"])
+        self.api.apply_failures = [STALE]
+        self.go(after=20)
+        self.assertNotIn("off", self.state()["reuse"])
+
+    def test_operator_turns_it_back_on(self):
+        state = {"version": 1, "runs": 5, "halt": "UNKNOWN_ERROR",
+                 "reuse": {"configured": True, "failures": 2, "off": NOW.isoformat()}}
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.assertEqual(self.go("plan-reuse-on"), 2)
+        self.assertEqual(micro.main(["plan-reuse-on", "--yes"], self.env), 0)
+        after = self.state()
+        self.assertNotIn("off", after["reuse"])
+        self.assertNotIn("failures", after["reuse"])
+        self.assertEqual((after["runs"], after["halt"]), (5, "UNKNOWN_ERROR"))   # nothing else
+
+    def test_throttled_apply_of_a_reused_plan_is_sent_again_for_that_plan(self):
+        self.go()
+        plan, = self.api.sent("PLAN")
+        self.api.refuse_by = {"APPLY": [throttle()]}
+        self.go(after=20)                           # reuse, Apply refused
+        self.assertEqual(self.state()["pending"]["throttled"], 1)
+        refused = self.api.sent("APPLY")[-1]
+        self.assertEqual(self.per_run(1), [["APPLY"]])
+        self.assertEqual(self.api.sent("APPLY")[-1], refused)
+        self.assertEqual(self.api.applied_plans, [plan, plan, plan])
+        self.assertEqual(self.state()["plan"]["uses"], 2)             # the refused one was not a use
+
+    def test_daily_summary_shows_reuses_hours_and_skipped_runs(self):
+        self.per_run(3)
+        day = (NOW + timedelta(hours=9)).strftime("%Y-%m-%d")
+        row = self.state()["daily"][day]
+        self.assertEqual((row["plans"], row["applies"], row["reuses"], row["reuse_failed"]),
+                         (2, 3, 2, 0))
+        self.assertEqual(row["hours"], {"15": 2, "16": 1})
+        with patch.object(micro, "timer_state", return_value="active"):
+            self.go("heartbeat")
+        text = self.sent[-1]
+        self.assertIn("건너뜀 0 · Plan 재사용 2(실패 0)", text)
+        self.assertIn(f"시간대별 Apply {day[5:]} · 15시 2 16시 1", text)
+        self.assertIn("Plan 재사용 · 켜짐", text)
+
+
+class ThrottleCountTests(MicroCase):
+    """Consecutive refusals are counted only while nothing gets through."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["OCI_RETRY_PLAN_REUSE"] = "0"      # the release this sequence was recorded on
+        self.api = RecordingOCI()
+
+    def results(self):
+        return [line.split()[0].split("=")[1] for line in self.output.getvalue().splitlines()
+                if line.startswith("result=")]
+
+    def test_run_that_got_a_job_accepted_starts_the_count_again_at_one(self):
+        self.api.refuse_by = {"APPLY": [throttle()]}
+        self.go()                                   # Plan accepted, Apply refused
+        self.assertEqual(self.state()["submit_throttle"], {"strikes": 1})
+        self.api.refuse_by = {"PLAN": [throttle()]}
+        self.go(after=20)                           # Apply resent and accepted, new Plan refused
+        self.assertEqual(self.state()["submit_throttle"], {"strikes": 1})
+        self.assertEqual(self.sent, [])
+
+    def test_same_request_refused_again_and_again_still_spaces_out_and_alerts(self):
+        self.api.refuse = [throttle() for _ in range(3)]
+        self.go()
+        self.go(after=20)
+        self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
+        self.go(after=20)
+        self.assertEqual(self.made, 0)
+        self.go(after=20)
+        self.assertEqual(self.state()["submit_throttle"]["strikes"], 3)
+        self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
+
+    def test_recorded_sequence_of_2026_11_28_no_longer_skips_runs(self):
+        """16:00 to 20:20 KST as the server logged it. Each entry is what OCI answered in one
+        executed run: A = accepted, x = refused with 429. Under the old count four runs were
+        skipped (17:00, 19:00, 19:40, 20:00). The runs that were skipped then are played here
+        as fully accepted, which is an assumption: what OCI would have answered is unknown."""
+        logged = ["Ax", "AA", "x", "Ax", "AA", "x", "AA", "x", "Ax", "Ax", "AA"]
+        #          15:40 16:00 16:20 16:40 17:20 17:40 18:00 18:20 18:40 19:20 20:20
+        skipped = 0
+        for answers in logged:
+            queue = [throttle() if answer == "x" else None for answer in answers]
+
+            def submit(api, operation, name, plan_id=None, queue=queue):
+                api.sent_names.append((operation, name))
+                error = queue.pop(0) if queue else None
+                if error is not None:
+                    raise error
+                return FakeOCI.submit(api, operation, name, plan_id)
+            with patch.object(RecordingOCI, "submit", submit):
+                self.go(after=20)
+                while self.made == 0:               # a run skipped by a wait
+                    skipped += 1
+                    self.go(after=20)
+            self.assertLessEqual(self.state().get("submit_throttle", {}).get("strikes", 0), 1)
+        self.assertEqual(skipped, 0)
+        self.assertEqual([text for text in self.sent if "SUBMIT_THROTTLED" in text], [])
+        self.assertNotIn("COOLDOWN", self.results())
+
+
+class ResendLogTests(MicroCase):
+    def setUp(self):
+        super().setUp()
+        self.env["OCI_RETRY_PLAN_REUSE"] = "0"
+        self.api = RecordingOCI()
+
+    def lines(self):
+        return [l for l in self.output.getvalue().splitlines() if l.startswith("resend ")]
+
+    def test_resend_says_what_was_sent_again_and_that_it_was_not_in_the_list(self):
+        self.api.refuse = [throttle()]
+        self.go()
+        self.assertEqual(self.lines(), [])
+        name = self.state()["pending"]["name"]
+        self.go(after=20)
+        self.assertEqual(self.lines(),
+                         [f"resend operation=PLAN name=…{name[-6:]} found_in_list=no action=send"])
+        self.assertNotIn(name, "\n".join(self.lines()))
+
+    def test_apply_resend_and_release_are_logged(self):
+        self.api.refuse_by = {"APPLY": [throttle()]}
+        self.go()
+        name = self.state()["pending"]["name"]
+        self.go(after=20)
+        self.assertIn(f"resend operation=APPLY name=…{name[-6:]} found_in_list=no action=send",
+                      self.lines())
+        (self.state_dir / "state.json").write_text('{"version": 1}')
+        self.api = RecordingOCI()
+        self.api.refuse_by = {"APPLY": [throttle()]}
+        self.output.truncate(0)
+        self.clock = NOW
+        self.go()
+        name = self.state()["pending"]["name"]
+        self.go(after=121)                          # the Plan is too old by then
+        self.assertEqual(self.lines(),
+                         [f"resend operation=APPLY name=…{name[-6:]} found_in_list=no action=release"])
+
+    def test_request_found_in_the_list_is_adopted_and_said_so(self):
+        self.api.refuse = [throttle()]
+        self.go()
+        name = self.state()["pending"]["name"]
+        self.api.records[name] = NS(id=name, operation="PLAN", lifecycle_state="ACCEPTED",
+                                    display_name=name, stack_id="stack",
+                                    time_created=retry.utcnow())
+        self.go(after=20)
+        self.assertEqual(self.lines(),
+                         [f"resend operation=PLAN name=…{name[-6:]} found_in_list=yes action=adopt"])
+
+
+class StallTestCommandTests(MicroCase):
+    def setUp(self):
+        super().setUp()
+        (self.config / "env").write_text(f"TELEGRAM_BOT_TOKEN={TOKEN}\nTELEGRAM_CHAT_ID=42\n")
+        self.api = RecordingOCI()
+
+    def test_test_message_is_sent_and_nothing_is_changed(self):
+        self.api.refuse_by = {"APPLY": [base.FakeServiceError(503, "ServiceUnavailable")]}
+        self.go()
+        before = (self.state_dir / "state.json").read_bytes()
+        files = sorted(p.name for p in self.runtime.iterdir())
+        self.assertEqual(self.go("stall-test", after=30), 0)
+        self.assertEqual((self.state_dir / "state.json").read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.runtime.iterdir()), files)
+        self.assertEqual(self.made, 0)
+        message = self.sent[-1]
+        self.assertIn("[시험 · 실제 멈춤 아님] STALLED", message)
+        self.assertIn("대기 요청 APPLY (2026-11-26T06:00 UTC) · 오류 503", message)
+        self.assertIn("STALL_TEST_SENT", self.last_line())
+        self.assertNotIn(TOKEN, self.output.getvalue())
+
+    def test_real_alert_still_comes_after_a_test(self):
+        self.api.refuse_by = {"APPLY": [base.FakeServiceError(503, "ServiceUnavailable")]}
+        self.go()
+        self.go("stall-test", after=10)
+        for _ in range(4):
+            self.go(after=20)
+        real = [text for text in self.sent if "STALLED" in text and "[시험" not in text]
+        self.assertEqual(len(real), 1)
+
+    def test_without_telegram_settings_it_says_so(self):
+        (self.config / "env").write_text("OCI_STACK_ID=x\n")
+        self.assertEqual(self.go("stall-test"), 1)
+        self.assertIn("TELEGRAM_NOT_CONFIGURED", self.last_line())
+
+    def test_three_hours_stay_the_limit_without_an_unseen_apply_request(self):
+        self.api.errors["jobs"] = TimeoutError("x")
+        for _ in range(6):
+            self.go(after=20)                       # activation was one hour before NOW: 3h00m
+        self.assertEqual([t for t in self.sent if "STALLED" in t], [])
+        self.go(after=20)
+        message, = [t for t in self.sent if "STALLED" in t]
+        self.assertIn("3시간 넘게", message)
+
+
+class ReuseOff:
+    """Runs a whole test class with the Plan reuse switched off in the env file: everything the
+    release before it did must still hold, request for request."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["OCI_RETRY_PLAN_REUSE"] = "0"
+
+    def tearDown(self):
+        state = self.state_dir / "state.json"
+        if state.exists():
+            try:
+                self.assertNotIn("plan", json.loads(state.read_text()))
+            except ValueError:
+                pass
+        super().tearDown()
+
+
+class CycleTestsReuseOff(ReuseOff, CycleTests):
+    pass
+
+
+class GuardTestsReuseOff(ReuseOff, GuardTests):
+    pass
+
+
+class RecoveryTestsReuseOff(ReuseOff, RecoveryTests):
+    pass
+
+
+class ErrorTestsReuseOff(ReuseOff, ErrorTests):
+    pass
+
+
+class ThrottledPlanTestsReuseOff(ReuseOff, ThrottledPlanTests):
+    pass
+
+
+class ThrottledApplyTestsReuseOff(ReuseOff, ThrottledApplyTests):
+    pass
+
+
 class QuietStandstillTests(MicroCase):
     """ACTIVE, every run ends normally, and yet no Plan request goes out for hours."""
 
@@ -746,12 +1180,12 @@ class QuietStandstillTests(MicroCase):
     def test_one_message_after_three_hours_without_a_plan_request_and_none_after(self):
         self.api.refuse_by = {"APPLY": [base.FakeServiceError(503, "ServiceUnavailable")]}
         self.go()                                    # Plan sent, Apply unclear: waits from here
-        for _ in range(9):
-            self.go(after=20)                        # up to 3h00m
+        for _ in range(3):
+            self.go(after=20)                        # up to 1h00m
         self.assertEqual(self.stalled(), [])
-        self.go(after=20)                            # 3h20m
-        message, = self.stalled()
-        self.assertIn("Plan 제출이 3시간 넘게 없습니다", message)
+        self.go(after=20)                            # 1h20m: an unseen Apply request is the
+        message, = self.stalled()                    # record that blocks, so one hour is enough
+        self.assertIn("Plan 제출이 1시간 넘게 없습니다(80분째)", message)
         self.assertIn("대기 요청 APPLY (2026-11-26T06:00 UTC) · 오류 503", message)
         for _ in range(6):
             self.go(after=20)
@@ -822,9 +1256,9 @@ class RunLogAndSummaryTests(MicroCase):
         self.assertLess(text.index("plan_validated"), text.index("apply_submitted"))
 
     def test_capacity_shortage_sends_no_message(self):
-        for _ in range(3):
+        for _ in range(7):
             self.go(after=20)
-        self.assertEqual(self.state()["last"], "CAPACITY_UNAVAILABLE")
+            self.assertIn(self.state()["last"], micro.CAPACITY_RESULTS)
         self.assertEqual(self.sent, [])
 
     def test_success_sends_one_message(self):
@@ -834,6 +1268,7 @@ class RunLogAndSummaryTests(MicroCase):
         self.assertIn("SUCCESS · ARM 서버 확보", self.sent[0])
 
     def test_daily_summary_counts_real_requests_by_kst_day(self):
+        self.env["OCI_RETRY_PLAN_REUSE"] = "0"       # one Plan per Apply, as before
         self.api.refuse = [throttle()]
         self.go()                 # 429
         self.go(after=20)         # Plan + Apply, capacity
@@ -846,7 +1281,9 @@ class RunLogAndSummaryTests(MicroCase):
             self.go("heartbeat")
         text = self.sent[-1]
         self.assertIn(f"요약 {day}(KST) · 실행 3회 · Plan 제출 3 · Apply 제출 2 · 용량 부족 2 · "
-                      "429 1(연속 최대 1) · 마지막 결과 CAPACITY_UNAVAILABLE", text)
+                      "429 1(연속 최대 1) · 건너뜀 0 · Plan 재사용 0(실패 0) · "
+                      "마지막 결과 CAPACITY_UNAVAILABLE", text)
+        self.assertIn(f"시간대별 Apply {day[5:]} · 15시 2", text)
         self.assertEqual(len(self.sent), 1)
 
     def test_summary_keeps_the_longest_run_of_consecutive_429s(self):

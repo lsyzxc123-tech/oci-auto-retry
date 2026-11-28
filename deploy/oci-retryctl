@@ -64,6 +64,8 @@ sudo oci-retryctl <명령>
                          HALT 해제(SUCCESS는 --force 필요)
   release-pending --yes --name <Job 이름>
                          DISABLED일 때만: Job ID가 없는 APPLY 대기 요청 1건 해제(다른 상태는 그대로)
+  plan-reuse-on --yes    재사용 실패 2회 연속으로 꺼진 Plan 재사용을 다시 켬
+  stall-test             멈춤 알림 문구를 시험으로 1회 전송(상태는 바꾸지 않음)
   heartbeat              생존 알림 즉시 1회 전송
   telegram-set           표준 입력 2줄(봇 토큰, 채팅 ID)을 env에 기록(값은 출력하지 않음)
   telegram-test          확인 코드가 든 시험 메시지 1건 전송
@@ -174,7 +176,7 @@ EOF
     systemctl stop oci-retry.service
     echo "종료됨 · 이미 OCI에 접수된 Job은 OCI 콘솔 Resource Manager에서 확인하세요"
     ;;
-  telegram-set|telegram-test|telegram-verify|telegram-status)
+  telegram-set|telegram-test|telegram-verify|telegram-status|stall-test)
     # Root only: the env file with the token is 0600 root. Values never appear in arguments.
     env -i PATH="$SAFE_PATH" "$PY" -I -B "$APP" "$command"
     ;;
@@ -183,6 +185,9 @@ EOF
     ;;
   release-pending)
     as_service release-pending "$@"
+    ;;
+  plan-reuse-on)
+    as_service plan-reuse-on "$@"
     ;;
   probe-stack)
     as_service probe-stack "$@"

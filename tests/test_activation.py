@@ -144,7 +144,7 @@ class TelegramCommandTests(unittest.TestCase):
 
     def test_ctl_runs_them_as_root_without_arguments_for_values(self):
         ctl = (ROOT / "deploy/oci-retryctl").read_text()
-        block = ctl.split("telegram-set|telegram-test|telegram-verify|telegram-status)", 1)[1] \
+        block = ctl.split("telegram-set|telegram-test|telegram-verify|telegram-status|stall-test)", 1)[1] \
             .split(";;", 1)[0]
         self.assertIn('env -i PATH="$SAFE_PATH" "$PY" -I -B "$APP" "$command"', block)
         self.assertNotIn("$@", block)  # nothing from the command line reaches the program

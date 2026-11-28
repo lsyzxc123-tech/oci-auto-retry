@@ -69,6 +69,12 @@ class Throttled(Ambiguous):
 # A throttled Plan request is only sent again while its retry token is far from its documented
 # 24-hour life; past this it is released like any other unseen Plan request.
 THROTTLED_KEEP = timedelta(hours=2)
+# A validated Plan may be applied again while capacity is short: for at most this long after it
+# was made and for at most this many Apply requests in all. Two failed reuses in a row turn the
+# reuse off until an operator turns it back on.
+PLAN_REUSE_AGE = timedelta(minutes=60)
+PLAN_REUSE_APPLIES = 3
+REUSE_FAILURES_OFF = 2
 
 
 class StateUnwritable(Exception):
@@ -301,6 +307,19 @@ def response_trace(error):
     return " ".join(parts)
 
 
+def first_error_line(log, limit=200):
+    """The first error line of a Terraform job log, safe to log and to send: colour codes
+    dropped, OCIDs and IPv4 addresses cut to a tail, fixed length."""
+    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    found = re.search(r"(?im)error:\s*([^\r\n]+)", log)
+    if not found:
+        return "오류 줄 없음"
+    line = re.sub(r"ocid1\.[A-Za-z0-9._-]+", lambda m: "…" + m.group(0)[-6:], found.group(1))
+    line = re.sub(r"\b(\d+\.\d+)\.\d+\.\d+\b", r"\1.x.x", line)
+    line = re.sub(r"\s+", " ", line).strip()
+    return line if len(line) <= limit else line[:limit] + "…"
+
+
 def tail(identifier):
     """An identifier as its last six characters, for log lines."""
     text = str(identifier or "")
@@ -530,6 +549,11 @@ class OCI:
         return job_failure(read_payload(self.rm.get_job_logs_content(job_id))
                            .decode("utf-8", errors="replace"))
 
+    def failure_detail(self, job_id):
+        """The failure category and the masked first error line, from one read of the log."""
+        log = read_payload(self.rm.get_job_logs_content(job_id)).decode("utf-8", errors="replace")
+        return job_failure(log), first_error_line(log)
+
     def inspect_instance(self, instance, target):
         state = json.loads(read_payload(self.rm.get_stack_tf_state(self.stack_id)))
         require(state.get("version") == 4)
@@ -632,7 +656,12 @@ class Retry:
     foreign_since = None
     poll_seconds = 7
 
-    def __init__(self, store, api, target, approval, deadline, work_deadline=None):
+    def __init__(self, store, api, target, approval, deadline, work_deadline=None,
+                 plan_reuse=False):
+        # Off unless the caller turns it on: without it nothing below keeps or reads a Plan
+        # record and every run makes its own Plan, as before.
+        self.plan_reuse = plan_reuse
+        self.plan_kept = False
         self.store = store
         self.state = store.data
         self.api = api
@@ -651,6 +680,8 @@ class Retry:
         # A throttled Plan request is sent again under its own name, which is also its retry
         # token, so OCI can recognise it if the first one was accepted after all.
         name = resend["name"] if resend else self.job_prefix + str(uuid.uuid4())
+        if resend:
+            print(f"resend operation={operation} name={tail(name)} found_in_list=no action=send")
         # Stage 1, local: the request is built and serialized before anything is recorded. A
         # failure here is a program error and nothing has been sent, so no pending record is
         # written (an earlier one is left alone) and the run halts instead of trying again.
@@ -693,13 +724,70 @@ class Retry:
         require(job.stack_id == self.api.stack_id and job.display_name == name
                 and job.operation == operation and job.id, "UNKNOWN_ERROR")
         pending["id"] = job.id
+        self.state["created"] = self.state.get("created", 0) + 1
         self.store.save()
         return job
+
+    def kept_plan(self, jobs):
+        """The Plan job that may be applied once more, or None. The record of a Plan that may
+        not is dropped, so the caller makes a new Plan. It may be applied again only when it is
+        this program's own succeeded Plan for the same Stack and target, still young, not used
+        up, and nothing but this program's own failed Apply requests for it came after it."""
+        record = self.state.get("plan")
+        if record is None:
+            return None
+        job = self.plan_still_good(record, jobs) if self.plan_reuse else None
+        if job is None:
+            self.state.pop("plan")
+        return job
+
+    def plan_still_good(self, record, jobs):
+        if (not isinstance(record, dict) or not isinstance(record.get("applies"), list)
+                or not isinstance(record.get("uses"), int)
+                or record["uses"] >= PLAN_REUSE_APPLIES
+                or record.get("binding") != self.state.get("binding")
+                or any(not getattr(job, "time_created", None) for job in jobs)):
+            return None
+        plan = next((job for job in jobs if job.id == record.get("id")), None)
+        if (plan is None or plan.operation != "PLAN" or plan.lifecycle_state != "SUCCEEDED"
+                or plan.stack_id != self.api.stack_id
+                or not str(plan.display_name or "").startswith(self.job_prefix)
+                or utcnow() - plan.time_created > PLAN_REUSE_AGE):
+            return None
+        later = [job for job in jobs if job.time_created > plan.time_created]
+        if any(job.operation != "APPLY" or job.lifecycle_state != "FAILED"
+               or job.display_name not in record["applies"] for job in later):
+            return None
+        return plan
+
+    def note_apply(self, plan, name):
+        """After an Apply request for `plan` was accepted: how often the Plan has been used."""
+        if not self.plan_reuse:
+            return
+        record = self.state.get("plan")
+        if not isinstance(record, dict) or record.get("id") != plan.id:
+            record = {"id": plan.id, "time": plan.time_created.isoformat(), "uses": 0,
+                      "applies": [], "binding": self.state.get("binding")}
+        record["uses"] += 1
+        if name not in record["applies"]:
+            record["applies"].append(name)
+        self.state["plan"] = record
+        if record["uses"] > 1:
+            self.state["pending"]["reuse"] = record["uses"] - 1
+            self.state["reuses"] = self.state.get("reuses", 0) + 1
+        self.store.save()
 
     def resendable_plan(self, pending, jobs):
         """The Plan a throttled Apply request was made for, when sending that request again is
         still right: it is this program's own succeeded Plan, the newest job of the Stack, and
         not older than the limit a Plan is trusted for. None otherwise."""
+        record = self.state.get("plan")
+        if (self.plan_reuse and isinstance(record, dict) and pending.get("plan_id")
+                and record.get("id") == pending["plan_id"]
+                and utcnow() - datetime.fromisoformat(pending["time"]) <= THROTTLED_KEEP):
+            kept = self.plan_still_good(record, jobs)
+            if kept is not None:
+                return kept
         dated = [job for job in jobs if getattr(job, "time_created", None)]
         newest = max(dated, key=lambda job: job.time_created, default=None)
         if (newest is None or len(dated) != len(jobs) or not pending.get("plan_id")
@@ -749,7 +837,8 @@ class Retry:
             self.state["binding"] = binding
             self.store.save()
         result = self.attempt()
-        if result != "CAPACITY_UNAVAILABLE" or not self.available(REPLAN_SECONDS, work=True):
+        if (result != "CAPACITY_UNAVAILABLE" or self.plan_kept
+                or not self.available(REPLAN_SECONDS, work=True)):
             return result
         # Exactly one more pass, never a loop: the released Apply record is gone, so the pass
         # repeats every pre-submit check (inventory, active jobs, cost, reviewed config) and
@@ -800,6 +889,8 @@ class Retry:
             # Otherwise the record is released and the next run starts from a new Plan.
             job = self.resendable_plan(pending, jobs)
             if job is None:
+                print(f"resend operation=APPLY name={tail(pending['name'])} found_in_list=no "
+                      "action=release")
                 self.state.pop("pending")
                 return "JOB_IN_PROGRESS"
             resend_apply, pending = pending, {"time": job.time_created.isoformat()}
@@ -827,6 +918,9 @@ class Retry:
                     return "JOB_IN_PROGRESS"
                 job = matches[0]
                 pending["id"] = job.id
+                if pending.get("throttled"):
+                    print(f"resend operation={pending['operation']} name={tail(pending['name'])} "
+                          "found_in_list=yes action=adopt")
             require(job.stack_id == self.api.stack_id and job.operation == pending["operation"]
                     and job.display_name == pending["name"], "UNKNOWN_ERROR")
             if job.operation == "APPLY":
@@ -844,8 +938,17 @@ class Retry:
             self.api.reviewed_archive(self.target)
             if not self.available(12, work=True):
                 return "JOB_IN_PROGRESS"
-            job = self.submit("PLAN", resend=resend)
-            pending = self.state["pending"]
+            kept = None if resend else self.kept_plan(jobs)
+            if kept is not None:
+                # No new Plan: the kept one goes through every check below again.
+                record = self.state["plan"]
+                age = int((utcnow() - kept.time_created).total_seconds() // 60)
+                print(f"plan_reuse use={record['uses'] + 1}/{PLAN_REUSE_APPLIES} "
+                      f"age_min={age} plan={tail(kept.id)}")
+                job, pending = kept, {"time": kept.time_created.isoformat()}
+            else:
+                job = self.submit("PLAN", resend=resend)
+                pending = self.state["pending"]
         job = self.poll(job)
         if job.lifecycle_state in ACTIVE:
             return "JOB_IN_PROGRESS"
@@ -872,6 +975,7 @@ class Retry:
         if not self.available(20, work=True):
             return "JOB_IN_PROGRESS"
         apply = self.submit("APPLY", job.id, resend=resend_apply)
+        self.note_apply(job, apply.display_name)
         sent = self.state["pending"].get("plan_id")
         print(f"apply_submitted plan={tail(sent)} "
               f"plan_id_match={'yes' if sent == job.id else 'no'}")
@@ -892,14 +996,66 @@ class Retry:
                 return "INSTANCE_PROVISIONING"
             return self.finish_instance(instances)
         if job.lifecycle_state == "FAILED":
-            failure = self.api.failure(job.id)
+            # One read of the job log gives the category and its first error line; an API
+            # object without that method gives the category alone.
+            if callable(getattr(type(self.api), "failure_detail", None)):
+                failure, line = self.api.failure_detail(job.id)
+            else:
+                failure, line = self.api.failure(job.id), "-"
             if failure == "CAPACITY_UNAVAILABLE" and not pending.get("external"):
                 if instances:
                     return self.finish_instance(instances)
                 self.state.pop("pending")
+                self.after_capacity(pending)
                 return failure
+            if (self.plan_reuse and pending.get("reuse") and failure == "UNKNOWN_ERROR"
+                    and not instances and not pending.get("external")):
+                # Only a Plan that was applied again gets this second chance, and only for a
+                # failure that is neither capacity nor a named terminal one (authentication,
+                # permission, quota): the Plan is dropped and the next run makes a new one.
+                return self.reuse_failed(pending, line)
             raise Halt(failure if failure != "CAPACITY_UNAVAILABLE" else "UNKNOWN_ERROR")
         raise Halt("UNKNOWN_ERROR")
+
+
+def _reuse_methods():
+    def after_capacity(self, pending):
+        """A capacity failure is the normal end of an Apply. A reused Plan that reached it has
+        worked; a Plan that is used up or too old is dropped so a new one is made."""
+        if not self.plan_reuse:
+            return
+        if pending.get("reuse"):
+            (self.state.get("reuse") or {}).pop("failures", None)
+        record = self.state.get("plan")
+        if not isinstance(record, dict):
+            return
+        age = utcnow() - datetime.fromisoformat(record["time"])
+        if record.get("uses", PLAN_REUSE_APPLIES) >= PLAN_REUSE_APPLIES or age > PLAN_REUSE_AGE:
+            self.state.pop("plan")
+        else:
+            self.plan_kept = True
+
+    def reuse_failed(self, pending, line):
+        reuse = self.state.get("reuse") if isinstance(self.state.get("reuse"), dict) else {}
+        reuse["failures"] = reuse.get("failures", 0) + 1
+        reuse["last_error"] = line
+        reuse["last_failed_at"] = timestamp()
+        if reuse["failures"] >= REUSE_FAILURES_OFF:
+            reuse["off"] = timestamp()
+        self.state["reuse"] = reuse
+        self.state["reuse_failed"] = self.state.get("reuse_failed", 0) + 1
+        print(f"reuse_failed use={pending['reuse'] + 1}/{PLAN_REUSE_APPLIES} "
+              f"plan={tail(pending.get('plan_id'))} failures={reuse['failures']} "
+              f"off={'yes' if reuse.get('off') else 'no'} error={line}")
+        self.state.pop("pending")
+        self.state.pop("plan", None)
+        return "REUSE_FAILED"
+
+    Retry.after_capacity = after_capacity
+    Retry.reuse_failed = reuse_failed
+
+
+_reuse_methods()
 
 
 def notify(env, text):
@@ -943,6 +1099,8 @@ REASONS = {
     "CHECK_FAILED": "읽기 전용 점검에서 실패한 항목이 있습니다. OCI Job은 만들지 않았습니다.",
     "UNKNOWN_ERROR": "예상치 못한 오류입니다. 원본 응답은 출력하지 않습니다.",
     "MODE_CONFLICT": "다른 운영 방식(GitHub Actions/AMD Micro)의 Stack Job이 확인되어 중단했습니다.",
+    "REUSE_FAILED": "다시 쓴 Plan의 Apply가 용량 부족이 아닌 이유로 실패해 그 Plan을 버렸습니다. "
+                    "다음 실행이 새 Plan부터 시작합니다.",
     "SUBMIT_INVALID": "Job 요청을 만들지 못했습니다(프로그램 오류). OCI로 보낸 요청은 없습니다.",
 }
 
