@@ -583,6 +583,16 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - 네 번 모두 진행 중 Job 0건, A1 없음, 비용 0.00, 실행당 Plan 1·Apply 1 이하.
 - diagnose Dry-run `b21fe27c…0db226`(run 46111300788): 승인 대기.
 
+### 재전송 동작 진단(2026-11-28 15:28–16:06 KST, run 46118025939)
+
+- diagnose `b21fe27c…`: 21/21항목, 키 회수 5항목 확인.
+- 14:20·14:40 실행: `plan_validated creates=1` → `apply_submitted plan_id_match=yes` → CAPACITY_UNAVAILABLE.
+- 15:00 실행: `submit_error stage=send operation=PLAN status=429 code=TooManyRequests … wait_headers=none` → SUBMIT_THROTTLED, 대기 요청 PLAN.
+- 15:20 실행: Plan 성공 → Apply 제출 → CAPACITY_UNAVAILABLE(대기 요청 없음으로 끝남).
+- 15:40 실행: Plan 검증 통과 뒤 `operation=APPLY status=429 … wait_headers=none` → SUBMIT_THROTTLED. 대기 요청 APPLY에 `error=429`, `throttled=1`, 이름 `oci-micro-5eae08f8-…` 기록.
+- 16:00 실행(16:05 조사): APPLY 16:00:16 FAILED(Out of host capacity) → PLAN 16:00:47 SUCCEEDED. 새 Plan 없이 Apply가 먼저 생겼으므로 재전송 경로. Job 이름 일치는 미확인.
+- 15:45 상태: ACTIVE, HALT 없음, 실행 88회, Apply 시도 11회, `last_plan_at`이 15:40 실행 시각으로 갱신됨. 같은 이름의 중복 Job 없음. 비용 0.00, A1 없음.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
