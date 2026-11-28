@@ -297,6 +297,7 @@ sudo oci-retryctl status                          # 상태 요약
   - 다시 쓸 때마다 Plan 내용(생성 1건뿐인지)과 구성 지문, 인스턴스·진행 중 Job·비용을 처음과 똑같이 다시 확인하고, 실행당 Apply는 1건입니다. journal에 `plan_reuse use=2/3 age_min=20 plan=…끝6자`가 남습니다.
   - 그 Plan이 이 프로그램이 만든 성공한 Plan이 아니거나, 그 뒤에 이 프로그램의 실패한 Apply가 아닌 다른 Job이 있거나, 60분이 지났거나, 3번을 다 썼으면 버리고 새 Plan을 만듭니다. Stack 구성이나 대상 설정이 바뀐 경우는 재사용 여부와 관계없이 기존처럼 HALT합니다.
   - 다시 쓴 Plan의 Apply가 용량 부족도, 권한·인증·한도 오류도 아닌 이유로 실패하면 HALT하지 않고(`REUSE_FAILED`) 그 Plan을 버린 뒤 다음 실행이 새 Plan부터 시작합니다. 오류 첫 줄(OCID·IP 가림)을 journal에 남기고 Telegram을 1회 보냅니다. 새로 만든 Plan의 Apply가 그렇게 실패하면 기존처럼 HALT합니다.
+  - 다시 쓴 Plan의 Apply 요청을 OCI가 접수 단계에서 400·409로 거절하고, Job 목록에도 그 이름이 없으면 같은 `REUSE_FAILED` 처리를 합니다(오류 첫 줄 대신 `접수 거절 HTTP 400 코드`, journal에 `apply_rejected`). 목록에 그 이름이 보이면 기존처럼 대기 요청으로 남깁니다. 401·403·404는 기존처럼 HALT, 429·5xx·시간 초과는 기존 규칙 그대로이고, 새로 만든 Plan의 Apply에는 이 처리가 없습니다.
   - 재사용 실패가 2회 연속이면 재사용을 스스로 끄고 예전 방식(매번 새 Plan)으로 계속 돕니다. `status`와 하루 요약에 표시되며 `sudo oci-retryctl plan-reuse-on --yes`로 다시 켭니다.
   - `/etc/oci-retry/env`에 `OCI_RETRY_PLAN_REUSE=0`을 넣으면 끕니다. 끄면 이 기능이 없던 릴리스와 같은 요청만 나갑니다.
 - **연속 429 계산**: 그 실행에서 Job이 하나라도 접수됐으면 연속 횟수를 1로 되돌립니다. 같은 요청이 계속 거절될 때만 쉬는 시간이 30·50·110분으로 늘고 3회째에 알립니다.

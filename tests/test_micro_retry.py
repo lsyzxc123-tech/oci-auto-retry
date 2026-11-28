@@ -956,6 +956,95 @@ class PlanReuseTests(MicroCase):
         self.assertEqual(self.api.applied_plans, [plan, plan, plan])
         self.assertEqual(self.state()["plan"]["uses"], 2)             # the refused one was not a use
 
+    def test_apply_refused_at_submission_for_a_reused_plan_starts_again_without_halting(self):
+        for status, code in ((400, "InvalidParameter"), (409, "Conflict")):
+            with self.subTest(status=status):
+                (self.state_dir / "state.json").write_text('{"version": 1}')
+                self.api = RecordingOCI()
+                self.clock = NOW
+                self.sent.clear()
+                self.go()
+                self.api.refuse_by = {"APPLY": [base.FakeServiceError(status, code)]}
+                self.assertEqual(self.go(after=20), 0)
+                self.assertIn("result=REUSE_FAILED", self.last_line())
+                state = self.state()
+                self.assertNotIn("halt", state)
+                self.assertNotIn("pending", state)            # not left as an unclear request
+                self.assertNotIn("plan", state)
+                self.assertEqual(state["reuse"]["failures"], 1)
+                self.assertEqual(state["reuse"]["last_error"], f"접수 거절 HTTP {status} {code}")
+                message, = self.sent
+                self.assertIn(f"REUSE_FAILED · 다시 쓴 Plan의 Apply 실패 · 접수 거절 HTTP {status}",
+                              message)
+                text = self.output.getvalue()
+                self.assertIn(f"apply_rejected status={status} code={code}", text)
+                self.assertIn("reuse_failed use=2/3", text)
+                self.assertEqual(self.per_run(1), [["PLAN", "APPLY"]])    # a new Plan next run
+                self.assertNotIn("halt", self.state())
+
+    def test_two_refused_reuses_in_a_row_turn_it_off(self):
+        self.go()
+        self.api.refuse_by = {"APPLY": [base.FakeServiceError(400, "InvalidParameter")]}
+        self.go(after=20)                           # refused reuse 1
+        self.go(after=20)                           # new Plan + Apply
+        self.api.refuse_by = {"APPLY": [base.FakeServiceError(400, "InvalidParameter")]}
+        self.go(after=20)                           # refused reuse 2: off
+        self.assertIn("off", self.state()["reuse"])
+        self.assertEqual(self.per_run(2), [["PLAN", "APPLY"]] * 2)
+        self.assertNotIn("halt", self.state())
+
+    def test_refusal_is_not_trusted_when_the_job_list_shows_that_name(self):
+        self.go()
+        self.api.refuse_by = {"APPLY": [base.FakeServiceError(409, "Conflict")]}
+        listed = self.api.jobs
+
+        def jobs():
+            found = listed()
+            if len(self.api.sent("APPLY")) == 2:
+                found.append(NS(id="late", operation="APPLY", lifecycle_state="FAILED",
+                                display_name=self.api.sent("APPLY")[-1], stack_id="stack",
+                                time_created=self.clock))
+            return found
+
+        self.api.jobs = jobs
+        self.assertEqual(self.go(after=20), 0)
+        self.assertNotIn("REUSE_FAILED", self.last_line())
+        state = self.state()
+        self.assertEqual(state["pending"]["operation"], "APPLY")      # kept, as before
+        self.assertNotIn("id", state["pending"])
+        self.assertNotIn("apply_rejected", self.output.getvalue())
+
+    def test_refused_apply_for_a_new_plan_keeps_the_old_rule(self):
+        self.api.refuse_by = {"APPLY": [base.FakeServiceError(400, "InvalidParameter")]}
+        self.assertEqual(self.go(), 0)
+        state = self.state()
+        self.assertEqual(state["pending"]["operation"], "APPLY")
+        self.assertEqual(state["pending"]["error"], "400")
+        self.assertNotIn("reuse_failed", state)
+        self.assertNotIn("REUSE_FAILED", self.last_line())
+        self.assertNotIn("apply_rejected", self.output.getvalue())
+
+    def test_other_submission_errors_of_a_reused_plan_keep_the_old_rules(self):
+        for error, halt in ((base.FakeServiceError(404, "NotAuthorizedOrNotFound"), "PERMISSION_ERROR"),
+                            (base.FakeServiceError(403, "NotAuthorized"), "PERMISSION_ERROR"),
+                            (base.FakeServiceError(401, "NotAuthenticated"), "AUTH_ERROR"),
+                            (base.FakeServiceError(500, "InternalServerError"), None),
+                            (TimeoutError(), None)):
+            with self.subTest(error=type(error).__name__, status=getattr(error, "status", None)):
+                (self.state_dir / "state.json").write_text('{"version": 1}')
+                self.api = RecordingOCI()
+                self.clock = NOW
+                self.go()
+                self.api.refuse_by = {"APPLY": [error]}
+                self.go(after=20)
+                state = self.state()
+                self.assertNotIn("reuse_failed", state)
+                if halt:
+                    self.assertEqual(state["halt"], halt)
+                else:
+                    self.assertNotIn("halt", state)
+                    self.assertEqual(state["pending"]["operation"], "APPLY")
+
     def test_daily_summary_shows_reuses_hours_and_skipped_runs(self):
         self.per_run(3)
         day = (NOW + timedelta(hours=9)).strftime("%Y-%m-%d")

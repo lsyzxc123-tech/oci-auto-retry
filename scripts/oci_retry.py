@@ -66,6 +66,21 @@ class Throttled(Ambiguous):
     sends the same request again (same name, same retry token) instead of waiting it out."""
 
 
+class Rejected(Ambiguous):
+    """OCI refused a job request outright (HTTP 400 or 409), so no job was made. Only an Apply
+    for a Plan that is being applied again acts on this, after the job list confirms that no
+    job of that name exists; every other caller treats it as Ambiguous, exactly as before."""
+
+    def __init__(self, status, code=None):
+        super().__init__(status)
+        self.status = status
+        self.code = code if isinstance(code, str) and re.fullmatch(r"[A-Za-z]{1,40}", code) else None
+
+
+# Answers that mean OCI did not take the request. 429 is handled on its own, 401/403/404 halt.
+REJECTED_STATUSES = (400, 409)
+
+
 # A throttled Plan request is only sent again while its retry token is far from its documented
 # 24-hour life; past this it is released like any other unseen Plan request.
 THROTTLED_KEEP = timedelta(hours=2)
@@ -719,7 +734,9 @@ class Retry:
                 pending["throttled"] = (resend or {}).get("throttled", 0) + 1
                 self.store.save()
                 raise Throttled from None
-            # A timeout, 409 or 5xx can leave the submission outcome unknown.
+            if http in REJECTED_STATUSES:
+                raise Rejected(http, getattr(error, "code", None)) from None
+            # A timeout or 5xx can leave the submission outcome unknown.
             raise Ambiguous from None
         require(job.stack_id == self.api.stack_id and job.display_name == name
                 and job.operation == operation and job.id, "UNKNOWN_ERROR")
@@ -974,7 +991,15 @@ class Retry:
         self.api.check_cost(self.target, self.approval, inventory, utcnow())
         if not self.available(20, work=True):
             return "JOB_IN_PROGRESS"
-        apply = self.submit("APPLY", job.id, resend=resend_apply)
+        record = self.state.get("plan")
+        reusing = (self.plan_reuse and isinstance(record, dict) and record.get("id") == job.id
+                   and isinstance(record.get("uses"), int) and record["uses"] >= 1)
+        try:
+            apply = self.submit("APPLY", job.id, resend=resend_apply)
+        except Rejected as refused:
+            if not reusing:
+                raise
+            return self.reuse_rejected(refused, record["uses"])
         self.note_apply(job, apply.display_name)
         sent = self.state["pending"].get("plan_id")
         print(f"apply_submitted plan={tail(sent)} "
@@ -1051,8 +1076,28 @@ def _reuse_methods():
         self.state.pop("plan", None)
         return "REUSE_FAILED"
 
+    def reuse_rejected(self, refused, uses):
+        """OCI refused the Apply request for a Plan that was being applied again. When the job
+        list confirms that no job of that name exists, this ends like a failed reuse: the Plan
+        and the request record are dropped and the next run makes a new Plan. Anything less
+        certain keeps the request record, as for every other unclear submission."""
+        pending = self.state["pending"]
+        if not self.available(10, work=True):
+            raise Ambiguous from None
+        try:
+            jobs = self.api.jobs()
+        except Exception:
+            raise Ambiguous from None
+        if any(job.display_name == pending["name"] for job in jobs):
+            raise Ambiguous from None
+        print(f"apply_rejected status={refused.status} code={refused.code or '-'} "
+              f"name={tail(pending['name'])} found_in_list=no reuse=yes")
+        line = f"접수 거절 HTTP {refused.status}" + (f" {refused.code}" if refused.code else "")
+        return self.reuse_failed(dict(pending, reuse=uses), line)
+
     Retry.after_capacity = after_capacity
     Retry.reuse_failed = reuse_failed
+    Retry.reuse_rejected = reuse_rejected
 
 
 _reuse_methods()
@@ -1099,7 +1144,8 @@ REASONS = {
     "CHECK_FAILED": "읽기 전용 점검에서 실패한 항목이 있습니다. OCI Job은 만들지 않았습니다.",
     "UNKNOWN_ERROR": "예상치 못한 오류입니다. 원본 응답은 출력하지 않습니다.",
     "MODE_CONFLICT": "다른 운영 방식(GitHub Actions/AMD Micro)의 Stack Job이 확인되어 중단했습니다.",
-    "REUSE_FAILED": "다시 쓴 Plan의 Apply가 용량 부족이 아닌 이유로 실패해 그 Plan을 버렸습니다. "
+    "REUSE_FAILED": "다시 쓴 Plan의 Apply가 용량 부족이 아닌 이유로 실패하거나 접수 단계에서 거절돼 "
+                    "그 Plan을 버렸습니다. "
                     "다음 실행이 새 Plan부터 시작합니다.",
     "SUBMIT_INVALID": "Job 요청을 만들지 못했습니다(프로그램 오류). OCI로 보낸 요청은 없습니다.",
 }
