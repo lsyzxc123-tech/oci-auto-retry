@@ -611,6 +611,14 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - Dry-run(실행 안 함, 둘 다 "진행 가능"): deactivate `5af05237…50d2f5`(run 46141290040), update `6d1ed1d5…09c62a`(run 46141396244). activate는 update 뒤에 받음.
 - 20:40 실행: Apply 20:41:02 CAPACITY_UNAVAILABLE(update Dry-run 출력).
 
+### 접수 단계 거절 보완(2026-11-28 21:00–21:10 KST, 서버 미반영)
+
+- 독립 검토에서 찾은 빈틈: 다시 쓴 Plan의 Apply를 OCI가 400·409로 바로 거절하면 "접수 불확실" 대기 요청으로 남아, 새 Plan 없이 24시간 뒤 HALT하게 되어 있었음.
+- 보완: 그 경우 Job 목록에 같은 이름이 없음을 확인한 뒤 `REUSE_FAILED`로 처리(Plan·대기 요청 버림, journal `apply_rejected`, Telegram 1회, 2회 연속이면 재사용 끔). 목록에 이름이 있으면 기존처럼 대기 요청 유지. 새 Plan의 Apply, 401·403·404, 429, 5xx, 시간 초과는 기존 그대로.
+- 404는 HALT 유지: OCI의 `NotAuthorizedOrNotFound`는 권한 없음과 대상 없음을 같은 답으로 돌려주고, 11-27 IAM 조건 문제도 404로 나타났으므로 안전하게 구분할 수 없음.
+- 테스트 760 통과, 3 건너뜀(환경). 새 릴리스 `04a2c1198ae2`.
+- 이전 해시 `5af05237…`, `6d1ed1d5…`는 무효. 새 Dry-run(실행 안 함, 둘 다 "진행 가능"): deactivate `861a3425…b8285e`(run 46142922552), update `51c3326b…6989c0`(run 46143042027). activate는 update 뒤에 받음.
+
 ### Telegram 등록 안내(배포와 분리)
 
 배포는 Telegram을 비운 채로 진행합니다. **자동 재시도를 켜기 전**에 다음 순서로 등록하고, 송수신을 확인합니다.
