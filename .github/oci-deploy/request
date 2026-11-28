@@ -1,3 +1,2 @@
-mode=dry-run
-plan=release-pending
-approved=2026-11-28 KST read-only re-check of the release-pending plan hash before the approved run
+mode=inspect
+approved=2026-11-28 KST read-only inspect before the approved deactivate, update and release (131700)
