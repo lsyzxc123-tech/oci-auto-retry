@@ -1,3 +1,3 @@
-mode=dry-run
-plan=diagnose
-approved=2026-11-28 KST read-only re-check of the diagnose plan hash right before the approved run
+mode=diagnose
+plan_sha256=d3c12407393627ab2dfd43c25651ce161cfb357a8a96116b7d2f503d5fa46e91
+approved=2026-11-28 KST read-only diagnosis of the scheduled runs since 15:45 KST, one run
