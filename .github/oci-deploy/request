@@ -1,3 +1,2 @@
-mode=diagnose
-plan_sha256=b21fe27c591af9d0bc1853e1498e817982c51089b094d8355426df25e70db226
-approved=2026-11-28 KST read-only diagnosis of the scheduled runs since the 14:13 KST activation, one run
+mode=inspect
+approved=2026-11-28 KST read-only inspect (resets the request file after the diagnosis)
