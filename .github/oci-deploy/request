@@ -1,3 +1,2 @@
-mode=dry-run
-plan=activate
-approved=2026-11-28 KST read-only dry-run of the activate plan after the update and the pending release (hash only)
+mode=inspect
+approved=2026-11-28 KST read-only inspect before the approved activation
