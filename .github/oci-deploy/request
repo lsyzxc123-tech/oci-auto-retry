@@ -1,3 +1,3 @@
-mode=release-pending
-plan_sha256=de5a2bdc26c1fe99460fc0bba5af226dbcf08184d71c53e07c8eb6922b9c54b1
-approved=2026-11-29 KST one-use release of the unaccepted Apply request (14:22 KST 429) on the disabled Micro, one run
+mode=activate
+plan_sha256=9302913462f822411153f62de42751d6320f77180e79ac31b795c7259328bb4b
+approved=2026-11-29 KST activation of the automatic retry on release 04a2c1198ae2 after the pending release, one run
