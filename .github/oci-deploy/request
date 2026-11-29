@@ -1,3 +1,3 @@
-mode=deactivate
-plan_sha256=861a342514cf9956721645fdcd15a18a4465799ad076f2e5ab078e0115b8285e
-approved=2026-11-29 KST deactivation before the plan-reuse bundle update (release 04a2c1198ae2), one run
+mode=update
+plan_sha256=51c3326bad93191e511d4085e956c2eb141d807ec710b99e21e87a1b9e6989c0
+approved=2026-11-29 KST program update while disabled (plan reuse bundle with the refused-reuse fix, release 04a2c1198ae2), one run
