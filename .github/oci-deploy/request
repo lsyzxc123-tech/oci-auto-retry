@@ -1,3 +1,3 @@
-mode=dry-run
-plan=release-pending
-approved=2026-11-29 KST read-only dry-run of the release-pending plan (hash only) for the Apply request left by the 14:22 KST 429
+mode=release-pending
+plan_sha256=de5a2bdc26c1fe99460fc0bba5af226dbcf08184d71c53e07c8eb6922b9c54b1
+approved=2026-11-29 KST one-use release of the unaccepted Apply request (14:22 KST 429) on the disabled Micro, one run
