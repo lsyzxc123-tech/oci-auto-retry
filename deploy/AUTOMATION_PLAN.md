@@ -628,6 +628,12 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - 11-29 요약(15:14까지): 실행 32 · Plan 제출 27 · Apply 제출 29 · 용량 부족 12 · 429 20(연속 최대 3).
 - activate `93029134…`(run 46240344171, 16:57 KST 승인): 17:03 중단 · 활성화 조건 "HALT·대기 요청 없음" 미충족(14:22 KST 429로 남은 Job ID 없는 APPLY 대기 요청). 활성화하지 않음, 상태 DISABLED 그대로. 그 밖의 조건 모두 충족. 재실행하지 않음.
 - release-pending Dry-run(run 46240912172, 실행 안 함): `de5a2bdc26c1fe99460fc0bba5af226dbcf08184d71c53e07c8eb6922b9c54b1` 진행 가능. 해제 뒤 같은 activate 해시로 다시 실행하면 이어서 진행.
+- release-pending `de5a2bdc…`(run 46269846629, 22:57 KST): OCI에 그 이름 Job 0건·진행 중 0건·A1 0개 확인 뒤 APPLY 대기 요청 1건 해제. 그 밖의 기록 변경 없음.
+- activate `93029134…`(run 46270501406): 23:04:56 ACTIVE. 비용 0.00 SGD, A1 0시간, 키 회수 확인.
+- diagnose `578f9243…`(run 46274622313, 23:46–23:49 KST, 읽기 전용):
+  - 23:21 실행: 새 Plan `…frig3q` → Apply → 용량 부족(CAPACITY_UNAVAILABLE). 같은 실행에서 Plan을 다시 만들지 않음(재사용 대기, uses=1).
+  - 23:41 실행: `plan_reuse use=2/3 age_min=20 plan=…frig3q` → 재검증 통과 → Apply 요청이 429(wait_headers=none)로 거절. OCI가 받지 않아 재적용 성공·실패 판정은 아직 없음. 대기 요청 APPLY(throttled=1, 같은 Plan), 연속 횟수 1(쉬는 시간 없음). 다음 실행(00:00 KST)이 같은 Plan으로 다시 보냄.
+  - HALT 없음, apply_rejected·reuse_failed 없음, 진행 중 Job 0건. 서버 코드 저장소와 같음.
 
 ### Telegram 등록 안내(배포와 분리)
 
