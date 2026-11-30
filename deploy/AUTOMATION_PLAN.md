@@ -645,6 +645,7 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - deactivate `75371250…`(run 46396297511): 19:04:21 KST DISABLED, 진행 중이던 실행 없음, 진행 중 Job 0건, 대기 요청 없음.
 - update `d4d1b498…`(run 46397222808): 19:18 KST 릴리스 a6c7a940dea0, check·security·status PASS, 기록·타이머 변경 없음, 대기 요청 없음, 비용 0.00 SGD.
 - activate Dry-run(run 46399027015, 실행 안 함): `dc0ba727ccae6f8f7af6eaf0fb144bff185b1ce42f7beb37f235db694a7fc2da` 진행 가능, 타이머 :00/:30 UTC.
+- activate `dc0ba727…`(run 46402873064, 19:44 KST 승인): 19:53:43 KST ACTIVE. 타이머 다음 실행 11:00:57 UTC(20:00 KST), :00/:30 스케줄 확인. 비용 0.00 SGD.
 
 ### Telegram 등록 안내(배포와 분리)
 
