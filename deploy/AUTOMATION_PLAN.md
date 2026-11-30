@@ -634,6 +634,13 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
   - 23:21 실행: 새 Plan `…frig3q` → Apply → 용량 부족(CAPACITY_UNAVAILABLE). 같은 실행에서 Plan을 다시 만들지 않음(재사용 대기, uses=1).
   - 23:41 실행: `plan_reuse use=2/3 age_min=20 plan=…frig3q` → 재검증 통과 → Apply 요청이 429(wait_headers=none)로 거절. OCI가 받지 않아 재적용 성공·실패 판정은 아직 없음. 대기 요청 APPLY(throttled=1, 같은 Plan), 연속 횟수 1(쉬는 시간 없음). 다음 실행(00:00 KST)이 같은 Plan으로 다시 보냄.
   - HALT 없음, apply_rejected·reuse_failed 없음, 진행 중 Job 0건. 서버 코드 저장소와 같음.
+- 11-30 00:01 KST: 재사용 Plan의 Apply가 접수 단계에서 HTTP 400 InvalidParameter(REUSE_FAILED, 보완 처리대로 새 Plan으로 복귀). OCI는 같은 Plan의 두 번째 Apply를 받지 않는 것으로 판단.
+
+### 30분 간격 묶음 준비(2026-11-30 18:15–18:21 KST, 서버 미반영)
+
+- 타이머 :00/:30 UTC, 429 대기(rate 30·60·120·180분, 제출 429 0·45·75·165분), 실행 누락 경고 100분, 켜기·갱신 경계 보호 30분 주기, 429로 다시 보내는 Apply 요청은 1시간 멈춤 기준에서 제외, Plan 재사용 기본 꺼짐(`OCI_RETRY_PLAN_REUSE=1`일 때만).
+- 테스트 761 통과, 3 건너뜀. 새 릴리스 `a6c7a940dea0`. 릴리스 밖 파일 `oci-retry.timer`, `oci-retryctl`, `env.example`도 바뀜(install.sh가 unit 복사 후 daemon-reload).
+- Dry-run(실행 안 함, 둘 다 "진행 가능"): deactivate `75371250…71f5f40`(run 46389207503), update `d4d1b498…ecf9bcf76`(run 46389450657). activate는 update 뒤에 받음.
 
 ### Telegram 등록 안내(배포와 분리)
 
