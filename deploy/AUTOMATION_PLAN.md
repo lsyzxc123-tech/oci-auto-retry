@@ -641,6 +641,10 @@ update 해시 `17811a31…`은 조건부 승인됐으나 **실행하지 않았�
 - 타이머 :00/:30 UTC, 429 대기(rate 30·60·120·180분, 제출 429 0·45·75·165분), 실행 누락 경고 100분, 켜기·갱신 경계 보호 30분 주기, 429로 다시 보내는 Apply 요청은 1시간 멈춤 기준에서 제외, Plan 재사용 기본 꺼짐(`OCI_RETRY_PLAN_REUSE=1`일 때만).
 - 테스트 761 통과, 3 건너뜀. 새 릴리스 `a6c7a940dea0`. 릴리스 밖 파일 `oci-retry.timer`, `oci-retryctl`, `env.example`도 바뀜(install.sh가 unit 복사 후 daemon-reload).
 - Dry-run(실행 안 함, 둘 다 "진행 가능"): deactivate `75371250…71f5f40`(run 46389207503), update `d4d1b498…ecf9bcf76`(run 46389450657). activate는 update 뒤에 받음.
+- 반영 직전 기준선(20분 간격, 11-30 00:00–19:04 KST): 실행 50 · Plan 제출 39 · Apply 제출 42 · 용량 부족 15 · 429 33(연속 최대 5) · 건너뜀 8 · Plan 재사용 0(실패 2). 재사용은 11-30 01:00 KST에 2회 연속 실패로 스스로 꺼짐.
+- deactivate `75371250…`(run 46396297511): 19:04:21 KST DISABLED, 진행 중이던 실행 없음, 진행 중 Job 0건, 대기 요청 없음.
+- update `d4d1b498…`(run 46397222808): 19:18 KST 릴리스 a6c7a940dea0, check·security·status PASS, 기록·타이머 변경 없음, 대기 요청 없음, 비용 0.00 SGD.
+- activate Dry-run(run 46399027015, 실행 안 함): `dc0ba727ccae6f8f7af6eaf0fb144bff185b1ce42f7beb37f235db694a7fc2da` 진행 가능, 타이머 :00/:30 UTC.
 
 ### Telegram 등록 안내(배포와 분리)
 
