@@ -55,7 +55,7 @@ sudo oci-retryctl <명령>
                          OCI Billing 확인 후 이번 달/다음 달 무료 사용량 승인 기록
   validate               설정 형식만 확인
   enable --github-disabled
-                         GitHub Actions 방식이 꺼진 것을 확인한 뒤 20분 타이머 시작(미확정 상태)
+                         GitHub Actions 방식이 꺼진 것을 확인한 뒤 30분 타이머 시작(미확정 상태)
   confirm-activation     미확정 활성화를 확정(10분 안에 하지 않으면 서버가 스스로 끕니다)
   activation-state       DISABLED / PENDING_ACTIVATION / ACTIVE / HALTED
   disable                타이머 비활성화(진행 중 실행은 최대 15분 안에 종료)

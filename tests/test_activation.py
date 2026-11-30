@@ -331,7 +331,7 @@ class ActivationTests(unittest.TestCase):
                         "sudo -n oci-retryctl telegram-status"):
             self.assertLess(commands.index(earlier), commands.index(enable), earlier)
         self.assertEqual(fake.timer, "enabled")
-        self.assertIn("자동 재시도 · ACTIVE 확정 · 첫 실행은 다음 :00/:20/:40(UTC) 경계", report)
+        self.assertIn("자동 재시도 · ACTIVE 확정 · 첫 실행은 다음 :00/:30(UTC) 경계", report)
         # this run never starts the retry service or a retry itself
         for command in fake.commands:
             self.assertNotRegex(command, r"start oci-retry\.service|micro_retry\.py run|"
@@ -459,16 +459,16 @@ class ActivationTests(unittest.TestCase):
         self.assertEqual((fake.timer_on, fake.activation_state()), (False, "DISABLED"))
 
     def test_never_enabled_close_to_a_timer_boundary(self):
-        at = datetime(2026, 11, 27, 3, 18, 30, tzinfo=timezone.utc)  # 90 s before :20
+        at = datetime(2026, 11, 27, 3, 28, 30, tzinfo=timezone.utc)  # 90 s before :30
         d, dep, fake, instance, waits = self.ready(clock=lambda: at)
         self.assertIsNone(run(dep), dry.text(d)[-1500:])
         self.assertIn(90 + deploy.BOUNDARY_SETTLE_S, waits)
         self.assertIn("타이머 경계", dry.text(d))
         moment = datetime(2026, 11, 27, 3, 0, 0, tzinfo=timezone.utc)
-        for seconds, expected in ((0, 0), (600, 0), (1019, 0), (1021, 179 + 75), (1199, 1 + 75)):
+        for seconds, expected in ((0, 0), (1200, 0), (1619, 0), (1621, 179 + 75), (1799, 1 + 75)):
             self.assertEqual(deploy.boundary_wait(moment + timedelta(seconds=seconds)), expected)
         timer = (ROOT / "deploy/oci-retry.timer").read_text()
-        self.assertIn("OnCalendar=*-*-* *:00/20:00", timer)   # the schedule the guard assumes
+        self.assertIn("OnCalendar=*-*-* *:00/30:00", timer)   # the schedule the guard assumes
         self.assertIn("RandomizedDelaySec=60", timer)
         self.assertIn("Persistent=false", timer)              # enabling never fires a missed run
         self.assertGreaterEqual(deploy.BOUNDARY_SETTLE_S, 60)

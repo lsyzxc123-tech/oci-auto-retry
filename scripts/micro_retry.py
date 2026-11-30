@@ -36,17 +36,17 @@ POLL_SECONDS = 15
 MIN_FREE_MB = 50
 AUTH_UNAVAILABLE_LIMIT = 3
 STREAK_ALERT = 3
-COOLDOWN_MINUTES = (20, 40, 80, 120)
+COOLDOWN_MINUTES = (30, 60, 120, 180)
 # After consecutive 429 answers to a Plan or Apply request: the first is retried at the next scheduled
-# run, later ones skip one, two, then five runs (the timer fires every 20 minutes).
-SUBMIT_COOLDOWN_MINUTES = (0, 30, 50, 110)
+# run, later ones skip one, two, then five runs (the timer fires every 30 minutes).
+SUBMIT_COOLDOWN_MINUTES = (0, 45, 75, 165)
 STALL_AFTER = timedelta(hours=3)
 # An Apply request without a job id is the one record that can hold every later attempt back.
 STALL_AFTER_UNSEEN_APPLY = timedelta(hours=1)
 REUSE_OFF_VALUES = ("0", "off", "false", "no")
 RELEASED_KEPT = 20
 BACKOFF_DELAYS = (5, 20)
-STALE_MINUTES = 70
+STALE_MINUTES = 100
 CONFIG_LIMIT = 256 * 1024
 METADATA_URL = "http://169.254.169.254/opc/v2/instance/"
 
@@ -427,10 +427,11 @@ def counters(state):
 
 
 def plan_reuse(env, state):
-    """Whether this run may apply a kept Plan again: on unless the env file says otherwise or
-    two failed reuses in a row turned it off. The setting is noted in the state file so that
+    """Whether this run may apply a kept Plan again: off unless the env file sets
+    OCI_RETRY_PLAN_REUSE=1 (OCI refused a second Apply of the same Plan with HTTP 400 on
+    2026-11-30), and never after two failed reuses in a row turned it off. The setting is noted in the state file so that
     `status`, which cannot read the root-only env file, can show it."""
-    configured = str(env.get("OCI_RETRY_PLAN_REUSE", "1")).strip().lower() not in REUSE_OFF_VALUES
+    configured = str(env.get("OCI_RETRY_PLAN_REUSE", "0")).strip().lower() not in REUSE_OFF_VALUES
     reuse = state.get("reuse") if isinstance(state.get("reuse"), dict) else {}
     if reuse.get("configured") != configured:
         reuse["configured"] = configured
@@ -504,8 +505,10 @@ def stall(state, now, since, before):
 
 def stall_limit(state):
     pending = state.get("pending") if isinstance(state.get("pending"), dict) else {}
+    # A 429-refused Apply request is sent again by the next runs, so it is not held back; with
+    # 30-minute runs and 429 waits it would otherwise pass the one-hour mark on its own.
     unseen_apply = (pending.get("operation") == "APPLY" and not pending.get("id")
-                    and not pending.get("external"))
+                    and not pending.get("external") and not pending.get("throttled"))
     return STALL_AFTER_UNSEEN_APPLY if unseen_apply else STALL_AFTER
 
 

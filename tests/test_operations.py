@@ -621,13 +621,13 @@ class UnchangedGuardsTests(unittest.TestCase):
         import subprocess
 
         changed = subprocess.run(
-            ["git", "diff", "--name-only", "d500dd1", "--", "deploy/*.service", "deploy/*.timer",
-             "deploy/cloud-init.yaml", "deploy/install.sh", "deploy/oci-retry-keysync"],
+            ["git", "diff", "--name-only", "d500dd1", "--", "deploy/*.service",
+             "deploy/oci-retry-heartbeat.timer", "deploy/cloud-init.yaml", "deploy/install.sh", "deploy/oci-retry-keysync"],
             cwd=ROOT, capture_output=True, text=True)
         if changed.returncode == 0:
             self.assertEqual(changed.stdout.strip(), "")
         timer = (ROOT / "deploy/oci-retry.timer").read_text()
-        self.assertIn("OnCalendar=*-*-* *:00/20:00", timer)
+        self.assertIn("OnCalendar=*-*-* *:00/30:00", timer)
         statements = "\n".join(deploy.policy_statements("ocid1.ormstack.oc1..x"))
         self.assertNotRegex(statements, r"manage all-resources|INSTANCE_DELETE|to manage policies")
         self.assertEqual(len(deploy.policy_statements("x")), 11)

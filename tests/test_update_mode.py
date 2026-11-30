@@ -228,11 +228,11 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(installs(fake), [])
 
     def test_installation_is_not_started_just_before_a_timer_tick(self):
-        near = datetime(2026, 11, 26, 12, 18, 30, tzinfo=timezone.utc)   # 90 s before :20
+        near = datetime(2026, 11, 26, 12, 28, 30, tzinfo=timezone.utc)   # 90 s before :30
         run = update_run(clock=near)
         self.assertEqual((run.code, run.error), (0, None), run.report[-1500:])
         self.assertIn(90 + deploy.BOUNDARY_SETTLE_S, run.waits)
-        self.assertIn("타이머 경계(:00/:20/:40 UTC) 직전에는 시작하지 않음(보조 장치)", run.report)
+        self.assertIn("타이머 경계(:00/:30 UTC) 직전에는 시작하지 않음(보조 장치)", run.report)
         calm = update_run()
         self.assertNotIn("보조 장치", calm.report)
 
