@@ -172,10 +172,10 @@ def month_headroom(month, cpu, gb, storage_gb, now):
     return oci_headroom(record, False, storage_gb, moment)
 TOKEN_RE = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,64}")
 CHAT_RE = re.compile(r"-?\d{5,16}")
-# The retry timer fires every RETRY_INTERVAL_MIN minutes from :00 UTC (plus up to 60 s): :00 and
-# :30. Activation never enables it closer than this to a boundary, so the first run starts well
-# after this run has finished.
-RETRY_INTERVAL_MIN = 30
+# The retry timer fires every RETRY_INTERVAL_MIN minutes from :00 UTC (plus up to 60 s): :00,
+# :20 and :40. Activation never enables it closer than this to a boundary, so the first run
+# starts well after this run has finished.
+RETRY_INTERVAL_MIN = 20
 BOUNDARY_GUARD_S = 180
 BOUNDARY_SETTLE_S = 75
 
@@ -1139,7 +1139,7 @@ class Deploy:
                                    "server:oci-retryctl enable --github-disabled (PENDING)",
                                    "server:oci-retryctl confirm-activation (ACTIVE)"]
                 plan["activation"] = {
-                    "gates": list(dx.GATE_NAMES), "timer": "oci-retry.timer :00/:30 UTC",
+                    "gates": list(dx.GATE_NAMES), "timer": "oci-retry.timer :00/:20/:40 UTC",
                     "states": list(VALID_STATES), "pending_minutes": 10,
                     "pending_calls_oci": False, "confirm_is_sent_once": True,
                     "boundary_guard_s": BOUNDARY_GUARD_S, "boundary_settle_s": BOUNDARY_SETTLE_S,
@@ -2511,7 +2511,7 @@ class Deployment:
         self.stage("12 미확정 활성화(PENDING_ACTIVATION)")
         wait = boundary_wait(self.clock())
         if wait:
-            self.log("대기", f"{wait}초 · 타이머 경계(:00/:30 UTC) 직전·직후에는 켜지 않음")
+            self.log("대기", f"{wait}초 · 타이머 경계(:00/:20/:40 UTC) 직전·직후에는 켜지 않음")
             self.sleep(wait)
         self.enable_sent = True
         code, output = remote.run("sudo -n oci-retryctl enable --github-disabled", timeout=120)
@@ -2543,7 +2543,7 @@ class Deployment:
             raise Stop("활성화를 확정하지 못해 되돌렸습니다")
         _, status = remote.run("sudo -n oci-retryctl status", timeout=120)
         self.show("oci-retryctl status(활성화 후)", status or b"")
-        self.log("자동 재시도", "ACTIVE 확정 · 첫 실행은 다음 :00/:30(UTC) 경계에서 타이머가 시작 · "
+        self.log("자동 재시도", "ACTIVE 확정 · 첫 실행은 다음 :00/:20/:40(UTC) 경계에서 타이머가 시작 · "
                              "이 실행이 시작한 Plan·Apply 없음")
 
     # -------------------------------------------------------------- remote stop
@@ -2667,7 +2667,7 @@ class Deployment:
                                "요청은 30분 뒤 해제, Apply 요청은 해제하지 않음)")
         wait = boundary_wait(self.clock())
         if wait:
-            self.log("대기", f"{wait}초 · 타이머 경계(:00/:30 UTC) 직전에는 시작하지 않음(보조 장치)")
+            self.log("대기", f"{wait}초 · 타이머 경계(:00/:20/:40 UTC) 직전에는 시작하지 않음(보조 장치)")
             self.sleep(wait)
         _, service = remote.run("systemctl is-active oci-retry.service", timeout=30)
         service = (service or b"").decode("utf-8", errors="replace").strip()
@@ -2766,7 +2766,7 @@ class Deployment:
                        "아무것도 바꾸지 않음")
         wait = boundary_wait(self.clock())
         if wait:
-            self.log("대기", f"{wait}초 · 타이머 경계(:00/:30 UTC) 직전에는 해제하지 않음")
+            self.log("대기", f"{wait}초 · 타이머 경계(:00/:20/:40 UTC) 직전에는 해제하지 않음")
             self.sleep(wait)
         _, service = remote.run("systemctl is-active oci-retry.service", timeout=30)
         service = (service or b"").decode("utf-8", errors="replace").strip()

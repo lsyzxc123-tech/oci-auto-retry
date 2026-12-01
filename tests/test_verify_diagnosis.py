@@ -295,7 +295,7 @@ class RetryPolicyTests(unittest.TestCase):
 
         self.assertEqual((micro_retry.BACKOFF_DELAYS, micro_retry.COOLDOWN_MINUTES,
                           micro_retry.WAIT_SECONDS, micro_retry.WORK_SECONDS),
-                         ((5, 20), (30, 60, 120, 180), 11 * 60, 13 * 60))
+                         ((5, 20), (20, 40, 80, 120), 11 * 60, 13 * 60))
 
 
 class IndependentStepsTests(unittest.TestCase):

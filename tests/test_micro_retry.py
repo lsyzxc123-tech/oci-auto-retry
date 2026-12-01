@@ -296,6 +296,7 @@ class RecoveryTests(MicroCase):
         """SIGKILL during Apply submission (or a reboot) leaves a request that is never resent."""
         self.api.records["PLAN-1"] = NS(id="PLAN-1", operation="PLAN", lifecycle_state="SUCCEEDED",
                                         display_name="PLAN-1", stack_id="stack")
+        self.approve("2026-11", retry.utcnow().strftime("%Y-%m"))  # the child runs on the real clock
         state = {"version": 1, "pending": {"name": "PLAN-1", "operation": "PLAN", "id": "PLAN-1",
                                            "time": retry.utcnow().isoformat()}}
         (self.state_dir / "state.json").write_text(json.dumps(state))
@@ -419,16 +420,16 @@ class ErrorTests(MicroCase):
         self.assertEqual(self.go(), 0)
         limit = self.state()["rate_limit"]
         self.assertEqual(limit["strikes"], 1)
-        self.assertEqual(self.go(after=10), 0)  # inside the 30 minute cooldown
+        self.assertEqual(self.go(after=10), 0)  # inside the 20 minute cooldown
         self.assertEqual(self.made, 0)
         self.assertIn("COOLDOWN", self.last_line())
-        self.go(after=21)
-        self.go(after=61)
+        self.go(after=11)
+        self.go(after=41)
         self.assertEqual(self.state()["rate_limit"]["strikes"], 3)
         self.assertEqual(len([t for t in self.sent if "RATE_LIMITED" in t]), 1)
         self.assertNotIn("halt", self.state())
         self.api.errors.pop("inspect")
-        self.go(after=121)
+        self.go(after=81)
         self.assertNotIn("rate_limit", self.state())
         self.assertEqual(self.api.submitted, ["PLAN", "APPLY"])
 
@@ -540,19 +541,19 @@ class ThrottledPlanTests(MicroCase):
     def test_consecutive_throttles_space_out_and_alert_once(self):
         self.api.refuse = [throttle() for _ in range(4)]
         self.go()                                   # 1st: next run retries
-        self.go(after=30)                           # 2nd: skip one run
+        self.go(after=20)                           # 2nd: skip one run
         self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
-        self.assertEqual(self.go(after=30), 0)
+        self.assertEqual(self.go(after=20), 0)
         self.assertEqual(self.made, 0)
         self.assertIn("COOLDOWN", self.last_line())
-        self.go(after=30)                           # 3rd: alert, skip two runs
+        self.go(after=20)                           # 3rd: alert, skip two runs
         state = self.state()
         self.assertEqual(state["submit_throttle"]["strikes"], 3)
         self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
         for _ in range(2):
-            self.go(after=30)
+            self.go(after=20)
             self.assertEqual(self.made, 0)
-        self.go(after=30)                           # 4th
+        self.go(after=20)                           # 4th
         self.assertEqual(self.state()["submit_throttle"]["strikes"], 4)
         self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
         names = {name for _, name in self.api.sent_names}
@@ -707,11 +708,11 @@ class ThrottledApplyTests(MicroCase):
     def test_consecutive_apply_throttles_space_out_and_alert_once(self):
         self.api.refuse_by = {"APPLY": [throttle() for _ in range(3)]}
         self.go()
-        self.go(after=30)
+        self.go(after=20)
         self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
-        self.go(after=30)
+        self.go(after=20)
         self.assertEqual(self.made, 0)                             # one run skipped
-        self.go(after=30)
+        self.go(after=20)
         self.assertEqual(self.state()["submit_throttle"]["strikes"], 3)
         self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
         self.assertEqual(len(set(self.applies())), 1)
@@ -1078,18 +1079,18 @@ class ThrottleCountTests(MicroCase):
         self.go()                                   # Plan accepted, Apply refused
         self.assertEqual(self.state()["submit_throttle"], {"strikes": 1})
         self.api.refuse_by = {"PLAN": [throttle()]}
-        self.go(after=30)                           # Apply resent and accepted, new Plan refused
+        self.go(after=20)                           # Apply resent and accepted, new Plan refused
         self.assertEqual(self.state()["submit_throttle"], {"strikes": 1})
         self.assertEqual(self.sent, [])
 
     def test_same_request_refused_again_and_again_still_spaces_out_and_alerts(self):
         self.api.refuse = [throttle() for _ in range(3)]
         self.go()
-        self.go(after=30)
+        self.go(after=20)
         self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
-        self.go(after=30)
+        self.go(after=20)
         self.assertEqual(self.made, 0)
-        self.go(after=30)
+        self.go(after=20)
         self.assertEqual(self.state()["submit_throttle"]["strikes"], 3)
         self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
 
@@ -1111,10 +1112,10 @@ class ThrottleCountTests(MicroCase):
                     raise error
                 return FakeOCI.submit(api, operation, name, plan_id)
             with patch.object(RecordingOCI, "submit", submit):
-                self.go(after=30)
+                self.go(after=20)
                 while self.made == 0:               # a run skipped by a wait
                     skipped += 1
-                    self.go(after=30)
+                    self.go(after=20)
             self.assertLessEqual(self.state().get("submit_throttle", {}).get("strikes", 0), 1)
         self.assertEqual(skipped, 0)
         self.assertEqual([text for text in self.sent if "SUBMIT_THROTTLED" in text], [])
@@ -1207,11 +1208,11 @@ class StallTestCommandTests(MicroCase):
 
     def test_a_throttled_apply_request_keeps_the_three_hour_limit(self):
         """A 429-refused Apply request is sent again by later runs, so it is not a standstill
-        after one hour; with 30-minute runs and waits it would pass that mark on its own."""
-        self.api.refuse_by = {"APPLY": [throttle() for _ in range(3)]}
+        after one hour; with 429 waits it would pass that mark on its own."""
+        self.api.refuse_by = {"APPLY": [throttle() for _ in range(4)]}
         self.go()
-        for _ in range(3):
-            self.go(after=30)                       # 1h30m, still the same refused request
+        for _ in range(4):
+            self.go(after=20)                       # 1h20m, still the same refused request
         self.assertTrue(self.state()["pending"]["throttled"])
         self.assertEqual([t for t in self.sent if "STALLED" in t], [])
 
@@ -1389,9 +1390,9 @@ class RunLogAndSummaryTests(MicroCase):
     def test_summary_keeps_the_longest_run_of_consecutive_429s(self):
         self.api.refuse = [throttle(), throttle()]
         self.go()                 # 429
-        self.go(after=30)         # 429 again, then one run is skipped
-        self.go(after=30)         # cooldown: not counted, does not break the streak
-        self.go(after=30)         # sent, capacity
+        self.go(after=20)         # 429 again, then one run is skipped
+        self.go(after=20)         # cooldown: not counted, does not break the streak
+        self.go(after=20)         # sent, capacity
         day = (NOW + timedelta(hours=9)).strftime("%Y-%m-%d")
         row = self.state()["daily"][day]
         self.assertEqual((row["rate"], row["rate_streak"]), (2, 2))

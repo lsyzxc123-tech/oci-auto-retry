@@ -56,7 +56,7 @@ class SystemdTests(unittest.TestCase):
 
     def test_retry_timer_every_20_minutes_and_not_catch_up(self):
         timer = unit("oci-retry.timer")["Timer"]
-        self.assertEqual(timer["OnCalendar"], "*-*-* *:00/30:00")
+        self.assertEqual(timer["OnCalendar"], "*-*-* *:00/20:00")
         self.assertEqual(timer["Persistent"], "false")
         self.assertEqual(timer["Unit"], "oci-retry.service")
 

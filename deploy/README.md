@@ -1,6 +1,6 @@
 # AMD Micro 서버 운영 방식
 
-OCI Always Free AMD Micro 서버(`VM.Standard.E2.1.Micro`)에서 30분마다 오사카 ARM 서버(`VM.Standard.A1.Flex` 2 OCPU / 12 GB / 100 GB) 확보를 재시도합니다. GitHub Actions 사용 시간은 쓰지 않습니다. OCI 안전 검증 코드(`scripts/oci_retry.py`의 Plan JSON 검증, 무료 한도 검사, 요청 사전 기록, 재계획 규칙)는 GitHub Actions 방식과 **같은 코드**를 사용합니다.
+OCI Always Free AMD Micro 서버(`VM.Standard.E2.1.Micro`)에서 20분마다 오사카 ARM 서버(`VM.Standard.A1.Flex` 2 OCPU / 12 GB / 100 GB) 확보를 재시도합니다. GitHub Actions 사용 시간은 쓰지 않습니다. OCI 안전 검증 코드(`scripts/oci_retry.py`의 Plan JSON 검증, 무료 한도 검사, 요청 사전 기록, 재계획 규칙)는 GitHub Actions 방식과 **같은 코드**를 사용합니다.
 
 > 이 문서의 절차는 실제 Micro 서버에서 아직 실행해 보지 않았습니다. 저장소의 Mock 테스트와 `systemd-analyze verify`, shellcheck만 통과한 상태입니다. 서버를 확보한 뒤 [읽기 전용 검증](#5-읽기-전용-검증)부터 진행하세요.
 
@@ -20,7 +20,7 @@ systemd 단위:
 
 | 단위 | 역할 | 설치 시 |
 | --- | --- | --- |
-| `oci-retry.timer` → `oci-retry.service` | 30분마다(UTC :00/:30, 최대 60초 분산) 1회 실행, 최대 15분 | **꺼진 상태** |
+| `oci-retry.timer` → `oci-retry.service` | 20분마다(UTC :00/:20/:40, 최대 60초 분산) 1회 실행, 최대 15분 | **꺼진 상태** |
 | `oci-retry-heartbeat.timer` → `.service` | 매일 09:05 KST 생존 알림. OCI를 호출하지 않음. HALT·비활성 중에도 동작 | 켜짐 |
 | `oci-retry-check.service` | 읽기 전용 점검(수동). 상태 디렉터리를 쓸 수 없게 격리 | 수동 실행 |
 
@@ -47,8 +47,8 @@ systemd 단위:
 | 치명적 오류(`AUTH_ERROR`, `PERMISSION_ERROR`, `QUOTA_ERROR`, `PLAN_VALIDATION_FAILED`, `COST_LIMIT_REACHED`, `ALREADY_EXISTS`, `UNKNOWN_ERROR`, `MODE_CONFLICT`) | `halt` 기록, Telegram 알림, 이후 자동 중단 |
 | `CAPACITY_UNAVAILABLE`, `CAPACITY_REPLANNED`, `JOB_IN_PROGRESS`, `INSTANCE_PROVISIONING` | 다음 실행에서 계속 |
 | `AUTH_UNAVAILABLE`(메타데이터·인증서 수신 실패) | 계속. 3회 연속이면 `AUTH_ERROR`로 중단 |
-| `RATE_LIMITED`(재시도 후에도 429) | 대기 시간을 30→60→120→180분으로 늘림. 3회째 Telegram 알림. 429가 아닌 실행이 끝나면 초기화 |
-| `SUBMIT_THROTTLED`(Plan 또는 Apply 요청이 429로 거절) | 대기 기록을 남기고, 이후 실행이 같은 이름(재시도 토큰)으로 다시 보냄. 1회째는 다음 실행, 연속 2·3·4회째는 45·75·165분 쉼(30분 간격 기준 1·2·5회 건너뜀). 3회째 Telegram 한 번. 다른 결과로 끝나면 초기화 |
+| `RATE_LIMITED`(재시도 후에도 429) | 대기 시간을 20→40→80→120분으로 늘림. 3회째 Telegram 알림. 429가 아닌 실행이 끝나면 초기화 |
+| `SUBMIT_THROTTLED`(Plan 또는 Apply 요청이 429로 거절) | 대기 기록을 남기고, 이후 실행이 같은 이름(재시도 토큰)으로 다시 보냄. 1회째는 다음 실행, 연속 2·3·4회째는 30·50·110분 쉼. 3회째 Telegram 한 번. 다른 결과로 끝나면 초기화 |
 | `TRANSIENT_ERROR`(제출 요청이 없는 상태의 일시 오류) | 계속. 3회 연속이면 Telegram 한 번 |
 | `STATE_UNWRITABLE` | 중단 기록 없이 끝남. 이미 제출된 요청은 사전 기록된 이름으로 다음 실행이 찾음 |
 
@@ -265,7 +265,7 @@ sudo oci-retryctl status                          # 상태 요약
   - 먼저 서버 보안을 보완합니다. NFS 마운트가 없으면 `rpcbind.socket`·`rpcbind.service`를 끄고 포트 111 수신 종료를 확인합니다. env 파일이 root 600이고 서비스 계정이 읽지 못하는지 확인합니다.
   - 조건 16개를 모두 충족해야 진행합니다: 승인 해시·대상 Micro, check·security·status PASS, 활성화 상태 DISABLED, GitHub 재시도 꺼짐, 진행 중 Job 0건, A1·같은 이름 인스턴스 없음, 이번 달 승인 유효, HALT·대기 요청 없음, 미활성 기록, 비용·무료 한도, Telegram 수신 확인, 일회용 키 서버 만료, env 파일 root 전용, 포트 111 정리.
   - 미확정으로 켠 뒤 상태를 확인하고, 확정을 **한 번만** 보냅니다. 응답이 유실되면 확정을 다시 보내지 않고 서버 상태를 조회합니다.
-  - 이 실행은 Plan·Apply를 시작하지 않습니다. 타이머는 :00/:30(UTC)에만 실행되고, 경계 3분 전부터는 경계가 지난 뒤에 켭니다.
+  - 이 실행은 Plan·Apply를 시작하지 않습니다. 타이머는 :00/:20/:40(UTC)에만 실행되고, 경계 3분 전부터는 경계가 지난 뒤에 켭니다.
   - 확인하지 못하거나 일회용 키가 여전히 접속되면 `oci-retryctl disable`로 되돌립니다.
 - **원격 중단(deactivate)**: `mode=dry-run` + `plan=deactivate`로 해시를 받고, `mode=deactivate` + `plan_sha256`으로 실행합니다.
   - 필요한 것은 대상 Micro뿐입니다. 비용·점검·Telegram·승인 상태가 중단을 막지 않습니다.
@@ -300,7 +300,7 @@ sudo oci-retryctl status                          # 상태 요약
   - 다시 쓴 Plan의 Apply 요청을 OCI가 접수 단계에서 400·409로 거절하고, Job 목록에도 그 이름이 없으면 같은 `REUSE_FAILED` 처리를 합니다(오류 첫 줄 대신 `접수 거절 HTTP 400 코드`, journal에 `apply_rejected`). 목록에 그 이름이 보이면 기존처럼 대기 요청으로 남깁니다. 401·403·404는 기존처럼 HALT, 429·5xx·시간 초과는 기존 규칙 그대로이고, 새로 만든 Plan의 Apply에는 이 처리가 없습니다.
   - 재사용 실패가 2회 연속이면 재사용을 스스로 끄고 예전 방식(매번 새 Plan)으로 계속 돕니다. `status`와 하루 요약에 표시되며 `sudo oci-retryctl plan-reuse-on --yes`로 다시 켭니다.
   - 기본은 꺼짐이며, 꺼져 있으면 이 기능이 없던 릴리스와 같은 요청만 나갑니다.
-- **연속 429 계산**: 그 실행에서 Job이 하나라도 접수됐으면 연속 횟수를 1로 되돌립니다. 같은 요청이 계속 거절될 때만 쉬는 시간이 45·75·165분으로 늘고 3회째에 알립니다.
+- **연속 429 계산**: 그 실행에서 Job이 하나라도 접수됐으면 연속 횟수를 1로 되돌립니다. 같은 요청이 계속 거절될 때만 쉬는 시간이 30·50·110분으로 늘고 3회째에 알립니다.
 - **재전송 기록**: 429로 거절됐던 요청을 처리할 때 `resend operation=… name=…끝6자 found_in_list=no|yes action=send|adopt|release`를 journal에 남깁니다.
 - **알림과 하루 요약**: 용량 부족(`CAPACITY_UNAVAILABLE`)은 재시도 대상이라 알림을 보내지 않습니다. 서버 확보(`SUCCESS`)와 HALT는 즉시 알립니다. 매일 생존 알림에 최근 이틀(KST)의 요약이 붙습니다: 실행 수, Plan·Apply 제출 수, 용량 부족·429 횟수(연속 최대 횟수 포함), 429 뒤 건너뛴 실행 수, Plan 재사용 횟수와 실패 횟수, 마지막 결과, 시간대별 Apply 제출 수. `sudo oci-retryctl stall-test`는 멈춤 알림 문구를 시험으로 1회 보내며 상태는 바꾸지 않습니다.
 - **Stack 수 경고**: `oci-retryctl check`는 대상 구획과 루트 구획의 Stack을 세어 2개 이상이면 경고합니다(실패로 치지 않음). Job 권한 문장이 Stack을 한정하지 않기 때문입니다.

@@ -1,10 +1,10 @@
 [Unit]
-Description=OCI ARM capacity retry every 30 minutes
+Description=OCI ARM capacity retry every 20 minutes
 Documentation=file:/opt/oci-retry/current/deploy/README.md
 
 [Timer]
-# :00 and :30 every hour (UTC). A run still in progress is never started twice.
-OnCalendar=*-*-* *:00/30:00
+# :00, :20 and :40 every hour (UTC). A run still in progress is never started twice.
+OnCalendar=*-*-* *:00/20:00
 RandomizedDelaySec=60
 AccuracySec=30s
 Persistent=false
