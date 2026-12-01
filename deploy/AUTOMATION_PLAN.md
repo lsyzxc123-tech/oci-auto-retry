@@ -840,3 +840,9 @@ GitHub Actions에서 단계별로 실행합니다. 각 단계는 요청 파일�
 | (조건부) IAM | API 키 사용자가 관리자가 아니면 | 콘솔에서 Dynamic Group·Policy 생성(문장 제공) |
 
 새 인증 정보 등록은 필요하지 않습니다. 기존 Secrets를 다시 등록해야 하면 GitHub **Settings → Secrets and variables → Actions → Secrets**에서 직접 입력합니다. 채팅에는 붙여 넣지 않습니다.
+
+## 2026-12-01 — 20-minute rollback bundle (release 9883306cd06d)
+
+- Result of the 30-minute pace (11-30 20:00 to 12-01 09:05 KST): 27 runs, 429 on 19 (70%), capacity-fail Applies about 0.6 per hour. Baseline at 20 minutes: 66% and 0.8 per hour. The user chose to go back to 20 minutes (12-01 12:05 KST).
+- Commit 8448042: timer, cooldowns (20/40/80/120, submit 0/30/50/110), missing-run warning and boundary guard back to 20 minutes. Kept: Plan reuse off by default, 429-refused Apply excluded from the one-hour stall alert. Tests: 761 pass, 3 skip.
+- Dry-run hashes (read-only): deactivate `8ce4f9d6add9dae0795d1c957db4aa455e515a452865b2e976eaf42f4641dab2` (run 46566206458), update `ea2cfc960239fc99469a9604a866b541a7a0680a68aaa287ed6e2fd259f7b84c` (run 46566330949). Activate hash comes after the update. If a 429 Apply pending is left after deactivate, release-pending needs its own approval before activate.
