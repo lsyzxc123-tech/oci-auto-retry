@@ -1,3 +1,3 @@
-mode=dry-run
-plan=update
-approved=2026-12-01 KST read-only dry-run of the update plan (hash only) for the 20-minute rollback bundle
+mode=deactivate
+plan_sha256=8ce4f9d6add9dae0795d1c957db4aa455e515a452865b2e976eaf42f4641dab2
+approved=2026-12-02 KST deactivation before the 20-minute rollback update (release 9883306cd06d), one run
