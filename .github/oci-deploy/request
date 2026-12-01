@@ -1,3 +1,3 @@
-mode=update
-plan_sha256=ea2cfc960239fc99469a9604a866b541a7a0680a68aaa287ed6e2fd259f7b84c
-approved=2026-12-02 KST program update while disabled (20-minute interval rollback, reuse off by default, release 9883306cd06d), one run
+mode=dry-run
+plan=activate
+approved=2026-12-02 KST read-only dry-run of the activate plan (hash only) after the 20-minute rollback update
