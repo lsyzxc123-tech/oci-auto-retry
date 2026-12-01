@@ -1,3 +1,3 @@
-mode=deactivate
-plan_sha256=8ce4f9d6add9dae0795d1c957db4aa455e515a452865b2e976eaf42f4641dab2
-approved=2026-12-02 KST deactivation before the 20-minute rollback update (release 9883306cd06d), one run
+mode=update
+plan_sha256=ea2cfc960239fc99469a9604a866b541a7a0680a68aaa287ed6e2fd259f7b84c
+approved=2026-12-02 KST program update while disabled (20-minute interval rollback, reuse off by default, release 9883306cd06d), one run
