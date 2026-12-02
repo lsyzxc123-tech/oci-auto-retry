@@ -850,3 +850,5 @@ GitHub Actions에서 단계별로 실행합니다. 각 단계는 요청 파일�
 - 2026-12-02 07:58 KST update (ea2cfc96, run 46763821369): release 9883306cd06d installed, DISABLED, timer disabled, no pending, cost 0.00 SGD.
 - 2026-12-02 activate dry-run (run 46765341286) stopped before giving a hash: the OSP subscription lookup got HTTP 429 (UNKNOWN_ERROR). Read-only, nothing changed. Not rerun; waiting for the user.
 - 2026-12-02 08:05 KST activate dry-run retry (run 46766340225, user-approved) stopped again at the OSP subscription lookup: UNKNOWN_ERROR (RequestException). Organization subscription read fine (FREE_TRIAL tier FREE_AND_TRIAL, ACTIVE). Not rerun.
+- 2026-12-02 09:12 KST activate dry-run third try passed (run 46776699411): hash 4ce19f3d915c3084546d4a03a7db0c476ac87516a7ec1f08b11ff4674353c264, timer :00/:20/:40 UTC.
+- 2026-12-02 09:21 KST activate (run 46776907430, user said 08:20 KST to run without waiting for hash approval, this release only): ACTIVE, timer enabled, cost 0.00 SGD. Compare the 12-03 09:05 summary (first full 20-minute day after rollback).
