@@ -1,3 +1,3 @@
 mode=dry-run
 plan=activate
-approved=2026-12-02 KST read-only dry-run of the activate plan (hash only), second try after an OCI 429, user-approved one run
+approved=2026-12-02 KST read-only dry-run of the activate plan (hash only), third try after OCI lookup errors, one run
