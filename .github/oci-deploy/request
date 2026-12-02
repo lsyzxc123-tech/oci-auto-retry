@@ -1,3 +1,3 @@
-mode=dry-run
-plan=activate
-approved=2026-12-02 KST read-only dry-run of the activate plan (hash only), third try after OCI lookup errors, one run
+mode=activate
+plan_sha256=4ce19f3d915c3084546d4a03a7db0c476ac87516a7ec1f08b11ff4674353c264
+approved=2026-12-02 KST activation of release 9883306cd06d (20-minute interval); user said 08:20 KST to run it without waiting for hash approval, one run
