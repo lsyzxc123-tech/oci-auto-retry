@@ -177,7 +177,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(fake.state()["pending"], PENDING)
 
     def test_refused_for_anything_but_an_apply_request_without_a_job_id(self):
-        for pending in (None, dict(PENDING, operation="PLAN"), dict(PENDING, id="ocid1.ormjob.x"),
+        for pending in (None, dict(PENDING, id="ocid1.ormjob.x"), dict(PENDING, operation="DESTROY"),
                         dict(PENDING, external=True), dict(PENDING, name="oci-retry-1234"),
                         dict(PENDING, name=NAME + " --force")):
             with self.subTest(pending=pending):
@@ -196,6 +196,29 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(r.code, 1)
                 self.assertEqual(released(fake), [])
                 self.assertEqual(fake.state()["pending"], PENDING)
+
+    def test_plan_request_with_a_finished_job_is_released(self):
+        """2026-12-03: deactivate stopped a run after its Plan job succeeded; the Plan record
+        held activation back. A Plan creates nothing."""
+        pending = {"name": NAME, "operation": "PLAN", "id": "ocid1.ormjob.oc1.ap-osaka-1.planxyz",
+                   "time": PENDING["time"]}
+        fake = StuckMicro(pending=pending)
+        r = release_run(fake, jobs=(job(NAME, "SUCCEEDED", "PLAN"),))
+        self.assertEqual((r.code, r.error), (0, None), r.report)
+        self.assertNotIn("pending", fake.state())
+        self.assertEqual(fake.state()["pending_released"][-1]["operation"], "PLAN")
+        self.assertIn("완료 · PLAN 대기 요청 1건 해제", r.report)
+
+    def test_plan_request_whose_job_still_runs_is_not_released(self):
+        pending = {"name": NAME, "operation": "PLAN", "id": "ocid1.ormjob.oc1.ap-osaka-1.planxyz",
+                   "time": PENDING["time"]}
+        for jobs, arm in (((job(NAME, "IN_PROGRESS", "PLAN"),), 0),
+                          ((job(NAME, "SUCCEEDED", "PLAN"),), 1)):
+            with self.subTest(arm=arm):
+                fake = StuckMicro(pending=pending)
+                r = release_run(fake, jobs=jobs, arm=arm)
+                self.assertEqual(r.code, 1)
+                self.assertEqual(fake.state()["pending"], pending)
 
     def test_other_finished_jobs_do_not_block_it(self):
         fake = StuckMicro()
@@ -277,9 +300,17 @@ class CommandTests(unittest.TestCase):
             self.assertIn("DISABLED일 때만", text)
             self.assertEqual(self.state()["pending"], PENDING)
 
-    def test_refuses_a_plan_an_accepted_or_an_external_request(self):
-        for pending in (dict(PENDING, operation="PLAN"), dict(PENDING, id="ocid1.ormjob.x"),
-                        dict(PENDING, external=True)):
+    def test_releases_a_plan_request_with_or_without_a_job_id(self):
+        for extra in ({}, {"id": "ocid1.ormjob.oc1.ap-osaka-1.planxyz"}):
+            self.write(dict(STATE, pending=dict(PENDING, operation="PLAN", **extra)))
+            code, text = self.call("--yes", "--name", NAME)
+            self.assertEqual(code, 0, text)
+            self.assertNotIn("pending", self.state())
+            self.assertIn("대기 요청 PLAN 해제", text)
+
+    def test_refuses_an_accepted_apply_or_an_external_request(self):
+        for pending in (dict(PENDING, id="ocid1.ormjob.x"), dict(PENDING, external=True),
+                        dict(PENDING, operation="PLAN", external=True)):
             self.write(dict(STATE, pending=pending))
             self.assertEqual(self.call("--yes", "--name", NAME)[0], 1)
             self.assertEqual(self.state()["pending"], pending)

@@ -980,7 +980,8 @@ class Deploy:
                 "console": dict(VERIFY_CONSOLE),
                 "steps": ["host_keys", "ssh", "keysync_check(read-only)", "state_before",
                           "activation_state_is_DISABLED", "retry_idle",
-                          "pending_is_APPLY_without_job_id", "oci:no_job_of_that_name",
+                          "pending_is_APPLY_without_job_id_or_PLAN",
+                          "oci:no_job_of_that_name(PLAN: none running)",
                           "oci:no_stack_job_in_progress", "oci:no_a1_instance",
                           "release_pending", "only_the_pending_record_changed", "revoke_key"],
                 "writes": ["update_instance:oci-retry-ssh-keys", "console capture+delete",
@@ -1255,7 +1256,7 @@ class Deploy:
                            "승인·대상·활성화 기록과 대기 요청 보존 · 실행·제출 없음")
         elif requests["mode"] == RELEASE_PENDING:
             self.row("모드", f"release-pending · 기존 Micro {mask(requests['instance']['id'])} · 1회용 · "
-                           "DISABLED일 때만 · Job ID 없는 APPLY 대기 요청만 · OCI에 그 이름의 Job 0건·"
+                           "DISABLED일 때만 · Job ID 없는 APPLY 또는 PLAN 대기 요청만 · OCI에 그 이름의 Job 0건(PLAN은 끝난 Plan Job 허용)·"
                            "진행 중 0건·A1 0개일 때만 · 대기 요청 외에는 아무것도 바꾸지 않음 · 실행·제출 없음")
         elif requests["mode"] == "diagnose":
             self.row("모드", f"diagnose · 기존 Micro {mask(requests['instance']['id'])} · 예약 실행의 "
@@ -2822,21 +2823,26 @@ class Deployment:
             raise Stop("해제 전 상태를 모두 읽지 못했습니다 · 아무것도 바꾸지 않음 · "
                        + ", ".join(unknown or ["상태 파일"]))
         if (before["state"] != "DISABLED" or before["timer"] == "active"
-                or before["enabled"] == "enabled" or before["service"] != "inactive"):
+                or before["enabled"] == "enabled" or before["service"] not in STOPPED_SERVICE):
             raise Stop("서버가 DISABLED이고 타이머와 재시도 서비스가 멈춰 있을 때만 해제합니다 · "
                        "아무것도 바꾸지 않음")
         pending = state.get("pending")
         name = pending.get("name") if isinstance(pending, dict) else None
-        if (not isinstance(pending, dict) or pending.get("operation") != "APPLY"
-                or pending.get("id") or pending.get("external")
+        operation = pending.get("operation") if isinstance(pending, dict) else None
+        if (operation not in ("APPLY", "PLAN") or (operation == "APPLY" and pending.get("id"))
+                or pending.get("external")
                 or not re.fullmatch(re.escape(core.MICRO_PREFIX) + r"[0-9a-f-]{36}", str(name))):
-            raise Stop("Job ID가 없는 APPLY 대기 요청이 아닙니다 · 아무것도 바꾸지 않음")
-        self.log("대기 요청", f"APPLY · 생성 {str(pending.get('time', ''))[:19]} UTC · Plan "
-                          f"{core.tail(pending.get('plan_id'))} · 오류 {pending.get('error') or '기록 없음'}")
+            raise Stop("Job ID가 없는 APPLY 또는 PLAN 대기 요청이 아닙니다 · 아무것도 바꾸지 않음")
+        self.log("대기 요청", f"{operation} · 생성 {str(pending.get('time', ''))[:19]} UTC · Plan "
+                          f"{core.tail(pending.get('plan_id') or pending.get('id'))} · 오류 "
+                          f"{pending.get('error') or '기록 없음'}")
         self.stage("7 OCI 직접 확인(읽기 전용)")
         jobs = list(pages(self.d.rm.list_jobs, stack_id=self.d.stack_id,
                           sort_by="TIMECREATED", sort_order="DESC"))
         named = [j for j in jobs if j.display_name == name]
+        if operation == "PLAN":
+            # A finished Plan job of that name is what a Plan request leaves; it creates nothing.
+            named = [j for j in named if j.operation != "PLAN" or j.lifecycle_state in core.ACTIVE]
         active = [j for j in jobs if j.lifecycle_state in core.ACTIVE]
         arm = [i for i in pages(self.d.compute.list_instances, self.d.tenancy)
                if i.lifecycle_state != "TERMINATED" and i.shape == core.SHAPE]
@@ -2872,7 +2878,7 @@ class Deployment:
                          f"{'변경 없음' if not changed else '변경됨 또는 확인 불가'}")
         if code != 0 or changed:
             raise Stop("대기 요청 해제를 확인하지 못했습니다 · " + (", ".join(changed) or f"exit {code}"))
-        self.log("대기 요청 해제", "완료 · APPLY 대기 요청 1건 해제 · 해제 기록 남김 · 서버는 DISABLED 그대로 · "
+        self.log("대기 요청 해제", f"완료 · {operation} 대기 요청 1건 해제 · 해제 기록 남김 · 서버는 DISABLED 그대로 · "
                               "이 실행이 시작한 재시도·Plan·Apply 없음")
 
     # -------------------------------------------------------------- read-only diagnosis

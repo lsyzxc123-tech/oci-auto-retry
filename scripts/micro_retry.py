@@ -1616,11 +1616,14 @@ def command_release_pending(env, paths, args):
             if not isinstance(pending, dict):
                 print("거부 · 대기 요청 없음")
                 return 1
-            if (pending.get("operation") != "APPLY" or pending.get("id")
+            # A Plan request creates nothing, so it may go with or without a job id (the
+            # deployment tool has checked that its job is not running).
+            plan = pending.get("operation") == "PLAN"
+            if ((not plan and (pending.get("operation") != "APPLY" or pending.get("id")))
                     or pending.get("external") or pending.get("name") != name):
-                print("거부 · Job ID가 없는 APPLY 대기 요청이 아니거나 이름이 다릅니다")
+                print("거부 · Job ID가 없는 APPLY 또는 PLAN 대기 요청이 아니거나 이름이 다릅니다")
                 return 1
-            released = {"operation": "APPLY", "time": pending.get("time"),
+            released = {"operation": pending["operation"], "time": pending.get("time"),
                         "plan": core.tail(pending.get("plan_id")),
                         "error": pending.get("error"), "released_at": now.isoformat()}
             history = store.data.get("pending_released")
@@ -1634,7 +1637,8 @@ def command_release_pending(env, paths, args):
     except StateError as error:
         print(error.code)
         return 1
-    print(f"대기 요청 APPLY 해제 · 생성 {str(released['time'])[:19]} UTC · Plan {released['plan']}"
+    print(f"대기 요청 {released['operation']} 해제 · 생성 {str(released['time'])[:19]} UTC · "
+          f"Plan {released['plan'] or core.tail(pending.get('id'))}"
           + (f" · 오류 {released['error']}" if released["error"] else ""))
     return 0
 
