@@ -122,8 +122,13 @@ class MicroCase(unittest.TestCase):
         self.output = io.StringIO()
         self.clock = NOW
         sleep = patch.object(retry.time, "sleep")
-        sleep.start()
+        self.slept = sleep.start()
         self.addCleanup(sleep.stop)
+        # The quick in-run resend after an Apply 429 has its own tests (QuickResendTests); the
+        # others keep testing the path a run takes when no quick resend is possible.
+        quick = patch.object(micro, "QUICK_RESENDS", 0)
+        quick.start()
+        self.addCleanup(quick.stop)
 
     def write(self, name, data):
         (self.config / name).write_text(json.dumps(data))
@@ -538,27 +543,33 @@ class ThrottledPlanTests(MicroCase):
         plans = [name for op, name in self.api.sent_names[1:] if op == "PLAN"]
         self.assertEqual(len(plans), 1)
 
-    def test_consecutive_throttles_space_out_and_alert_once(self):
-        self.api.refuse = [throttle() for _ in range(4)]
-        self.go()                                   # 1st: next run retries
-        self.go(after=20)                           # 2nd: skip one run
-        self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
-        self.assertEqual(self.go(after=20), 0)
-        self.assertEqual(self.made, 0)
-        self.assertIn("COOLDOWN", self.last_line())
-        self.go(after=20)                           # 3rd: alert, skip two runs
+    def test_consecutive_throttles_skip_no_run_until_the_brake_and_alert_twice(self):
+        self.api.refuse = [throttle() for _ in range(7)]
+        self.go()                                   # 1st
+        for strikes in range(2, 6):                 # 2nd to 5th: every scheduled run sends
+            self.assertEqual(self.go(after=20), 0)
+            self.assertEqual(self.made, 1)
+            self.assertEqual(self.state()["submit_throttle"], {"strikes": strikes})
+        alerts = [text for text in self.sent if "SUBMIT_THROTTLED" in text]
+        self.assertEqual(len(alerts), 1)            # at the 3rd, no wait
+        self.assertIn("3회 연속 · 다음 예약 실행에서 다시 보냅니다", alerts[0])
+        self.go(after=20)                           # 6th: the brake, 50 minutes
         state = self.state()
-        self.assertEqual(state["submit_throttle"]["strikes"], 3)
-        self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
-        for _ in range(2):
+        self.assertEqual(state["submit_throttle"]["strikes"], 6)
+        self.assertIn("until", state["submit_throttle"])
+        alerts = [text for text in self.sent if "SUBMIT_THROTTLED" in text]
+        self.assertEqual(len(alerts), 2)
+        self.assertIn("6회 연속 · 재시도 간격을 늘렸습니다", alerts[1])
+        for _ in range(2):                          # two runs skipped
             self.go(after=20)
             self.assertEqual(self.made, 0)
-        self.go(after=20)                           # 4th
-        self.assertEqual(self.state()["submit_throttle"]["strikes"], 4)
-        self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
+            self.assertIn("COOLDOWN", self.last_line())
+        self.go(after=20)                           # 7th, still capped at the brake
+        self.assertEqual(self.made, 1)
+        self.assertEqual(self.state()["submit_throttle"]["strikes"], 7)
         names = {name for _, name in self.api.sent_names}
         self.assertEqual(len(names), 1)             # always the same request
-        self.assertEqual(len(self.api.sent_names), 4)
+        self.assertEqual(len(self.api.sent_names), 7)
         self.assertNotIn("halt", self.state())
 
     def test_job_that_did_appear_is_adopted_and_not_sent_again(self):
@@ -705,15 +716,13 @@ class ThrottledApplyTests(MicroCase):
         self.go(after=20)
         self.assertEqual(self.applies().count(name), 1)
 
-    def test_consecutive_apply_throttles_space_out_and_alert_once(self):
+    def test_consecutive_apply_throttles_skip_no_run_and_alert_once(self):
         self.api.refuse_by = {"APPLY": [throttle() for _ in range(3)]}
         self.go()
-        self.go(after=20)
-        self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
-        self.go(after=20)
-        self.assertEqual(self.made, 0)                             # one run skipped
-        self.go(after=20)
-        self.assertEqual(self.state()["submit_throttle"]["strikes"], 3)
+        for strikes in (2, 3):
+            self.go(after=20)
+            self.assertEqual(self.made, 1)          # no run skipped
+            self.assertEqual(self.state()["submit_throttle"]["strikes"], strikes)
         self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
         self.assertEqual(len(set(self.applies())), 1)
         self.assertEqual(len(self.plans()), 1)
@@ -745,6 +754,108 @@ class ThrottledApplyTests(MicroCase):
             self.go(after=20)
         self.assertEqual(len(self.applies()), 1)
         self.assertEqual(self.state()["pending"]["operation"], "APPLY")
+
+
+class QuickResendTests(MicroCase):
+    """An Apply request refused with 429 is sent once more in the same run, 60-120 seconds
+    later, as the same request (same name = same retry token), after every check again."""
+
+    def setUp(self):
+        super().setUp()
+        quick = patch.object(micro, "QUICK_RESENDS", 1)
+        quick.start()
+        self.addCleanup(quick.stop)
+        self.api = RecordingOCI()
+        self.api.refuse_by = {"APPLY": [throttle()]}
+
+    def applies(self):
+        return [name for op, name in self.api.sent_names if op == "APPLY"]
+
+    def pauses(self):
+        return [call.args[0] for call in self.slept.call_args_list if call.args[0] >= 60]
+
+    def day(self):
+        return self.state()["daily"][(NOW + timedelta(hours=9)).strftime("%Y-%m-%d")]
+
+    def test_refused_apply_is_sent_once_more_in_the_same_run_after_a_pause(self):
+        self.assertEqual(self.go(), 0)
+        plan = self.api.sent_names[0][1]
+        first, second = self.applies()
+        self.assertEqual(first, second)                          # same name = same token
+        self.assertEqual(self.api.applied_plans, [plan, plan])
+        self.assertEqual(self.api.validations.count(plan), 2)    # validated again before it
+        pause, = self.pauses()
+        self.assertTrue(60 <= pause <= 120)
+        state = self.state()
+        self.assertEqual(state["last"], "CAPACITY_UNAVAILABLE")
+        self.assertNotIn("pending", state)
+        self.assertNotIn("submit_throttle", state)
+        self.assertEqual((self.day()["quick"], self.day()["rate"], self.day()["applies"]), (1, 1, 2))
+        self.assertIn("quick_resend operation=APPLY", self.output.getvalue())
+        self.assertEqual(self.sent, [])
+
+    def test_only_one_quick_resend_then_the_next_scheduled_run_sends_it(self):
+        self.api.refuse_by = {"APPLY": [throttle(), throttle()]}
+        self.go()
+        self.assertIn("result=SUBMIT_THROTTLED", self.last_line())
+        self.assertEqual(len(self.applies()), 2)
+        pending = self.state()["pending"]
+        self.assertEqual((pending["operation"], pending["throttled"]), ("APPLY", 2))
+        self.assertEqual(self.state()["submit_throttle"], {"strikes": 1})
+        self.go(after=20)                                        # no skipped run
+        self.assertEqual(self.made, 1)
+        self.assertEqual(len(set(self.applies())), 1)
+        self.assertEqual(len(self.applies()), 3)
+        self.assertEqual(self.state()["last"], "CAPACITY_REPLANNED")   # no Plan sent yet this run
+
+    def test_a_refused_plan_is_not_sent_again_inside_the_run(self):
+        self.api.refuse_by = {"PLAN": [throttle()]}
+        self.go()
+        self.assertEqual([op for op, _ in self.api.sent_names], ["PLAN"])
+        self.assertEqual(self.pauses(), [])
+        self.assertIn("result=SUBMIT_THROTTLED", self.last_line())
+
+    def test_no_resend_when_the_pause_does_not_fit_in_the_run(self):
+        with patch.object(micro, "WAIT_SECONDS", 100):
+            self.go()
+        self.assertEqual(len(self.applies()), 1)
+        self.assertEqual(self.pauses(), [])
+        self.assertIn("quick_resend skipped=time", self.output.getvalue())
+        self.assertIn("result=SUBMIT_THROTTLED", self.last_line())
+
+    def test_newer_job_during_the_pause_releases_the_request_instead(self):
+        def pause(seconds):
+            if seconds >= 60:
+                self.api.extra_jobs = [NS(id="later", operation="PLAN", lifecycle_state="SUCCEEDED",
+                                          display_name="manual-plan", stack_id="stack",
+                                          time_created=NOW + timedelta(minutes=1))]
+        self.slept.side_effect = pause
+        self.go()
+        self.assertEqual(len(self.applies()), 1)
+        self.assertNotIn("pending", self.state())
+        self.assertIn("action=release", self.output.getvalue())
+
+    def test_instance_seen_during_the_pause_ends_with_success_and_no_resend(self):
+        def pause(seconds):
+            if seconds >= 60:
+                self.api.instances = [NS(lifecycle_state="RUNNING")]
+        self.slept.side_effect = pause
+        self.go()
+        self.assertEqual(len(self.applies()), 1)
+        self.assertEqual(self.state()["halt"], "SUCCESS")
+
+    def test_job_that_appeared_during_the_pause_is_adopted_not_sent_again(self):
+        def pause(seconds):
+            if seconds >= 60:
+                name = self.state_pending_name()
+                self.api.records[name] = NS(id=name, operation="APPLY", lifecycle_state="ACCEPTED",
+                                            display_name=name, stack_id="stack",
+                                            time_created=retry.utcnow())
+        self.state_pending_name = lambda: self.applies()[0]
+        self.slept.side_effect = pause
+        self.go()
+        self.assertEqual(len(self.applies()), 1)
+        self.assertEqual(self.state()["last"], "CAPACITY_UNAVAILABLE")
 
 
 STALE = ("UNKNOWN_ERROR", retry.first_error_line(
@@ -1057,7 +1168,7 @@ class PlanReuseTests(MicroCase):
         with patch.object(micro, "timer_state", return_value="active"):
             self.go("heartbeat")
         text = self.sent[-1]
-        self.assertIn("건너뜀 0 · Plan 재사용 2(실패 0)", text)
+        self.assertIn("건너뜀 0 · 즉시 재신청 0 · Plan 재사용 2(실패 0)", text)
         self.assertIn(f"시간대별 Apply {day[5:]} · 15시 2 16시 1", text)
         self.assertIn("Plan 재사용 · 켜짐", text)
 
@@ -1083,16 +1194,18 @@ class ThrottleCountTests(MicroCase):
         self.assertEqual(self.state()["submit_throttle"], {"strikes": 1})
         self.assertEqual(self.sent, [])
 
-    def test_same_request_refused_again_and_again_still_spaces_out_and_alerts(self):
-        self.api.refuse = [throttle() for _ in range(3)]
+    def test_same_request_refused_again_and_again_waits_only_at_the_brake(self):
+        self.api.refuse = [throttle() for _ in range(6)]
         self.go()
+        for _ in range(4):
+            self.go(after=20)
+            self.assertEqual(self.made, 1)
+        self.assertNotIn("until", self.state()["submit_throttle"])
         self.go(after=20)
-        self.assertEqual(self.state()["submit_throttle"]["strikes"], 2)
+        self.assertEqual(self.state()["submit_throttle"]["strikes"], 6)
         self.go(after=20)
         self.assertEqual(self.made, 0)
-        self.go(after=20)
-        self.assertEqual(self.state()["submit_throttle"]["strikes"], 3)
-        self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 1)
+        self.assertEqual(len([text for text in self.sent if "SUBMIT_THROTTLED" in text]), 2)
 
     def test_recorded_sequence_of_2026_11_28_no_longer_skips_runs(self):
         """16:00 to 20:20 KST as the server logged it. Each entry is what OCI answered in one
@@ -1209,7 +1322,7 @@ class StallTestCommandTests(MicroCase):
     def test_a_throttled_apply_request_keeps_the_three_hour_limit(self):
         """A 429-refused Apply request is sent again by later runs, so it is not a standstill
         after one hour; with 429 waits it would pass that mark on its own."""
-        self.api.refuse_by = {"APPLY": [throttle() for _ in range(4)]}
+        self.api.refuse_by = {"APPLY": [throttle() for _ in range(5)]}
         self.go()
         for _ in range(4):
             self.go(after=20)                       # 1h20m, still the same refused request
@@ -1382,7 +1495,7 @@ class RunLogAndSummaryTests(MicroCase):
             self.go("heartbeat")
         text = self.sent[-1]
         self.assertIn(f"요약 {day}(KST) · 실행 3회 · Plan 제출 3 · Apply 제출 2 · 용량 부족 2 · "
-                      "429 1(연속 최대 1) · 건너뜀 0 · Plan 재사용 0(실패 0) · "
+                      "429 1(연속 최대 1) · 건너뜀 0 · 즉시 재신청 0 · Plan 재사용 0(실패 0) · "
                       "마지막 결과 CAPACITY_UNAVAILABLE", text)
         self.assertIn(f"시간대별 Apply {day[5:]} · 15시 2", text)
         self.assertEqual(len(self.sent), 1)
@@ -1390,8 +1503,8 @@ class RunLogAndSummaryTests(MicroCase):
     def test_summary_keeps_the_longest_run_of_consecutive_429s(self):
         self.api.refuse = [throttle(), throttle()]
         self.go()                 # 429
-        self.go(after=20)         # 429 again, then one run is skipped
-        self.go(after=20)         # cooldown: not counted, does not break the streak
+        self.go(after=20)         # 429 again; no run is skipped any more
+        self.go(after=20)         # sent, capacity
         self.go(after=20)         # sent, capacity
         day = (NOW + timedelta(hours=9)).strftime("%Y-%m-%d")
         row = self.state()["daily"][day]
