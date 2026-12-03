@@ -1,3 +1,3 @@
-mode=activate
-plan_sha256=13f0a4663edf387860b58da5c7571531c8b1d8759d9ef0b3026022c3cdeb4286
-approved=2026-12-03 KST activation after the 1/6 fallback update, user pre-approved 23:31 KST, one run
+mode=dry-run
+plan=release-pending
+approved=2026-12-04 KST read-only dry-run of the release-pending plan (hash only) for the PLAN record left by the deactivation
