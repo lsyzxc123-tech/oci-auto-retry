@@ -23,6 +23,8 @@ from cost_guard import (DEFAULT_LIMIT, STOP_JOB_MINUTES, approvals, approved_lim
 
 REGION = "ap-osaka-1"
 STACK = "ai-media-group"
+# The 1/6 fallback stack (deploy/small-stack/main.tf), found by this exact name.
+SMALL_STACK = "ai-media-a1-small"
 SHAPE = "VM.Standard.A1.Flex"
 STATE_BRANCH = "oci-auto-retry-state"
 STATE_PATH = "state.json"
@@ -130,6 +132,19 @@ def archived_digest(blob):
     return digest.hexdigest()
 
 
+def single_main_tf(blob):
+    """sha256 of the only file of a configuration ZIP, which must be named main.tf (in any
+    folder: the console stores an uploaded folder with its name)."""
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+        require(len(entries) == 1 and entries[0].file_size <= 1024 * 1024)
+        name = entries[0].filename
+        require(name.split("/")[-1] == "main.tf" and not name.startswith("/")
+                and ".." not in name.split("/"))
+        require((entries[0].external_attr >> 16) & 0o170000 != 0o120000)
+        return hashlib.sha256(archive.read(entries[0])).hexdigest()
+
+
 def read_payload(response):
     data = response.data
     if isinstance(data, bytes):
@@ -185,6 +200,20 @@ def unset_in_config(expressions, field, block=None):
             and field not in blocks[0])
 
 
+def size(target):
+    """(OCPU, GB) of the target: 2/12 unless the target is the 1/6 fallback."""
+    return (1, 6) if target.get("small") else (2, 12)
+
+
+def plan_image(plan):
+    """The image OCID of the one instance the Plan creates."""
+    for resource in plan.get("resource_changes", []):
+        if resource.get("change", {}).get("actions") == ["create"]:
+            source, = resource["change"]["after"]["source_details"]
+            return source["source_id"]
+    raise Halt("PLAN_VALIDATION_FAILED")
+
+
 def validate_plan(plan, target):
     require(str(plan.get("format_version", "")).split(".")[0] == "1")
     require(plan.get("errored", False) is False and plan.get("complete", True) is True)
@@ -209,12 +238,19 @@ def validate_plan(plan, target):
     # A configuration without required_providers resolves `oci` to the legacy hashicorp/oci
     # address of Oracle's provider; Resource Manager supplies the provider binary either way.
     require(resource.get("provider_name") in OCI_PROVIDERS)
-    before = list(rows(plan["prior_state"]["values"]["root_module"]))
-    require(NETWORK_TYPES <= {row["type"] for row in before if row.get("mode") == "managed"})
-    require(not any(row["type"] == "oci_core_instance" and row.get("mode") == "managed"
-                    for row in before))
-    subnets = {row["values"]["id"] for row in before
-               if row["type"] == "oci_core_subnet" and row.get("mode") == "managed"}
+    if target.get("standalone"):
+        # The 1/6 fallback stack owns nothing yet: its subnet is the main stack's, checked by
+        # OCID here and through the network API before any Apply.
+        prior = ((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {}
+        require(not any(row.get("mode", "managed") == "managed" for row in rows(prior)))
+        subnets = {target["subnet"]}
+    else:
+        before = list(rows(plan["prior_state"]["values"]["root_module"]))
+        require(NETWORK_TYPES <= {row["type"] for row in before if row.get("mode") == "managed"})
+        require(not any(row["type"] == "oci_core_instance" and row.get("mode") == "managed"
+                        for row in before))
+        subnets = {row["values"]["id"] for row in before
+                   if row["type"] == "oci_core_subnet" and row.get("mode") == "managed"}
     change = resource["change"]
     require(change.get("before") is None)
     after = change["after"]
@@ -223,9 +259,15 @@ def validate_plan(plan, target):
                          ("availability_domain", target["ad"])):
         require(after.get(field) == value)
     shape, = after["shape_config"]
-    require(shape.get("ocpus") == 2 and shape.get("memory_in_gbs") == 12)
+    require(shape.get("ocpus") == size(target)[0] and shape.get("memory_in_gbs") == size(target)[1])
     source, = after["source_details"]
-    require(source.get("source_type") == "image" and source.get("source_id") == target["image"])
+    require(source.get("source_type") == "image")
+    if target.get("image_from_plan"):
+        # The fallback stack takes the newest Ubuntu image; its name and state are checked
+        # through the compute API (check_image) before the Apply.
+        require(str(source.get("source_id", "")).startswith("ocid1.image.oc1.ap-osaka-1."))
+    else:
+        require(source.get("source_id") == target["image"])
     require(source.get("boot_volume_size_in_gbs") in (100, "100"))
     require(source.get("boot_volume_vpus_per_gb") in (None, 0, 10, "0", "10"))
     require(not source.get("kms_key_id"))
@@ -453,7 +495,8 @@ class OCI:
 
     def inspect(self, target):
         stack = self.rm.get_stack(self.stack_id).data
-        require(stack.id == self.stack_id and stack.display_name == STACK
+        require(stack.id == self.stack_id
+                and stack.display_name == (SMALL_STACK if target.get("small") else STACK)
                 and stack.lifecycle_state == "ACTIVE")
         subscriptions = list(self.pages(self.identity.list_region_subscriptions, self.tenancy))
         require(any(s.is_home_region and s.region_name == REGION and s.status == "READY"
@@ -480,9 +523,10 @@ class OCI:
 
     def check_cost(self, target, approval, inventory, now):
         a1 = inventory[1]
-        require(oci_headroom(approval, a1, 0, now), "COST_LIMIT_REACHED")
+        cpu, ram = size(target)
+        require(oci_headroom(approval, a1, 0, now, cpu, ram), "COST_LIMIT_REACHED")
         total = self.storage_total(inventory)
-        require(oci_headroom(approval, a1, total, now), "COST_LIMIT_REACHED")
+        require(oci_headroom(approval, a1, total, now, cpu, ram), "COST_LIMIT_REACHED")
         self.check_network_image(target)
         return total
 
@@ -503,7 +547,11 @@ class OCI:
     def check_network_image(self, target):
         subnet = self.network.get_subnet(target["subnet"]).data
         require(subnet.lifecycle_state == "AVAILABLE" and subnet.prohibit_public_ip_on_vnic is False)
-        image = self.compute.get_image(target["image"]).data
+        if not target.get("image_from_plan"):
+            self.check_image(target["image"])
+
+    def check_image(self, image_id):
+        image = self.compute.get_image(image_id).data
         require(image.lifecycle_state == "AVAILABLE" and image.compartment_id is None
                 and re.fullmatch(r"Canonical-Ubuntu-24\.04-Minimal-aarch64-[0-9.]+-\d+",
                                  image.display_name))
@@ -550,15 +598,24 @@ class OCI:
     def reviewed_archive(self, target, job_id=None):
         response = (self.rm.get_job_tf_config(job_id) if job_id
                     else self.rm.get_stack_tf_config(self.stack_id))
-        require(archived_digest(read_payload(response)) == target["config_sha256"])
+        blob = read_payload(response)
+        if target.get("main_tf_sha256"):
+            require(single_main_tf(blob) == target["main_tf_sha256"])
+        else:
+            require(archived_digest(blob) == target["config_sha256"])
 
     def validate(self, job_id, target):
         self.reviewed_archive(target, job_id)
         payload = read_payload(self.rm.get_job_tf_plan(job_id, tf_plan_format="JSON"))
         try:
-            return validate_plan(json.loads(payload), target)
+            plan = json.loads(payload)
+            creates = validate_plan(plan, target)
+            image = plan_image(plan) if target.get("image_from_plan") else None
         except (KeyError, TypeError, ValueError, AttributeError):
             raise Halt("PLAN_VALIDATION_FAILED") from None
+        if image:
+            self.check_image(image)
+        return creates
 
     def failure(self, job_id):
         return job_failure(read_payload(self.rm.get_job_logs_content(job_id))
@@ -587,9 +644,10 @@ class OCI:
         require(bindings == [instance.id], "ALREADY_EXISTS")
         require(instance.compartment_id == target["compartment"]
                 and instance.availability_domain == target["ad"]
-                and instance.image_id == target["image"] and instance.shape == SHAPE
-                and instance.shape_config.ocpus == 2 and instance.shape_config.memory_in_gbs == 12,
-                "ALREADY_EXISTS")
+                and (target.get("image_from_plan") or instance.image_id == target["image"])
+                and instance.shape == SHAPE
+                and (instance.shape_config.ocpus, instance.shape_config.memory_in_gbs)
+                == size(target), "ALREADY_EXISTS")
         volumes = [v for v in self.pages(self.compute.list_boot_volume_attachments,
                                           target["ad"], target["compartment"], instance_id=instance.id)
                    if v.lifecycle_state == "ATTACHED"]
@@ -604,7 +662,8 @@ class OCI:
                 if vnic.is_primary and vnic.subnet_id == target["subnet"]:
                     addresses.append(vnic.public_ip)
         require(len(addresses) == 1, "ALREADY_EXISTS")
-        return {"name": instance.display_name, "region": REGION, "ocpus": 2, "ram_gb": 12,
+        return {"name": instance.display_name, "region": REGION, "ocpus": size(target)[0],
+                "ram_gb": size(target)[1],
                 "boot_gb": 100, "ip": addresses[0], "state": "RUNNING",
                 "created_at": instance.time_created.isoformat(), "confirmed_at": timestamp()}
 
