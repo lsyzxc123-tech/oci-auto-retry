@@ -13,18 +13,25 @@ import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
 from urllib.error import URLError
+from urllib.parse import quote
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from cost_guard import oci_headroom, reserve
+from cost_guard import (DEFAULT_LIMIT, STOP_JOB_MINUTES, approvals, approved_limit,
+                        billed_minutes, carry_over, charge, month_key, next_month, oci_headroom,
+                        record_run, reminder_due, reserve, roll, script_budgets, select_approval,
+                        settle, unrecorded)
 
 REGION = "ap-osaka-1"
 STACK = "ai-media-group"
 SHAPE = "VM.Standard.A1.Flex"
 STATE_BRANCH = "oci-auto-retry-state"
 STATE_PATH = "state.json"
+WORKFLOW_FILE = "oci-auto-retry.yml"
+OCI_PROVIDERS = {"registry.terraform.io/oracle/oci", "registry.terraform.io/hashicorp/oci"}
 NETWORK_TYPES = {"oci_core_vcn", "oci_core_subnet", "oci_core_internet_gateway",
                  "oci_core_default_route_table"}
 ACTIVE = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
+REPLAN_SECONDS = 30
 TERMINAL = {"SUCCESS", "AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR",
             "PLAN_VALIDATION_FAILED", "UNKNOWN_ERROR", "ALREADY_EXISTS"}
 SECRETS = ("OCI_USER", "OCI_FINGERPRINT", "OCI_TENANCY", "OCI_REGION",
@@ -46,6 +53,10 @@ class Halt(Exception):
 
 class Ambiguous(Exception):
     pass
+
+
+class StateUnwritable(Exception):
+    """The ledger could not be written, so this run must not reach OCI or record a halt."""
 
 
 def require(condition, status="PLAN_VALIDATION_FAILED"):
@@ -99,6 +110,40 @@ def rows(module):
         yield from rows(child)
 
 
+KNOWN_FIELDS = ("display_name", "shape", "compartment_id", "availability_domain", "metadata")
+COMPUTED_FIELDS = ("extended_metadata", "capacity_reservation_id", "dedicated_vm_host_id",
+                   "compute_cluster_id", "instance_configuration_id", "launch_volume_attachments",
+                   "licensing_configs", "cluster_placement_group_id")
+KNOWN_NESTED = (
+    ("shape_config", ("ocpus", "memory_in_gbs"), ()),
+    ("source_details", ("source_type", "source_id", "boot_volume_size_in_gbs"),
+     ("boot_volume_vpus_per_gb", "kms_key_id")),
+    ("create_vnic_details", ("assign_public_ip", "subnet_id"), ("vlan_id",)),
+)
+
+
+def config_expressions(plan, address):
+    """Attributes the configuration sets for a root-module resource; None when not found."""
+    address = re.sub(r"\[[^\]]*\]$", "", str(address))
+    module = (plan.get("configuration") or {}).get("root_module") or {}
+    for resource in module.get("resources", []):
+        if resource.get("address") == address and resource.get("mode", "managed") == "managed":
+            return resource.get("expressions") or {}
+    return None
+
+
+def unset_in_config(expressions, field, block=None):
+    if expressions is None:
+        return False
+    if block is None:
+        return field not in expressions
+    blocks = expressions.get(block)
+    if not blocks:
+        return True
+    return (isinstance(blocks, list) and len(blocks) == 1 and isinstance(blocks[0], dict)
+            and field not in blocks[0])
+
+
 def validate_plan(plan, target):
     require(str(plan.get("format_version", "")).split(".")[0] == "1")
     require(plan.get("errored", False) is False and plan.get("complete", True) is True)
@@ -118,8 +163,11 @@ def validate_plan(plan, target):
         creates.append(resource)
     require(len(creates) == 1)
     resource = creates[0]
-    require((resource.get("type"), resource.get("address"), resource.get("provider_name"))
-            == ("oci_core_instance", target["address"], "registry.terraform.io/oracle/oci"))
+    require((resource.get("type"), resource.get("address"))
+            == ("oci_core_instance", target["address"]))
+    # A configuration without required_providers resolves `oci` to the legacy hashicorp/oci
+    # address of Oracle's provider; Resource Manager supplies the provider binary either way.
+    require(resource.get("provider_name") in OCI_PROVIDERS)
     before = list(rows(plan["prior_state"]["values"]["root_module"]))
     require(NETWORK_TYPES <= {row["type"] for row in before if row.get("mode") == "managed"})
     require(not any(row["type"] == "oci_core_instance" and row.get("mode") == "managed"
@@ -154,21 +202,21 @@ def validate_plan(plan, target):
                   "cluster_placement_group_id", "ipv6_address_ipv6_subnet_cidr_pair_details"):
         require(not after.get(field))
     unknown = change.get("after_unknown", {})
-    for field in ("display_name", "shape", "compartment_id", "availability_domain", "metadata",
-                  "extended_metadata", "capacity_reservation_id", "dedicated_vm_host_id",
-                  "compute_cluster_id", "instance_configuration_id", "launch_volume_attachments",
-                  "licensing_configs", "cluster_placement_group_id"):
+    # Values that must be known now. Optional+computed attributes the configuration does not
+    # set appear as "known after apply"; those may stay unknown, but only when the Plan's own
+    # configuration shows they are unset, so no expression can feed them.
+    expressions = config_expressions(plan, resource["address"])
+    for field in KNOWN_FIELDS:
         require(not unknown.get(field))
-    for block, fields in (
-        ("shape_config", ("ocpus", "memory_in_gbs")),
-        ("source_details", ("source_type", "source_id", "boot_volume_size_in_gbs",
-                            "boot_volume_vpus_per_gb", "kms_key_id")),
-        ("create_vnic_details", ("assign_public_ip", "subnet_id", "vlan_id")),
-    ):
+    for field in COMPUTED_FIELDS:
+        require(not unknown.get(field) or unset_in_config(expressions, field))
+    for block, known, computed in KNOWN_NESTED:
         values = unknown.get(block)
         if values:
-            require(isinstance(values, list) and len(values) == 1)
-            require(not any(values[0].get(field) for field in fields))
+            require(isinstance(values, list) and len(values) == 1 and isinstance(values[0], dict))
+            require(not any(values[0].get(field) for field in known))
+            require(all(not values[0].get(field) or unset_in_config(expressions, field, block)
+                        for field in computed))
 
 
 def api_status(error):
@@ -222,9 +270,12 @@ def auth_config(oci, env):
 
 
 class OCI:
-    def __init__(self, env):
+    read_only = False
+
+    def __init__(self, env, read_only=False):
         import oci
 
+        self.read_only = read_only
         self.oci = oci
         config, signer = auth_config(oci, env)
         options = {"signer": signer, "timeout": (3, 8),
@@ -274,8 +325,15 @@ class OCI:
         return matches, a1, compartments, domains
 
     def check_cost(self, target, approval, inventory, now):
-        _, a1, compartments, domains = inventory
+        a1 = inventory[1]
         require(oci_headroom(approval, a1, 0, now), "COST_LIMIT_REACHED")
+        total = self.storage_total(inventory)
+        require(oci_headroom(approval, a1, total, now), "COST_LIMIT_REACHED")
+        self.check_network_image(target)
+        return total
+
+    def storage_total(self, inventory):
+        _, _, compartments, domains = inventory
         total = 0
         for compartment in compartments:
             for volume in self.pages(self.storage.list_volumes, compartment_id=compartment):
@@ -286,7 +344,9 @@ class OCI:
                                          availability_domain=domain.name, compartment_id=compartment):
                     if volume.lifecycle_state != "TERMINATED":
                         total += volume.size_in_gbs
-        require(oci_headroom(approval, a1, total, now), "COST_LIMIT_REACHED")
+        return total
+
+    def check_network_image(self, target):
         subnet = self.network.get_subnet(target["subnet"]).data
         require(subnet.lifecycle_state == "AVAILABLE" and subnet.prohibit_public_ip_on_vnic is False)
         image = self.compute.get_image(target["image"]).data
@@ -302,6 +362,8 @@ class OCI:
         return self.rm.get_job(job_id).data
 
     def submit(self, operation, name, plan_id=None):
+        # The read-only check mode must never be able to create a Resource Manager job.
+        require(not self.read_only, "UNKNOWN_ERROR")
         models = self.oci.resource_manager.models
         if operation == "PLAN":
             details = models.PlanJobOperationDetails()
@@ -373,6 +435,7 @@ class GitHubState:
     def __init__(self, env):
         repo = env["GITHUB_REPOSITORY"]
         require(repo.lower() == "lsyzxc123-tech/oci-auto-retry", "UNKNOWN_ERROR")
+        self.repo = repo
         self.url = f"https://api.github.com/repos/{repo}/contents/{STATE_PATH}"
         self.headers = {"Authorization": "Bearer " + env["GH_TOKEN"],
                         "Accept": "application/vnd.github+json",
@@ -388,6 +451,21 @@ class GitHubState:
         with open_request(Request(url, data=payload, headers=headers,
                              method="PUT" if payload else "GET"), timeout=6) as response:
             return json.load(response)
+
+    def runs_since(self, since):
+        """Completed and pending runs of this workflow created at or after `since` (UTC ISO)."""
+        runs = []
+        base = (f"https://api.github.com/repos/{self.repo}/actions/workflows/{WORKFLOW_FILE}/runs"
+                f"?per_page=100&exclude_pull_requests=true&created={quote('>=' + since, safe='')}")
+        for page in range(1, 6):
+            response = self.request(f"{base}&page={page}")
+            batch = response.get("workflow_runs", [])
+            runs.extend({key: run.get(key) for key in
+                         ("id", "run_attempt", "status", "conclusion", "created_at")}
+                        for run in batch)
+            if len(batch) < 100:
+                return runs
+        raise Halt("UNKNOWN_ERROR")
 
     def save(self):
         payload = base64.b64encode(json.dumps(self.data, sort_keys=True).encode()).decode()
@@ -409,16 +487,20 @@ def validate_target(target):
 
 
 class Retry:
-    def __init__(self, store, api, target, approval, deadline):
+    def __init__(self, store, api, target, approval, deadline, work_deadline=None):
         self.store = store
         self.state = store.data
         self.api = api
         self.target = target
         self.approval = approval
+        # Waiting on OCI is bounded by the one-billed-minute target. Committed work (validate
+        # and submit) may run into a second minute so a validated Plan is never starved.
         self.deadline = deadline
+        self.work_deadline = max(deadline, work_deadline or deadline)
 
-    def available(self, seconds):
-        return time.monotonic() + seconds < self.deadline
+    def available(self, seconds, work=False):
+        limit = self.work_deadline if work else self.deadline
+        return time.monotonic() + seconds < limit
 
     def submit(self, operation, plan_id=None):
         name = "oci-retry-" + str(uuid.uuid4())
@@ -462,8 +544,25 @@ class Retry:
         binding = hashlib.sha256(json.dumps([self.api.stack_id, self.target],
                                             sort_keys=True).encode()).hexdigest()
         require(self.state.get("binding", binding) == binding)
-        self.state["binding"] = binding
-        self.store.save()
+        if self.state.get("binding") != binding:
+            self.state["binding"] = binding
+            self.store.save()
+        result = self.attempt()
+        if result != "CAPACITY_UNAVAILABLE" or not self.available(REPLAN_SECONDS, work=True):
+            return result
+        # Exactly one more pass, never a loop: the released Apply record is gone, so the pass
+        # repeats every pre-submit check (inventory, active jobs, cost, reviewed config) and
+        # may only submit a new Plan. The Plan is validated in a later pass before any Apply.
+        self.state["capacity_seen_at"] = timestamp()
+        result = self.attempt()
+        pending = self.state.get("pending") or {}
+        if result == "JOB_IN_PROGRESS" and pending.get("operation") == "PLAN":
+            return "CAPACITY_REPLANNED"
+        if result == "JOB_IN_PROGRESS" and not pending:
+            return "CAPACITY_UNAVAILABLE"
+        return result
+
+    def attempt(self):
         inventory = self.api.inspect(self.target)
         instances = inventory[0]
         jobs = self.api.jobs()
@@ -489,7 +588,15 @@ class Retry:
                 if not matches:
                     if instances:
                         return self.finish_instance(instances)
-                    # Never discard a write-ahead record based on absence in ListJobs.
+                    age = utcnow() - datetime.fromisoformat(pending["time"])
+                    if pending["operation"] == "PLAN" and age > timedelta(minutes=30):
+                        # A Plan creates nothing, so an unseen Plan request may be released. If
+                        # it shows up later it is not ours and is only waited on while active.
+                        self.state.pop("pending")
+                        return "JOB_IN_PROGRESS"
+                    # An unseen Apply request is never released or resubmitted; after a day
+                    # it needs an operator instead of waiting silently forever.
+                    require(age < timedelta(hours=24), "UNKNOWN_ERROR")
                     return "JOB_IN_PROGRESS"
                 job = matches[0]
                 pending["id"] = job.id
@@ -508,7 +615,7 @@ class Retry:
                 return "INSTANCE_PROVISIONING"
             self.api.check_cost(self.target, self.approval, inventory, utcnow())
             self.api.reviewed_archive(self.target)
-            if not self.available(12):
+            if not self.available(12, work=True):
                 return "JOB_IN_PROGRESS"
             job = self.submit("PLAN")
             pending = self.state["pending"]
@@ -521,7 +628,7 @@ class Retry:
                        else "PLAN_VALIDATION_FAILED")
         if utcnow() - datetime.fromisoformat(pending["time"]) > timedelta(hours=2):
             raise Halt("PLAN_VALIDATION_FAILED")
-        if not self.available(40):
+        if not self.available(40, work=True):
             return "JOB_IN_PROGRESS"
         self.api.validate(job.id, self.target)
         self.api.reviewed_archive(self.target)
@@ -531,7 +638,7 @@ class Retry:
         if any(current.lifecycle_state in ACTIVE for current in self.api.jobs()):
             return "JOB_IN_PROGRESS"
         self.api.check_cost(self.target, self.approval, inventory, utcnow())
-        if not self.available(20):
+        if not self.available(20, work=True):
             return "JOB_IN_PROGRESS"
         apply = self.submit("APPLY", job.id)
         return self.finish_apply(apply, [], self.state["pending"])
@@ -543,7 +650,7 @@ class Retry:
                 return self.finish_instance(instances)
             return "JOB_IN_PROGRESS"
         if job.lifecycle_state == "SUCCEEDED":
-            if not instances and self.available(25):
+            if not instances and self.available(25, work=True):
                 instances = self.api.inspect(self.target)[0]
             if not instances:
                 require(utcnow() - datetime.fromisoformat(pending["time"]) < timedelta(hours=24),
@@ -561,14 +668,14 @@ class Retry:
         raise Halt("UNKNOWN_ERROR")
 
 
-def notify(env, result):
+def notify(env, text):
     token = env.get("TELEGRAM_BOT_TOKEN")
     chat = env.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
         return
     if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
         return
-    payload = json.dumps({"chat_id": chat, "text": f"OCI auto retry: {result}"}).encode()
+    payload = json.dumps({"chat_id": chat, "text": f"OCI auto retry: {text}"}).encode()
     try:
         request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
                           headers={"Content-Type": "application/json"})
@@ -587,6 +694,7 @@ REASONS = {
     "STOPPED": "자동화 중단 상태가 저장되어 있습니다.",
     "ALREADY_EXISTS": "동일 이름의 서버가 이미 있으며 소속 또는 상태 확인이 필요합니다.",
     "CAPACITY_UNAVAILABLE": "실패한 Apply 로그에 Out of host capacity가 기록되었습니다.",
+    "CAPACITY_REPLANNED": "Apply 로그에서 용량 부족을 확인하고 같은 실행에서 새 Plan을 제출했습니다.",
     "JOB_IN_PROGRESS": "기존 Job 진행 중, 실행 시간 부족 또는 제출 결과 확인 대기 중입니다.",
     "INSTANCE_PROVISIONING": "서버 프로비저닝 또는 OCI 조회 결과 반영을 기다리는 중입니다.",
     "AUTH_ERROR": "OCI 자격 증명 확인에 실패했습니다.",
@@ -594,27 +702,125 @@ REASONS = {
     "QUOTA_ERROR": "OCI 서비스 한도 또는 할당량 오류가 확인되었습니다.",
     "PLAN_VALIDATION_FAILED": "대상 Stack, 구성 또는 JSON Plan 안전 조건을 확인할 수 없습니다.",
     "COST_LIMIT_REACHED": "월별 승인, OCI 무료 한도 또는 저장소 시간 예산을 확인하세요.",
+    "CHECK_PASSED": "읽기 전용 점검 항목을 모두 통과했습니다. OCI Job은 만들지 않았습니다.",
+    "CHECK_FAILED": "읽기 전용 점검에서 실패한 항목이 있습니다. OCI Job은 만들지 않았습니다.",
     "UNKNOWN_ERROR": "예상치 못한 오류입니다. 원본 응답은 출력하지 않습니다.",
 }
 
 
-def summary(env, state, result, remaining, now):
-    next_run = now.replace(minute=17, second=0, microsecond=0)
-    if next_run <= now:
-        next_run += timedelta(hours=1)
+SLOTS = (17,)
+FAST_SLOTS = (17, 37, 57)
+
+
+def fast_mode(env):
+    # Opt-in only: anything other than the exact string "true" keeps the hourly schedule.
+    return env.get("OCI_RETRY_FAST") == "true"
+
+
+def next_slot(now, fast):
+    hour = now.replace(minute=0, second=0, microsecond=0)
+    for offset in (0, 1):
+        for minute in FAST_SLOTS if fast else SLOTS:
+            slot = hour + timedelta(hours=offset, minutes=minute)
+            if slot > now:
+                return slot
+
+
+def month_start(now):
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def approval_expiry(now):
+    return (month_start(now) + timedelta(days=32)).replace(day=1)
+
+
+class Check:
+    """Read-only preflight. Every OCI call is a GET or LIST; the client refuses to submit."""
+
+    def __init__(self, env, approval, now):
+        self.env = env
+        self.approval = approval
+        self.now = now
+        self.items = []
+
+    def step(self, name, action):
+        try:
+            value = action()
+        except Halt as error:
+            self.items.append((name, error.args[0], False))
+            return None
+        except Exception as error:
+            self.items.append((name, api_status(error), False))
+            return None
+        self.items.append((name, "PASS", True))
+        return value
+
+    def info(self, name, value):
+        self.items.append((name, value, None))
+
+    def run(self):
+        target = json.loads(self.env.get("OCI_TARGET") or "{}")
+        if self.step("OCI_TARGET 형식", lambda: validate_target(target)) is None and \
+                self.items[-1][2] is False:
+            return self.result()
+        api = self.step("OCI 인증 정보와 서명 키", lambda: OCI(self.env, read_only=True))
+        if api is None:
+            return self.result()
+        inventory = self.step("Stack·홈 리전·AD·구획·인스턴스 조회", lambda: api.inspect(target))
+        if inventory is not None:
+            self.info("같은 이름 인스턴스", f"{len(inventory[0])}개")
+            self.info("A1 인스턴스 존재", "예" if inventory[1] else "아니오")
+            total = self.step("부트·블록 볼륨 합계 조회", lambda: api.storage_total(inventory))
+            if total is not None:
+                self.info("볼륨 합계", f"{total} GB")
+                if self.approval:
+                    self.step("이번 달 승인 기준 OCI 무료 한도",
+                              lambda: require(oci_headroom(self.approval, inventory[1], total,
+                                                           self.now), "COST_LIMIT_REACHED"))
+                else:
+                    self.info("이번 달 승인 기준 OCI 무료 한도", "건너뜀 · 이번 달 승인 없음")
+        jobs = self.step("Stack Job 조회", api.jobs)
+        if jobs is not None:
+            self.info("진행 중 Stack Job",
+                      f"{sum(job.lifecycle_state in ACTIVE for job in jobs)}건")
+        self.step("검토한 Stack 구성 해시", lambda: api.reviewed_archive(target))
+        self.step("Subnet·이미지 조건", lambda: api.check_network_image(target))
+        return self.result()
+
+    def result(self):
+        return "CHECK_FAILED" if any(ok is False for _, _, ok in self.items) else "CHECK_PASSED"
+
+
+def summary(env, state, result, remaining, now, upcoming=None, stop=False, check=None):
+    next_run = next_slot(now, fast_mode(env))
     server = state.get("server")
     stopped = (state.get("halt") or (state.get("paused") and "수동 중단")
                or (result == "COST_LIMIT_REACHED" and "월별 비용 게이트"))
-    lines = ["## OCI ARM 확보", f"- 실행 시각 · {time_pair(now)}",
+    usage = state.get("usage", {})
+    lines = ["## OCI ARM 확보" + (" · 읽기 전용 점검" if check is not None else ""),
+             f"- 실행 시각 · {time_pair(now)}",
              f"- 결과 · {result} · {REASONS[result]}",
              f"- 누적 Apply 시도 · {state.get('attempts', 0)}",
+             f"- 예약 간격 · {'20분 (OCI_RETRY_FAST=true)' if fast_mode(env) else '60분'}",
              f"- 다음 예약 예정 · {time_pair(next_run)}",
              f"- 서버 · {'RUNNING 확인' if server else 'RUNNING 확인 전'}",
-             f"- 월간 저장소 예약 시간 · {state.get('usage', {}).get('minutes', 0)}분",
-             f"- 월간 완료된 스크립트 시간 합계 · {state.get('usage', {}).get('script_seconds', 0)}초",
+             f"- 월간 저장소 원장 · {usage.get('minutes', 0)}분",
+             f"- 월간 완료된 스크립트 시간 합계 · {usage.get('script_seconds', 0)}초",
              f"- 저장소 예산 잔여 추정 · {remaining}분" if remaining is not None
              else "- 저장소 예산 잔여 추정 · 미산정",
              f"- 중단 · {stopped or '아니오'}"]
+    if usage.get("unrecorded_runs"):
+        lines.append(f"- 원장 밖에서 끝난 실행 · {usage['unrecorded_runs']}회 (각 3분 반영)")
+    if usage.get("reconcile_failures"):
+        lines.append(f"- 실행 목록 대조 실패 · {usage['reconcile_failures']}회")
+    if stop:
+        lines.append("- 예약 · 자동 비활성화 요청 (재개하려면 원인 해결 후 Workflow를 다시 활성화)")
+    if upcoming:
+        lines.append(f"- 다음 달 승인 · {upcoming} 미등록 · 현재 승인 만료 "
+                     f"{time_pair(approval_expiry(now))}")
+    for name, value, ok in check or []:
+        mark = {True: "통과", False: "실패", None: "정보"}[ok]
+        lines.append(f"- 점검 · {name} · {mark}{'' if value == 'PASS' else ' · ' + value}")
     if server:
         lines += [f"- 서버 · {server['name']} · {server['region']} · {server['state']}",
                   f"- 사양 · {server['ocpus']} OCPU / {server['ram_gb']} GB / {server['boot_gb']} GB",
@@ -629,35 +835,121 @@ def summary(env, state, result, remaining, now):
         print(result)
 
 
-def main(env=None):
+def run_key(env):
+    return f"{env.get('GITHUB_RUN_ID', 'local')}.{env.get('GITHUB_RUN_ATTEMPT', '1')}"
+
+
+def write_output(env, **values):
+    if env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+            for key, value in values.items():
+                out.write(f"{key}={value}\n")
+
+
+def load_approvals(env):
+    try:
+        return approvals(json.loads(env.get("MONTHLY_APPROVAL") or "{}"))
+    except ValueError:
+        return []
+
+
+def check_approval(approval, now):
+    # A manual read-only check needs no monthly approval but still counts against the cap.
+    if approved_limit(approval, now) is not None:
+        return approval
+    return {"month": month_key(now), "github_minutes": DEFAULT_LIMIT, "github_stop_usage": True}
+
+
+def gate(store, mode, approval, key, now):
+    """Charge this run before any OCI SDK work. Returns a result when the run must stop here."""
+    state = store.data
+    ledger = roll(state, now)
+    try:
+        since = datetime.fromisoformat(ledger.get("reconciled_at") or month_start(now).isoformat())
+        since = (since - timedelta(hours=2)).astimezone(timezone.utc)
+        unrecorded(ledger, store.runs_since(since.strftime("%Y-%m-%dT%H:%M:%SZ")), key)
+        ledger["reconciled_at"] = now.isoformat()
+    except Exception:
+        ledger["reconcile_failures"] = ledger.get("reconcile_failures", 0) + 1
+    # A reservation left open by a cancelled or timed-out run stays charged in full.
+    ledger.pop("open", None)
+    record_run(ledger, key)
+    if mode == "check":
+        allowed, _ = reserve(state, check_approval(approval, now), now)
+    elif state.get("halt") or state.get("paused"):
+        return "STOPPED"
+    else:
+        allowed, _ = reserve(state, approval, now)
+    if not allowed:
+        return "COST_LIMIT_REACHED"
+    ledger["open"] = key
+    try:
+        store.save()
+    except Exception:
+        raise StateUnwritable from None
+    return None
+
+
+def cost_stop_message(choices, approval, now):
+    if approved_limit(approval, now) is None:
+        return (f"COST_LIMIT_REACHED · 예약 자동 비활성화 · {month_key(now)} OCI_MONTHLY_APPROVAL을 "
+                "등록한 뒤 Workflow를 다시 활성화하세요")
+    upcoming = next_month(now)
+    ready = "등록됨" if any(item.get("month") == upcoming for item in choices) else "미등록"
+    return (f"COST_LIMIT_REACHED · 이번 달 분 예산 소진으로 예약 자동 비활성화 · {upcoming} 승인 "
+            f"{ready} · {time_pair(approval_expiry(now))} 이후 Workflow를 다시 활성화하세요")
+
+
+def main(env=None, phase="all"):
     env = os.environ if env is None else env
+    mode = "check" if env.get("OCI_RETRY_MODE") == "check" else "apply"
     now = utcnow()
-    deadline = time.monotonic() + 75
-    remaining = None
+    key = run_key(env)
+    started = time.monotonic()
+    choices = load_approvals(env)
+    approval = select_approval(choices, now)
     state = {}
     store = None
+    result = None
     terminal_now = False
-    reserved = False
-    started = time.monotonic()
+    loaded_stop = False
+    unreserved = False
+    unwritable = False
+    report = None
     try:
         store = GitHubState(env)
         state = store.data
-        approval = json.loads(env.get("MONTHLY_APPROVAL") or "{}")
-        allowed, remaining = reserve(state, approval, now)
-        if state.get("halt"):
+        loaded_stop = bool(state.get("halt") or state.get("paused"))
+        if phase in ("all", "gate"):
+            result = gate(store, mode, approval, key, now)
+            if result is None and phase == "gate":
+                write_output(env, proceed="true")
+                return 0
+        if result is not None:
+            pass
+        elif state.get("usage", {}).get("open") != key:
+            # The gate step did not reserve this run; never touch OCI without a reservation.
+            unreserved = True
+            result = "UNKNOWN_ERROR"
+        elif mode == "check":
+            report = Check(env, approval, now)
+            result = report.run()
+        elif loaded_stop:
             result = "STOPPED"
-        elif state.get("paused"):
-            result = "STOPPED"
-        elif not allowed:
+        elif approved_limit(approval, now) is None:
+            # The UTC month changed between the gate step and this step.
             result = "COST_LIMIT_REACHED"
         else:
-            store.save()
-            reserved = True
             target = json.loads(env.get("OCI_TARGET") or "{}")
             validate_target(target)
+            wait, work = script_budgets(env.get("JOB_STARTED_AT"), int(time.time()))
             api = OCI(env)
-            result = Retry(store, api, target, approval, deadline).run()
+            clock = time.monotonic()
+            result = Retry(store, api, target, approval, clock + wait, clock + work).run()
             terminal_now = result in TERMINAL
+    except StateUnwritable:
+        result = "UNKNOWN_ERROR"
+        unwritable = True
     except Halt as error:
         result = error.args[0]
         terminal_now = True
@@ -669,24 +961,86 @@ def main(env=None):
         else:
             result = api_status(error)
             terminal_now = True
-    if store and result != "STOPPED":
-        if terminal_now:
-            state["halt"] = result
-        state["last"] = result
-        if reserved:
-            usage = state["usage"]
-            usage["script_seconds"] = usage.get("script_seconds", 0) + round(time.monotonic() - started)
+    check = mode == "check"
+    if check and terminal_now:
+        # A read-only check never records a halt.
+        result, terminal_now = "CHECK_FAILED", False
+    new_halt = bool(store and terminal_now and result != "STOPPED")
+    if new_halt:
+        state["halt"] = result
+    gate_cost = result == "COST_LIMIT_REACHED" and not terminal_now
+    # Further scheduled runs cannot do useful work until an operator acts, so the workflow
+    # disables its own schedule. A new halt qualifies only once it is saved (checked below).
+    stop = bool(store and not check and (loaded_stop or gate_cost or new_halt))
+    upcoming = reminder_due(choices, now) if store and not check else None
+    remind = bool(upcoming and not stop and result != "STOPPED"
+                  and state.get("approval_reminder") != now.strftime("%Y-%m-%d"))
+    first_request = alert_disable = False
+    if store and not check:
+        if stop:
+            first = state.get("stop_requested")
+            first_request = first is None
+            # A scheduled run after a stop request means the disable call did not take effect.
+            if (first and env.get("GITHUB_EVENT_NAME") == "schedule"
+                    and not state.get("stop_alerted")
+                    and now - datetime.fromisoformat(first) > timedelta(minutes=15)):
+                state["stop_alerted"] = now.isoformat()
+                alert_disable = True
+            state.setdefault("stop_requested", now.isoformat())
+        else:
+            state.pop("stop_requested", None)
+            state.pop("stop_alerted", None)
+    persisted = False
+    if store and "usage" in state and not unwritable:
+        ledger = state["usage"]
+        end = int(time.time())
+        if ledger.get("open") == key:
+            ledger["script_seconds"] = ledger.get("script_seconds", 0) + round(time.monotonic() - started)
+            settle(state, env.get("JOB_STARTED_AT"), end, stop)
+            ledger.pop("open")
+            billed = billed_minutes(env.get("JOB_STARTED_AT"), end) + (STOP_JOB_MINUTES if stop else 0)
+        else:
+            billed = charge(state, env.get("JOB_STARTED_AT"), end, stop)
+        carry_over(state, utcnow(), billed)
+        if check:
+            state["last_check"] = {"at": now.isoformat(), "result": result}
+        elif result != "STOPPED":
+            state["last"] = result
+        if remind:
+            state["approval_reminder"] = now.strftime("%Y-%m-%d")
         try:
             store.save()
+            persisted = True
         except Exception:
             # An old write-ahead record remains authoritative if this update was lost.
-            result = "UNKNOWN_ERROR"
-            terminal_now = True
-    summary(env, state, result, remaining, now)
-    if terminal_now:
-        notify(env, result)
-    return int(terminal_now and result != "SUCCESS")
+            if result != "STOPPED" and not check:
+                result = "UNKNOWN_ERROR"
+                terminal_now = True
+    if new_halt and not persisted:
+        stop = False
+    remaining = None
+    if store and "usage" in state:
+        limit = approved_limit(check_approval(approval, now) if check else approval, now)
+        if limit is not None:
+            remaining = max(0, limit - state["usage"]["minutes"])
+    summary(env, state, result, remaining, now, upcoming, stop,
+            report.items if report is not None else None)
+    if stop:
+        write_output(env, stop="true")
+    if alert_disable:
+        notify(env, "예약 자동 비활성화가 적용되지 않았습니다 · Actions에서 Disable workflow를 직접 "
+                    "선택하세요 · 상태 기록으로 OCI Apply는 계속 차단됩니다")
+    elif terminal_now:
+        notify(env, result + (" · 예약 자동 비활성화" if stop else ""))
+    elif stop and gate_cost and first_request:
+        notify(env, cost_stop_message(choices, approval, now))
+    elif remind:
+        notify(env, f"{upcoming} OCI_MONTHLY_APPROVAL 등록 필요 · 현재 승인 만료 "
+                    f"{time_pair(approval_expiry(now))}")
+    failed = ((terminal_now and result != "SUCCESS") or unreserved or unwritable
+              or result == "CHECK_FAILED")
+    return int(failed)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(phase=sys.argv[1] if len(sys.argv) > 1 else "all"))
