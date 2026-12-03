@@ -47,6 +47,15 @@ QUICK_RESENDS = 1
 QUICK_PAUSE = (60, 120)
 # Time the resend pass needs after the pause: job list, validation, cost check and the request.
 QUICK_MARGIN = 60
+# 1 OCPU / 6 GB fallback: a second Resource Manager stack named core.SMALL_STACK whose only
+# file is deploy/small-stack/main.tf with exactly these bytes. When that stack exists, a run
+# whose 2/12 Apply ended with "Out of host capacity" goes on to a 1/6 Plan and Apply.
+SMALL_MAIN_TF_SHA256 = "b3d6c86e0d1b46ef8f4cc8e2a6564beeff9217fc671440dc6d3dcdefa46a0dde"
+SMALL_NAME = "ai-media-a1-small"
+SMALL_ADDRESS = "oci_core_instance.small"
+SMALL_DIR = "small"
+# Waiting time a run must still have to start the fallback (Plan, validation, Apply).
+SMALL_MIN_SECONDS = 4 * 60
 STALL_AFTER = timedelta(hours=3)
 # An Apply request without a job id is the one record that can hold every later attempt back.
 STALL_AFTER_UNSEEN_APPLY = timedelta(hours=1)
@@ -76,6 +85,7 @@ REASONS = dict(core.REASONS, **{
     "SUBMIT_THROTTLED": "Job 요청이 429로 거절되어 다음 예약 실행에서 같은 요청을 다시 보냅니다.",
     "AUTH_UNAVAILABLE": "Instance Principal 인증서를 받지 못했습니다(메타데이터·네트워크).",
     "TRANSIENT_ERROR": "일시적인 OCI 조회 오류입니다. 제출된 요청이 없어 다음 실행에서 다시 확인합니다.",
+    "SMALL_IN_PROGRESS": "1/6 대체 신청이 진행 중이라 이번 실행은 2/12를 신청하지 않습니다.",
 })
 
 FAILURES = {"STATE_MISSING", "STATE_UNREADABLE", "STATE_CORRUPT", "STATE_UNWRITABLE",
@@ -584,17 +594,24 @@ def summary_lines(state):
             f"429 {row.get('rate', 0)}(연속 최대 {row.get('rate_streak', 0)}) · "
             f"건너뜀 {row.get('cooldown', 0)} · 즉시 재신청 {row.get('quick', 0)} · "
             f"Plan 재사용 {row.get('reuses', 0)}"
-            f"(실패 {row.get('reuse_failed', 0)}) · 마지막 결과 {row.get('last', '없음')}"
+            f"(실패 {row.get('reuse_failed', 0)}) · "
+            + (f"1/6 Apply {row.get('small_applies', 0)}(용량 부족 {row.get('small_capacity', 0)}) · "
+               if "small_applies" in row else "")
+            + f"마지막 결과 {row.get('last', '없음')}"
             + (f"\n시간대별 Apply {day[5:]} · {by_hour}" if by_hour else ""))
     return lines
 
 
-def execute(env, store, target, approval, since, started):
-    """Returns (result, terminal, kind) where kind marks retryable error streaks."""
+def execute(env, store, target, approval, since, started, stack_id=None, keep=None):
+    """Returns (result, terminal, kind) where kind marks retryable error streaks. `keep`, a
+    dict, receives the API object so that the fallback lookup needs no second client."""
     state = store.data
-    oci_env = {"OCI_AUTH": "instance_principal", "OCI_STACK_ID": env["OCI_STACK_ID"]}
+    oci_env = {"OCI_AUTH": "instance_principal",
+               "OCI_STACK_ID": stack_id or env["OCI_STACK_ID"]}
     try:
         api = make_api(oci_env, started + WORK_SECONDS)
+        if keep is not None:
+            keep["api"] = api
         runner = BoundedRetry(store, api, target, approval, started + WAIT_SECONDS,
                               started + WORK_SECONDS, foreign_since=since,
                               plan_reuse=plan_reuse(env, state))
@@ -623,6 +640,123 @@ def execute(env, store, target, approval, since, started):
             return ("JOB_IN_PROGRESS" if state.get("pending") else "TRANSIENT_ERROR"), False, \
                 "transient"
         return core.api_status(error), True, None
+
+
+def small_target(target):
+    """The 1/6 target: the main target's compartment, AD, subnet and SSH key, its own name and
+    address, the newest Ubuntu image (checked by name), and the pinned main.tf."""
+    return dict(target, name=SMALL_NAME, address=SMALL_ADDRESS, small=True, standalone=True,
+                image_from_plan=True, main_tf_sha256=SMALL_MAIN_TF_SHA256)
+
+
+def find_small_stack(env, started, api=None):
+    """OCID of the one ACTIVE stack named core.SMALL_STACK in the main stack's compartment, or
+    None. Read calls only; any error means no fallback in this run."""
+    try:
+        api = api or make_api({"OCI_AUTH": "instance_principal",
+                               "OCI_STACK_ID": env["OCI_STACK_ID"]}, started + WAIT_SECONDS)
+        compartment = api.rm.get_stack(env["OCI_STACK_ID"]).data.compartment_id
+        stacks = [stack for stack in api.pages(api.rm.list_stacks, compartment_id=compartment,
+                                               display_name=core.SMALL_STACK)
+                  if stack.lifecycle_state == "ACTIVE" and stack.display_name == core.SMALL_STACK]
+    except Exception as error:
+        print(f"small_lookup error {core.describe_error(error)}")
+        return None
+    if len(stacks) != 1 or not str(stacks[0].id).startswith("ocid1.ormstack."):
+        print(f"small_lookup found={len(stacks)}")
+        return None
+    return stacks[0].id
+
+
+class Fallback:
+    """The 1/6 fallback, with its own state file (small/state.json) so that its pending
+    request, binding and counters never mix with the 2/12 ones. Its own halts turn only the
+    fallback off (main state "small_off"); its success ends the whole retry."""
+
+    def __init__(self, env, paths, state):
+        self.env, self.paths, self.state = env, paths, state
+        self.directory = paths.state / SMALL_DIR
+        self.store = None
+        self.stack_id = None
+        self.ran = False
+        self.keep = {}
+
+    def allowed(self):
+        setting = str(self.env.get("OCI_RETRY_SMALL", "1")).strip().lower()
+        return setting not in REUSE_OFF_VALUES and not self.state.get("small_off")
+
+    def open(self):
+        """The fallback's own state; made once, never silently made again after that."""
+        if self.store is not None:
+            return self.store
+        path = self.directory / "state.json"
+        if not path.exists() and not self.state.get("small_store"):
+            self.directory.mkdir(mode=0o700, exist_ok=True)
+            write_atomic(path, b'{"version": 1}\n')
+            self.state["small_store"] = core.timestamp()
+        self.store = LocalState(self.directory, cleanup=True)
+        return self.store
+
+    def existing(self):
+        """The fallback's state when it was ever made, else None (no file read error)."""
+        if not self.state.get("small_store"):
+            return None
+        return self.open()
+
+    def busy(self):
+        """True while a 1/6 Apply request or new instance is not finished: no 2/12 Apply then."""
+        store = self.existing()
+        data = store.data if store else {}
+        pending = data.get("pending") or {}
+        return pending.get("operation") == "APPLY" or bool(data.get("instance_seen_at"))
+
+    def has_pending(self):
+        store = self.existing()
+        return bool(store and (store.data.get("pending") or store.data.get("instance_seen_at")))
+
+    def run(self, target, approval, since, started, clock):
+        """One bounded 1/6 pass. Returns its result, or None when it did not run."""
+        if self.ran or not self.allowed():
+            return None
+        main_pending = self.state.get("pending") or {}
+        if main_pending.get("operation") == "APPLY" or self.state.get("instance_seen_at"):
+            return None
+        if clock() + SMALL_MIN_SECONDS > started + WAIT_SECONDS:
+            print("small skipped=time")
+            return None
+        self.stack_id = self.stack_id or find_small_stack(self.env, started, self.keep.get("api"))
+        if not self.stack_id:
+            return None
+        self.ran = True
+        store = self.open()
+        data = store.data
+        before = counters(data)
+        result, terminal, kind = execute(self.env, store, small_target(target), approval, since,
+                                         started, stack_id=self.stack_id)
+        data["last"] = result
+        data["last_finished_at"] = core.utcnow().isoformat()
+        if terminal and result != "SUCCESS":
+            data["halt"] = result
+            self.state["small_off"] = {"code": result, "at": core.timestamp()}
+        store.save()
+        after = counters(data)
+        print(f"small result={result} applies={after['attempts'] - before['attempts']} "
+              f"pending={(data.get('pending') or {}).get('operation', '-')}")
+        self.note(result, after["attempts"] - before["attempts"])
+        return result
+
+    def note(self, result, applies):
+        day = (core.utcnow() + KST).strftime("%Y-%m-%d")
+        daily = self.state.get("daily") if isinstance(self.state.get("daily"), dict) else {}
+        row = dict(daily.get(day) or {})
+        row["small_applies"] = row.get("small_applies", 0) + applies
+        row["small_capacity"] = row.get("small_capacity", 0) + (result in CAPACITY_RESULTS)
+        daily[day] = row
+        self.state["daily"] = {key: daily[key] for key in sorted(daily)[-DAILY_KEPT:]}
+
+    def server(self):
+        store = self.existing()
+        return (store.data.get("server") if store else None)
 
 
 def state_failure(env, paths, code, now):
@@ -718,7 +852,34 @@ def locked_run(env, paths, now, started, clock):
         return state_failure(env, paths, "STATE_UNWRITABLE", now)
 
     before = counters(state)
-    result, terminal, kind = execute(env, store, target, approval, since, started)
+    fallback = Fallback(env, paths, state)
+    small = None
+    try:
+        if fallback.allowed() and fallback.has_pending():
+            # A 1/6 request from an earlier run is finished first.
+            small = fallback.run(target, approval, since, started, clock)
+        if small == "SUCCESS":
+            result, terminal, kind = "SUCCESS", True, None
+        elif fallback.busy():
+            result, terminal, kind = "SMALL_IN_PROGRESS", False, None
+        else:
+            result, terminal, kind = execute(env, store, target, approval, since, started,
+                                             keep=fallback.keep)
+            if result in CAPACITY_RESULTS and fallback.allowed():
+                small = fallback.run(target, approval, since, started, clock)
+                if small == "SUCCESS":
+                    result, terminal, kind = "SUCCESS", True, None
+    except StateError as error:
+        # The fallback's own file cannot be read or written. A 1/6 Apply it may record could
+        # be unseen, so no 2/12 request goes out either (fail closed), as for the main file.
+        print(f"small state_error {error.code}")
+        try:
+            store.save()
+        except StateError:
+            pass
+        return state_failure(env, paths, error.code, now)
+    if result == "SUCCESS" and small == "SUCCESS":
+        state["server"] = fallback.server()
     finished = core.utcnow()
     tally(state, now, before, result)
     stalled = stall(state, now, since, before)
@@ -763,6 +924,10 @@ def locked_run(env, paths, now, started, clock):
                   "확인: sudo oci-retryctl status", state)
     elif kind == "rate" and state["rate_limit"]["strikes"] == STREAK_ALERT:
         send(env, "RATE_LIMITED · 429가 연속되어 대기 시간을 늘렸습니다", state)
+    elif (state.get("small_off") or {}).get("code") and not state["small_off"].get("alerted"):
+        state["small_off"]["alerted"] = True
+        send(env, f"SMALL_OFF · 1/6 대체 신청 중단 · {state['small_off']['code']} · "
+                  "2/12 재시도는 계속합니다", state)
     elif result == "REUSE_FAILED":
         reuse = state.get("reuse") or {}
         send(env, f"REUSE_FAILED · 다시 쓴 Plan의 Apply 실패 · {reuse.get('last_error', '-')} · "
@@ -864,6 +1029,9 @@ def status_lines(env, paths, now):
         pending = state.get("pending")
         lines.append("대기 요청 · " + pending_text(pending))
         lines.append("Plan 재사용 · " + reuse_text(state))
+        off = state.get("small_off") if isinstance(state.get("small_off"), dict) else {}
+        lines.append("1/6 대체 신청 · " + (f"꺼짐({off.get('code')} · {str(off.get('at', ''))[:16]} UTC)"
+                                       if off else f"켜짐(Stack {core.SMALL_STACK}가 있을 때)"))
         lines.extend(summary_lines(state))
         if state.get("server"):
             server = state["server"]
