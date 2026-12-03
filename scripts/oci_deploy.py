@@ -179,6 +179,9 @@ CHAT_RE = re.compile(r"-?\d{5,16}")
 # starts well after this run has finished.
 RETRY_INTERVAL_MIN = 20
 BOUNDARY_GUARD_S = 180
+# deactivate: how long a run already in progress may finish on its own before it is stopped.
+DEACTIVATE_WAIT_S = 14 * 60
+DEACTIVATE_POLL_S = 20
 BOUNDARY_SETTLE_S = 75
 
 
@@ -2556,11 +2559,25 @@ class Deployment:
         check, Telegram or approval. Jobs OCI has already accepted are not cancelled."""
         code, output = remote.run("sudo -n oci-retryctl disable", timeout=120)
         self.show("oci-retryctl disable", output or b"")
-        _, service = remote.run("systemctl is-active oci-retry.service", timeout=30)
-        if (service or b"").strip() in (b"active", b"activating"):
+        def running():
+            _, service = remote.run("systemctl is-active oci-retry.service", timeout=30)
+            return (service or b"").strip() in (b"active", b"activating")
+        # The timer is off now, so no new run starts. A run already going is let finish on its
+        # own (the unit stops it at 15 minutes anyway): cutting it leaves the unit failed and
+        # a half-done record (2026-12-03: a Plan record that later held activation back).
+        waited = 0
+        busy = running()
+        while busy and waited < DEACTIVATE_WAIT_S:
+            self.sleep(DEACTIVATE_POLL_S)
+            waited += DEACTIVATE_POLL_S
+            busy = running()
+        if busy:
             stop_code, stopped = remote.run("sudo -n oci-retryctl stop-now", timeout=120)
             self.show("oci-retryctl stop-now", stopped or b"")
-            self.log("진행 중이던 실행", f"종료 요청(exit {stop_code}) · 새 Plan·Apply를 제출하지 못하게 함 · "
+            self.log("진행 중이던 실행", f"{waited}초 기다려도 끝나지 않아 종료 요청(exit {stop_code}) · "
+                                  "새 Plan·Apply를 제출하지 못하게 함 · 이미 OCI에 접수된 Job은 취소되지 않음")
+        elif waited:
+            self.log("진행 중이던 실행", f"스스로 끝남 · {waited}초 기다림 · 기록 정상 저장 · "
                                   "이미 OCI에 접수된 Job은 취소되지 않음")
         else:
             self.log("진행 중이던 실행", "없음")
