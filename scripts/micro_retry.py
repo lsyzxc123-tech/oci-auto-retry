@@ -37,9 +37,16 @@ MIN_FREE_MB = 50
 AUTH_UNAVAILABLE_LIMIT = 3
 STREAK_ALERT = 3
 COOLDOWN_MINUTES = (20, 40, 80, 120)
-# After consecutive 429 answers to a Plan or Apply request: the first is retried at the next scheduled
-# run, later ones skip one, two, then five runs (the timer fires every 20 minutes).
-SUBMIT_COOLDOWN_MINUTES = (0, 30, 50, 110)
+# After consecutive runs whose Plan or Apply request ended with 429: no scheduled run is skipped
+# (12-02~03 the old 30/50/110-minute waits skipped 13 runs while 429 stayed near 70% at any
+# spacing). Only a long streak, six runs in a row, still waits 50 minutes (two runs) as a brake.
+SUBMIT_COOLDOWN_MINUTES = (0, 0, 0, 0, 0, 50)
+# An Apply request refused with 429 is sent once more inside the same run, as the same request
+# (same name and retry token), after 60-120 seconds and every pre-submit check again.
+QUICK_RESENDS = 1
+QUICK_PAUSE = (60, 120)
+# Time the resend pass needs after the pause: job list, validation, cost check and the request.
+QUICK_MARGIN = 60
 STALL_AFTER = timedelta(hours=3)
 # An Apply request without a job id is the one record that can hold every later attempt back.
 STALL_AFTER_UNSEEN_APPLY = timedelta(hours=1)
@@ -66,7 +73,7 @@ REASONS = dict(core.REASONS, **{
     "RATE_LIMITED": "OCI API 요청 한도(429)로 이번 실행을 중단하고 대기 시간을 늘렸습니다.",
     "COOLDOWN": "429 이후 대기 시간이라 OCI를 호출하지 않습니다.",
     "STALLED": "ACTIVE인데 Plan 제출이 오래 없습니다.",
-    "SUBMIT_THROTTLED": "Job 요청이 429로 거절되어 이후 예약 실행에서 같은 요청을 다시 보냅니다.",
+    "SUBMIT_THROTTLED": "Job 요청이 429로 거절되어 다음 예약 실행에서 같은 요청을 다시 보냅니다.",
     "AUTH_UNAVAILABLE": "Instance Principal 인증서를 받지 못했습니다(메타데이터·네트워크).",
     "TRANSIENT_ERROR": "일시적인 OCI 조회 오류입니다. 제출된 요청이 없어 다음 실행에서 다시 확인합니다.",
 })
@@ -348,26 +355,58 @@ class BoundedRetry(core.Retry):
     foreign_prefix = core.GITHUB_PREFIX
     poll_seconds = POLL_SECONDS
 
-    def __init__(self, *args, foreign_since=None, **kwargs):
+    def __init__(self, *args, foreign_since=None, sleep=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.foreign_since = foreign_since
         self.submitted = set()
+        self.quick_resends = 0
+        self._sleep = sleep
 
     def submit(self, operation, plan_id=None, resend=None):
         # Checked before Retry.submit writes the pending record, so no phantom request remains.
-        # A request sent again counts like any other: one Plan and one Apply per run.
+        # A request sent again counts like any other: one Plan and one Apply per run. The one
+        # exception is the quick resend below, which may send the refused Apply once more.
         if operation in self.submitted:
             raise RunLimit(operation)
         self.submitted.add(operation)
         return super().submit(operation, plan_id, resend)
 
     def run(self):
+        while True:
+            try:
+                return self.bounded_run()
+            except core.Throttled:
+                if not self.quick_resend_due():
+                    raise
+
+    def bounded_run(self):
         try:
             return super().run()
         except RunLimit:
             pending = self.state.get("pending") or {}
             return ("CAPACITY_REPLANNED" if pending.get("operation") == "PLAN"
                     else "CAPACITY_UNAVAILABLE")
+
+    def quick_resend_due(self):
+        """After an Apply request was refused with 429: wait 60-120 seconds and allow that same
+        request once more in this run. The next pass repeats every check (inventory, job list,
+        the Plan still being the newest job, validation, cost) before it is sent. Only an Apply,
+        only once, and only when the pause and the pass fit inside the run's waiting time."""
+        pending = self.state.get("pending") or {}
+        if (pending.get("operation") != "APPLY" or pending.get("id") or pending.get("external")
+                or not pending.get("throttled") or self.quick_resends >= QUICK_RESENDS):
+            return False
+        pause = random.uniform(*QUICK_PAUSE)
+        if not self.available(pause + QUICK_MARGIN):
+            print(f"quick_resend skipped=time pause={round(pause)}s")
+            return False
+        self.quick_resends += 1
+        self.state["quick_resends"] = self.state.get("quick_resends", 0) + 1
+        print(f"quick_resend operation=APPLY name={core.tail(pending['name'])} "
+              f"pause={round(pause)}s")
+        (self._sleep or time.sleep)(pause)
+        self.submitted.discard("APPLY")
+        return True
 
 
 class Alerts:
@@ -423,7 +462,7 @@ CAPACITY_RESULTS = ("CAPACITY_UNAVAILABLE", "CAPACITY_REPLANNED")
 
 def counters(state):
     return {key: state.get(key, 0) for key in ("plans", "attempts", "submit_429", "created",
-                                               "reuses", "reuse_failed")}
+                                               "reuses", "reuse_failed", "quick_resends")}
 
 
 def plan_reuse(env, state):
@@ -457,7 +496,8 @@ def tally(state, now, before, result):
     row = dict(daily.get(day) or {})
     after = counters(state)
     for name, key in (("plans", "plans"), ("applies", "attempts"), ("rate", "submit_429"),
-                      ("reuses", "reuses"), ("reuse_failed", "reuse_failed")):
+                      ("reuses", "reuses"), ("reuse_failed", "reuse_failed"),
+                      ("quick", "quick_resends")):
         row[name] = row.get(name, 0) + max(0, after[key] - before[key])
     sent = max(0, after["attempts"] - before["attempts"])
     if sent:
@@ -542,7 +582,8 @@ def summary_lines(state):
             f"요약 {day}(KST) · 실행 {row.get('runs', 0)}회 · Plan 제출 {row.get('plans', 0)} · "
             f"Apply 제출 {row.get('applies', 0)} · 용량 부족 {row.get('capacity', 0)} · "
             f"429 {row.get('rate', 0)}(연속 최대 {row.get('rate_streak', 0)}) · "
-            f"건너뜀 {row.get('cooldown', 0)} · Plan 재사용 {row.get('reuses', 0)}"
+            f"건너뜀 {row.get('cooldown', 0)} · 즉시 재신청 {row.get('quick', 0)} · "
+            f"Plan 재사용 {row.get('reuses', 0)}"
             f"(실패 {row.get('reuse_failed', 0)}) · 마지막 결과 {row.get('last', '없음')}"
             + (f"\n시간대별 Apply {day[5:]} · {by_hour}" if by_hour else ""))
     return lines
@@ -730,9 +771,10 @@ def locked_run(env, paths, now, started, clock):
                      if reuse.get("off") else ""), state)
     elif stalled:
         send(env, stalled, state)
-    elif throttles == STREAK_ALERT:
-        send(env, f"SUBMIT_THROTTLED · Job 요청 429가 {throttles}회 연속 · 재시도 간격을 늘렸습니다",
-             state)
+    elif throttles in (STREAK_ALERT, len(SUBMIT_COOLDOWN_MINUTES)):
+        send(env, f"SUBMIT_THROTTLED · Job 요청 429가 {throttles}회 연속"
+                  + (" · 재시도 간격을 늘렸습니다" if state["submit_throttle"].get("until")
+                     else " · 다음 예약 실행에서 다시 보냅니다"), state)
     elif streak == STREAK_ALERT:
         send(env, f"TRANSIENT_ERROR · OCI 조회 오류 {streak}회 연속 · 제출된 요청 없음", state)
     if not terminal:
