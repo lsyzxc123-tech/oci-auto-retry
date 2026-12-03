@@ -269,7 +269,7 @@ sudo oci-retryctl status                          # 상태 요약
   - 확인하지 못하거나 일회용 키가 여전히 접속되면 `oci-retryctl disable`로 되돌립니다.
 - **원격 중단(deactivate)**: `mode=dry-run` + `plan=deactivate`로 해시를 받고, `mode=deactivate` + `plan_sha256`으로 실행합니다.
   - 필요한 것은 대상 Micro뿐입니다. 비용·점검·Telegram·승인 상태가 중단을 막지 않습니다.
-  - `oci-retryctl disable`로 타이머를 끄고 활성화 기록을 지웁니다. 실행 중인 재시도가 있으면 `stop-now`로 종료해 새 Plan·Apply 제출을 막습니다.
+  - `oci-retryctl disable`로 타이머를 끄고 활성화 기록을 지웁니다. 실행 중인 재시도가 있으면 스스로 끝나기를 최대 14분(20초 간격 확인) 기다리고, 그래도 돌고 있으면 `stop-now`로 종료합니다. 타이머는 먼저 꺼지므로 새 실행은 시작되지 않습니다(중간에 끊으면 unit이 failed로 남고 Plan 기록이 남던 문제, 2026-12-03).
   - **이미 OCI에 접수된 Job은 취소되지 않습니다.** 진행 중인 Job 수를 조회해 보고만 합니다.
   - 타이머·서비스·활성화 기록을 다시 확인합니다. 반복 실행해도 결과가 같습니다.
 - **운영 중 프로그램 갱신(update)**: `mode=dry-run` + `plan=update`로 해시를 받고, `mode=update` + `plan_sha256`으로 실행합니다. 활성화 상태가 `ACTIVE`여도 됩니다.

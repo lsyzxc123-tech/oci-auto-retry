@@ -386,6 +386,25 @@ class DeactivateTests(unittest.TestCase):
         third = stop_run(fake2)                               # and once more on the same server
         self.assertEqual(third[4:], (0, None))
 
+    def test_run_in_progress_is_let_finish_on_its_own(self):
+        fake = FakeMicro(resume=True, timer="enabled")
+        fake.service_state = "active"
+        original = fake.run
+        checks = []
+
+        def run(command, stdin=None, timeout=600):
+            if command == "systemctl is-active oci-retry.service":
+                checks.append(1)
+                if len(checks) >= 4:                  # the run ends by itself after 3 waits
+                    fake.service_state = "inactive"
+            return original(command, stdin, timeout)
+        fake.run = run
+        d, dep, fake, instance, code, error = stop_run(fake)
+        self.assertEqual((code, error), (0, None), dry.text(d)[-1500:])
+        self.assertNotIn("sudo -n oci-retryctl stop-now", fake.commands)
+        self.assertIn("진행 중이던 실행 · 스스로 끝남 · 60초 기다림", dry.text(d))
+        self.assertEqual(fake.activation_state(), "DISABLED")
+
     def test_run_in_progress_is_stopped_but_accepted_jobs_are_not_cancelled(self):
         fake = FakeMicro(resume=True, timer="enabled")
         fake.service_state = "active"
@@ -396,6 +415,7 @@ class DeactivateTests(unittest.TestCase):
         self.assertEqual((code, error), (0, None), dry.text(d)[-1500:])
         self.assertIn("sudo -n oci-retryctl stop-now", fake.commands)
         report = dry.text(d)
+        self.assertIn(f"{deploy.DEACTIVATE_WAIT_S}초 기다려도 끝나지 않아 종료 요청", report)
         self.assertIn("이미 OCI에 접수된 Job은 취소되지 않음", report)
         self.assertIn("진행 중인 OCI Job · 1건 · 타이머를 꺼도 취소되지 않고 OCI에서 끝까지 진행됩니다", report)
         self.assertIn("Job · APPLY · IN_PROGRESS", report)
