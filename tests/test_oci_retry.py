@@ -334,6 +334,29 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(server["state"], "RUNNING")
         self.assertIsNone(server["ip"])
 
+    def test_public_ip_address_is_never_recorded(self):
+        api = object.__new__(retry.OCI)
+        api.stack_id, api.rm, api.compute, api.storage, api.network = (
+            "stack", Mock(), Mock(), Mock(), Mock())
+        terraform_state = {"version": 4, "resources": [
+            {"mode": "managed", "type": "oci_core_instance", "name": "arm",
+             "instances": [{"attributes": {"id": "instance"}}]}]}
+        api.rm.get_stack_tf_state.return_value.data = json.dumps(terraform_state)
+        api.compute.list_boot_volume_attachments.return_value = NS(
+            data=[NS(lifecycle_state="ATTACHED", boot_volume_id="boot")], next_page=None)
+        api.storage.get_boot_volume.return_value.data = NS(size_in_gbs=100)
+        api.compute.list_vnic_attachments.return_value = NS(
+            data=[NS(lifecycle_state="ATTACHED", vnic_id="vnic")], next_page=None)
+        api.network.get_vnic.return_value.data = NS(is_primary=True, subnet_id=TARGET["subnet"],
+                                                   public_ip="203.0.113.7")
+        instance = NS(id="instance", compartment_id=TARGET["compartment"],
+                      availability_domain=TARGET["ad"], image_id=TARGET["image"],
+                      shape=retry.SHAPE, shape_config=NS(ocpus=2, memory_in_gbs=12),
+                      display_name="arm", time_created=retry.utcnow())
+        server = api.inspect_instance(instance, TARGET)
+        self.assertNotIn("203.0.113.7", json.dumps(server))
+        self.assertEqual(server["ip"], "할당됨")
+
 
 class FakeServiceError(Exception):
     def __init__(self, status, code):
