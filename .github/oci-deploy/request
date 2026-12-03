@@ -1,3 +1,3 @@
-mode=update
-plan_sha256=ffdee09ea9aac752a24a50e79a7678d9be41931842640e9177c4379ebe023230
-approved=2026-12-03 KST program update while disabled (429 quick-resend, release 5eb2fd502ff9), user approved 22:41 KST, one run
+mode=dry-run
+plan=activate
+approved=2026-12-03 KST read-only dry-run of the activate plan (hash only) after the update to release 5eb2fd502ff9
