@@ -365,7 +365,7 @@ class OCI:
                     addresses.append(vnic.public_ip)
         require(len(addresses) == 1, "ALREADY_EXISTS")
         return {"name": instance.display_name, "region": REGION, "ocpus": 2, "ram_gb": 12,
-                "boot_gb": 100, "ip": addresses[0], "state": "RUNNING",
+                "boot_gb": 100, "ip": "할당됨" if addresses[0] else None, "state": "RUNNING",  # 실제 주소는 공개 저장소에 남기지 않는다
                 "created_at": instance.time_created.isoformat(), "confirmed_at": timestamp()}
 
 
@@ -618,7 +618,7 @@ def summary(env, state, result, remaining, now):
     if server:
         lines += [f"- 서버 · {server['name']} · {server['region']} · {server['state']}",
                   f"- 사양 · {server['ocpus']} OCPU / {server['ram_gb']} GB / {server['boot_gb']} GB",
-                  f"- 공인 IP · {server['ip'] or '미할당'}",
+                  f"- 공인 IP · {server['ip'] or '미할당'} (주소는 OCI 콘솔에서 확인)",
                   f"- 인스턴스 생성 시각 · {time_pair(datetime.fromisoformat(server['created_at']))}",
                   f"- RUNNING 확인 시각 · {time_pair(datetime.fromisoformat(server['confirmed_at']))}"]
     text = "\n".join(lines) + "\n"
