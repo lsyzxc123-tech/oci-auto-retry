@@ -1,3 +1,3 @@
-mode=dry-run
-plan=update
-approved=2026-12-04 KST read-only dry-run of the update plan (hash only) to install the PLAN-release command (PR #11)
+mode=update
+plan_sha256=56937e697fd169d91af8a1b1dadffe40badcc1b96aa7b69e05c5631461478306
+approved=2026-12-04 KST program update while disabled to install the PLAN-release command, part of the user-approved release-and-activate (00:24 KST), one run
