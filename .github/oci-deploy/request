@@ -1,3 +1,3 @@
-mode=dry-run
-plan=release-pending
-approved=2026-12-04 KST read-only dry-run of the release-pending plan (hash only) for the PLAN record left by the deactivation
+mode=release-pending
+plan_sha256=58c6400e74b7d9371e51fdb54154adad717a507f934e61e34f95b90294abad2b
+approved=2026-12-04 KST release of the leftover PLAN record, user approved 00:24 KST, one run
