@@ -1,3 +1,3 @@
-mode=dry-run
-plan=update
-approved=2026-12-03 KST read-only dry-run of the update plan (hash only) for the 429 quick-resend bundle (PR #7), user said 22:38 KST to merge and deploy
+mode=deactivate
+plan_sha256=cf0657b4fd07cbecfaca8d54ffbc6b613571c59ce6aef05a611c3eed5c38938d
+approved=2026-12-03 KST deactivation before the 429 quick-resend update (release 5eb2fd502ff9), user approved 22:41 KST, one run
