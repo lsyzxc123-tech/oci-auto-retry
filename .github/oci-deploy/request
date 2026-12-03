@@ -1,3 +1,3 @@
-mode=deactivate
-plan_sha256=e6199f5fad74210f6a7bd857c364f02ab4ea2e5e427761eadd07fe73da538195
-approved=2026-12-03 KST deactivation before the 1/6 fallback update (release 109265a7645c), user pre-approved 23:31 KST, one run
+mode=update
+plan_sha256=f54605c728163fe1352046ba82d114e05e42cda56a604a574687cc43f5e9d64f
+approved=2026-12-03 KST program update while disabled (1/6 fallback, release 109265a7645c), user pre-approved 23:31 KST, one run
