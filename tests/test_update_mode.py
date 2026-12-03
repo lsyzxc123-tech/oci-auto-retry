@@ -154,7 +154,7 @@ class PlanTests(unittest.TestCase):
         update = plan["update"]
         self.assertEqual((update["run_lock"], update["retry_service_must_be"],
                           update["stack_jobs_in_progress_must_be"]),
-                         ("/var/lib/oci-retry/lock", "inactive", 0))
+                         ("/var/lib/oci-retry/lock", "inactive or failed (stopped)", 0))
         self.assertFalse(update["starts_plan_or_apply"] or update["forces_a_run"])
         self.assertIn("/etc/oci-retry/activation.json", update["kept_records"])
         self.assertIn("/etc/oci-retry/approval.json", update["kept_records"])
@@ -219,6 +219,16 @@ class UpdateTests(unittest.TestCase):
             self.assertIn("이전 버전 · 그대로임", run.report) if "갱신 실패 처리" in run.report else None
             self.assertFalse(any("oci-retryctl disable" in c for c in run.fake.commands))
             self.assertTrue(run.fake.revoked)
+
+    def test_retry_unit_left_failed_by_a_stopped_run_does_not_block_the_update(self):
+        """2026-12-03: deactivate stopped a run in progress and the unit stayed "failed"."""
+        stopped = LiveMicro(active=False)
+        stopped.service_state = "failed"
+        run = update_run(stopped)
+        self.assertEqual((run.code, run.error), (0, None), run.report[-2500:])
+        self.assertIn("갱신 직전 · 재시도 서비스 failed · 진행 중 Stack Job 0건", run.report)
+        self.assertEqual(len(installs(stopped)), 1)
+        self.assertEqual(stopped.activation_state(), "DISABLED")
 
     def test_unreadable_state_means_nothing_is_installed(self):
         fake = LiveMicro()

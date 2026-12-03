@@ -142,6 +142,8 @@ VERIFY_CONSOLE = {"name": "oci-retry-hostkeys", "waits_s": [0, 300, 300],
 #   release-pending  one use: on a DISABLED Micro, removes one Apply request OCI never accepted
 #   update         verify for a Micro that may be ACTIVE: idle retry, run lock, records kept,
 #                  previous release restored (or the retry stopped) when it cannot be confirmed
+# `systemctl is-active` answers for a retry service that is not running.
+STOPPED_SERVICE = ("inactive", "failed")
 CHECK_ONLY_MODES = ("verify", "telegram-test", "activate", "approve", "update")
 # Plans that need only the Micro itself: their pre-check reads nothing else, so cost, jobs in
 # progress or the Stack's state can neither block them nor be touched by them.
@@ -1117,7 +1119,7 @@ class Deploy:
                     "server:on failure only, previous release restored under the run lock",
                     "server:on failure only and when that cannot be confirmed, oci-retryctl disable"]
                 plan["update"] = {
-                    "run_lock": RUN_LOCK, "retry_service_must_be": "inactive",
+                    "run_lock": RUN_LOCK, "retry_service_must_be": "inactive or failed (stopped)",
                     "stack_jobs_in_progress_must_be": 0, "boundary_guard_s": BOUNDARY_GUARD_S,
                     "kept_records": list(KEPT_RECORDS) + ["/etc/oci-retry/env (mode, owner, size)"],
                     "kept_state": ["activation state", "timer enabled/active"],
@@ -2673,7 +2675,9 @@ class Deployment:
         service = (service or b"").decode("utf-8", errors="replace").strip()
         active = self.jobs_in_progress()
         self.log("갱신 직전", f"재시도 서비스 {service or '확인 불가'} · 진행 중 Stack Job {active}건")
-        if service != "inactive" or active:
+        # "failed" is a stopped unit too: deactivate stops a run that was in progress, and
+        # systemd then keeps the unit failed until it starts again. install.sh holds the run lock.
+        if service not in STOPPED_SERVICE or active:
             raise Stop("재시도가 실행 중이거나 진행 중인 Stack Job이 있습니다 · 아무것도 바꾸지 않음")
         try:
             self.stage("6 설치(install.sh가 실행 잠금을 쥔 채 진행 · 설정·IAM 변경 없음)")
