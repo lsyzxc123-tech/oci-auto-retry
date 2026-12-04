@@ -1,3 +1,3 @@
-mode=release-pending
-plan_sha256=f2bb5cb5ac4021915d85a4d5f40e9a6bd06c21d87e2684587a662fc25250dc43
-approved=2026-12-05 KST release of the 429-refused 2/12 APPLY record, user approved 00:53 KST, one run
+mode=dry-run
+plan=activate
+approved=2026-12-05 KST read-only dry-run of the activate plan (hash only) after the APPLY record release
