@@ -1,3 +1,3 @@
-mode=update
-plan_sha256=7ee698783b55f16110a4576629420bce8b0678289353469fc0e3602baa803b85
-approved=2026-12-05 KST program update while disabled (release d2b8371d3a45), user approved 00:33 KST, one run
+mode=dry-run
+plan=release-pending
+approved=2026-12-05 KST read-only dry-run of release-pending (hash only) for the 429-refused 2/12 APPLY record left at deactivation
