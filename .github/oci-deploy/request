@@ -1,3 +1,3 @@
-mode=dry-run
-plan=activate
-approved=2026-12-05 KST read-only dry-run of the activate plan (hash only) after the APPLY record release
+mode=activate
+plan_sha256=2217e8d3324a1af2249fc0c6e1c9ff254566955f414fa22ead54a3e8c63127dd
+approved=2026-12-05 KST activation of release d2b8371d3a45, user approved 00:53 KST, one run
