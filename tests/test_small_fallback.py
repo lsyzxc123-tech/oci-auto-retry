@@ -228,18 +228,27 @@ class FallbackTests(mr.MicroCase):
         self.assertIn("result=SMALL_IN_PROGRESS", self.last_line())
         self.assertEqual(len(self.small.sent("APPLY")), 1)        # never sent again
 
-    def test_one_by_six_request_from_the_last_run_is_finished_first(self):
+    def test_one_by_six_apply_refused_with_429_does_not_hold_two_by_twelve_back(self):
+        """2026-12-04 03-08 KST: a 429-refused 1/6 Apply kept 2/12 out of every run."""
         self.small.refuse_by = {"APPLY": [mr.throttle()]}
-        self.run_once()                                            # small Apply 429
+        self.run_once()                                            # run 1: small Apply 429
         self.assertTrue(self.small_state()["pending"]["throttled"])
         self.small.refuse_by = {}
-        self.run_once(after=20)
-        self.assertEqual(self.targets[2].get("small"), True)      # small first
+        self.run_once(after=20)                                    # run 2: 2/12 goes, 1/6 rests
+        self.assertEqual(len(self.main.sent("APPLY")), 2)
+        self.assertNotIn("SMALL_IN_PROGRESS", self.output.getvalue())
+        self.assertIn("small skipped=every", self.output.getvalue())
+        self.assertEqual(len(self.small.sent("APPLY")), 1)
+        self.run_once(after=20)                                    # run 3: 1/6 resent first
+        self.assertTrue(self.targets[-2].get("small"))
         self.assertEqual(self.small.sent("APPLY")[0], self.small.sent("APPLY")[1])
-        self.assertEqual(self.small_state()["last"], "CAPACITY_REPLANNED")  # next 1/6 Plan out
-        self.assertEqual(self.small_state()["pending"]["operation"], "PLAN")
-        self.assertEqual(self.targets[3].get("small", False), False)  # then 2/12 (a Plan does
-        self.assertEqual(len(self.main.sent("APPLY")), 2)             # not hold it back)
+
+    def test_a_new_one_by_six_pass_starts_every_second_run_only(self):
+        for minutes in (0, 20, 20, 20):
+            self.run_once(after=minutes)
+        self.assertEqual(len(self.main.sent("APPLY")), 4)          # 2/12 every run
+        self.assertEqual(len(self.small.sent("PLAN")), 2)          # runs 1 and 3 (and the
+        self.assertEqual(self.output.getvalue().count("small skipped=every"), 2)  # replans)
 
     def test_fallback_halt_turns_only_the_fallback_off_and_alerts_once(self):
         self.small.invalid = True
@@ -265,7 +274,8 @@ class FallbackTests(mr.MicroCase):
         self.run_once()
         with patch.object(micro, "timer_state", return_value="active"):
             self.go("heartbeat")
-        self.assertIn("1/6 Apply 1(용량 부족 1)", self.sent[-1])
+        self.assertIn("1/6 시도 1 · 1/6 Plan 제출 1 · 1/6 Apply 제출 1 · 1/6 429 0 · "
+                      "1/6 용량 부족 1", self.sent[-1])
 
 
 if __name__ == "__main__":
