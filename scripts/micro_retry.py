@@ -56,6 +56,10 @@ SMALL_ADDRESS = "oci_core_instance.small"
 SMALL_DIR = "small"
 # Waiting time a run must still have to start the fallback (Plan, validation, Apply).
 SMALL_MIN_SECONDS = 4 * 60
+# A new 1/6 pass starts at most every this many runs (2026-12-04: one pass per run sent 25
+# Apply requests in a day, most of them refused with 429). An unclear 1/6 Apply is always
+# followed up at once.
+SMALL_EVERY = 2
 STALL_AFTER = timedelta(hours=3)
 # An Apply request without a job id is the one record that can hold every later attempt back.
 STALL_AFTER_UNSEEN_APPLY = timedelta(hours=1)
@@ -595,7 +599,9 @@ def summary_lines(state):
             f"건너뜀 {row.get('cooldown', 0)} · 즉시 재신청 {row.get('quick', 0)} · "
             f"Plan 재사용 {row.get('reuses', 0)}"
             f"(실패 {row.get('reuse_failed', 0)}) · "
-            + (f"1/6 Apply {row.get('small_applies', 0)}(용량 부족 {row.get('small_capacity', 0)}) · "
+            + (f"1/6 시도 {row.get('small_runs', '?')} · 1/6 Plan 제출 {row.get('small_plans', '?')} · "
+               f"1/6 Apply 제출 {row.get('small_applies', 0)} · 1/6 429 {row.get('small_rate', '?')} · "
+               f"1/6 용량 부족 {row.get('small_capacity', 0)} · "
                if "small_applies" in row else "")
             + f"마지막 결과 {row.get('last', '없음')}"
             + (f"\n시간대별 Apply {day[5:]} · {by_hour}" if by_hour else ""))
@@ -668,6 +674,13 @@ def find_small_stack(env, started, api=None):
     return stacks[0].id
 
 
+def unsettled(pending):
+    """An Apply request OCI may have taken: accepted (job id), or unclear for any reason but
+    a 429 refusal."""
+    return (pending.get("operation") == "APPLY"
+            and (bool(pending.get("id")) or not pending.get("throttled")))
+
+
 class Fallback:
     """The 1/6 fallback, with its own state file (small/state.json) so that its pending
     request, binding and counters never mix with the 2/12 ones. Its own halts turn only the
@@ -704,11 +717,23 @@ class Fallback:
         return self.open()
 
     def busy(self):
-        """True while a 1/6 Apply request or new instance is not finished: no 2/12 Apply then."""
+        """True while a 1/6 Apply request that OCI may have taken, or a new instance, is not
+        finished: no 2/12 request then. An Apply refused with 429 was not taken (it is sent
+        again under the same retry token, after the cost check sees no A1), so it does not
+        hold 2/12 back; 2026-12-04 03-08 KST it did, and no 2/12 Apply went out."""
         store = self.existing()
         data = store.data if store else {}
-        pending = data.get("pending") or {}
-        return pending.get("operation") == "APPLY" or bool(data.get("instance_seen_at"))
+        return unsettled(data.get("pending") or {}) or bool(data.get("instance_seen_at"))
+
+    def due(self):
+        """Whether a 1/6 pass may start in this run: every SMALL_EVERY runs, except that an
+        unsettled Apply or a new instance is always followed up."""
+        store = self.existing()
+        if store and (unsettled(store.data.get("pending") or {})
+                      or store.data.get("instance_seen_at")):
+            return True
+        last = self.state.get("small_last_run")
+        return not isinstance(last, int) or self.state.get("runs", 0) - last >= SMALL_EVERY
 
     def has_pending(self):
         store = self.existing()
@@ -718,8 +743,10 @@ class Fallback:
         """One bounded 1/6 pass. Returns its result, or None when it did not run."""
         if self.ran or not self.allowed():
             return None
-        main_pending = self.state.get("pending") or {}
-        if main_pending.get("operation") == "APPLY" or self.state.get("instance_seen_at"):
+        if unsettled(self.state.get("pending") or {}) or self.state.get("instance_seen_at"):
+            return None
+        if not self.due():
+            print("small skipped=every")
             return None
         if clock() + SMALL_MIN_SECONDS > started + WAIT_SECONDS:
             print("small skipped=time")
@@ -728,6 +755,7 @@ class Fallback:
         if not self.stack_id:
             return None
         self.ran = True
+        self.state["small_last_run"] = self.state.get("runs", 0)
         store = self.open()
         data = store.data
         before = counters(data)
@@ -740,16 +768,22 @@ class Fallback:
             self.state["small_off"] = {"code": result, "at": core.timestamp()}
         store.save()
         after = counters(data)
-        print(f"small result={result} applies={after['attempts'] - before['attempts']} "
+        delta = {key: after[key] - before[key] for key in ("attempts", "submit_429", "plans")}
+        print(f"small result={result} applies={delta['attempts']} rate={delta['submit_429']} "
               f"pending={(data.get('pending') or {}).get('operation', '-')}")
-        self.note(result, after["attempts"] - before["attempts"])
+        self.note(result, delta)
         return result
 
-    def note(self, result, applies):
+    def note(self, result, delta):
+        """Per-day 1/6 counts: passes run, Plan and Apply requests sent (429-refused ones
+        included, as for 2/12), 429 answers, and capacity results."""
         day = (core.utcnow() + KST).strftime("%Y-%m-%d")
         daily = self.state.get("daily") if isinstance(self.state.get("daily"), dict) else {}
         row = dict(daily.get(day) or {})
-        row["small_applies"] = row.get("small_applies", 0) + applies
+        row["small_runs"] = row.get("small_runs", 0) + 1
+        row["small_plans"] = row.get("small_plans", 0) + delta["plans"]
+        row["small_applies"] = row.get("small_applies", 0) + delta["attempts"]
+        row["small_rate"] = row.get("small_rate", 0) + delta["submit_429"]
         row["small_capacity"] = row.get("small_capacity", 0) + (result in CAPACITY_RESULTS)
         daily[day] = row
         self.state["daily"] = {key: daily[key] for key in sorted(daily)[-DAILY_KEPT:]}
@@ -1031,7 +1065,16 @@ def status_lines(env, paths, now):
         lines.append("Plan 재사용 · " + reuse_text(state))
         off = state.get("small_off") if isinstance(state.get("small_off"), dict) else {}
         lines.append("1/6 대체 신청 · " + (f"꺼짐({off.get('code')} · {str(off.get('at', ''))[:16]} UTC)"
-                                       if off else f"켜짐(Stack {core.SMALL_STACK}가 있을 때)"))
+                                       if off else f"켜짐(Stack {core.SMALL_STACK}가 있을 때 · "
+                                                   f"{SMALL_EVERY}회차에 한 번)"))
+        if state.get("small_store"):
+            try:
+                small = LocalState.read(paths.state / SMALL_DIR)
+                lines.append(f"1/6 상태 · 마지막 결과 {small.get('last', '없음')} · 대기 요청 "
+                             f"{pending_text(small.get('pending'))} · Apply 누적 "
+                             f"{small.get('attempts', 0)}회 · 429 누적 {small.get('submit_429', 0)}회")
+            except StateError as error:
+                lines.append(f"1/6 상태 · {error.code}")
         lines.extend(summary_lines(state))
         if state.get("server"):
             server = state["server"]
