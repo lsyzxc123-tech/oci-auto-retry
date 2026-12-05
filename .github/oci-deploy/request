@@ -1,3 +1,3 @@
-mode=dry-run
-plan=activate
-approved=2026-12-05 KST read-only dry-run of the activate plan after update to release 37740dd74b10, hash only
+mode=activate
+plan_sha256=88e077191a2788043cefa1cf75a9bbd07e63c25c908360bbb1cec6dd60ee371f
+approved=2026-12-05 KST activation of release 37740dd74b10 (PR #14), user approved 04:35 KST 12-06, one run
