@@ -1,0 +1,300 @@
+#cloud-config
+# AMD Micro automation server: VM.Standard.E2.1.Micro, Ubuntu 24.04 Minimal x86_64, Osaka.
+#
+# 비밀값을 넣지 마세요. user-data는 인스턴스 메타데이터로 다시 읽을 수 있습니다(아래 guard가
+# root·oci-retry 외 계정의 HTTP 접근을 막지만, 비밀값을 둘 이유가 되지는 않습니다). Deploy Key·Telegram 토큰·OCID는 서버 생성 후 SSH로 설정합니다(deploy/README.md).
+# 이 파일은 저장소를 내려받거나 재시도 타이머를 켜지 않습니다.
+
+package_update: true
+package_upgrade: true
+packages:
+  - git
+  - python3-venv
+  - nano
+  - ca-certificates
+  - unattended-upgrades
+
+# 1 GB RAM: swap keeps apt/pip installs and the OCI SDK from triggering the OOM killer.
+swap:
+  filename: /swapfile
+  size: 1073741824
+  maxsize: 1073741824
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/60-oci-retry.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      # Key-only SSH for the automation server.
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      MaxAuthTries 3
+      LoginGraceTime 30
+      X11Forwarding no
+  - path: /etc/systemd/journald.conf.d/60-oci-retry.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      # Bound log growth on the small free boot volume.
+      [Journal]
+      SystemMaxUse=200M
+      MaxRetentionSec=30day
+  - path: /etc/sysctl.d/60-oci-retry.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      vm.swappiness=10
+  - path: /etc/ssh/ssh_known_hosts
+    owner: root:root
+    permissions: '0644'
+    append: true
+    content: |
+      # GitHub's published SSH host key (docs.github.com "GitHub's SSH key fingerprints").
+      github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+
+  # Recovery access without a stored private key. ssh_authorized_keys cannot change after
+  # launch, so extra keys for 'ubuntu' come from the custom metadata key oci-retry-ssh-keys,
+  # which an administrator can update (UpdateInstance). Empty or missing revokes access.
+  - path: /etc/ssh/sshd_config.d/61-oci-retry-keys.conf
+    owner: root:root
+    permissions: '0644'
+    content: |
+      AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/oci-retry-keys/%u
+  - path: /usr/local/sbin/oci-retry-keysync
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/usr/bin/python3 -I
+      """Sync /etc/ssh/oci-retry-keys/ubuntu from instance metadata key oci-retry-ssh-keys.
+
+      One-time deployment keys (comment oci-retry-onetime-<run>-until-<YYYYMMDDTHHMMSSZ>) carry an
+      absolute UTC expiry. They are written with sshd's own expiry-time option, are removed from the
+      key files once expired, and are never registered again while the expired key is still in the
+      metadata. A one-time key without a valid expiry, or one further away than MAX_TTL, is refused.
+      """
+      import datetime, json, os, re, sys, tempfile, urllib.request
+      URL = "http://169.254.169.254/opc/v2/instance/metadata/"
+      KEY = "oci-retry-ssh-keys"
+      DEST = "/etc/ssh/oci-retry-keys/ubuntu"
+      HOME = "/home/ubuntu/.ssh/authorized_keys"
+      MAX_TTL = datetime.timedelta(hours=4)
+      ONE_TIME = "oci-retry-onetime-"
+      LINE = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa) "
+                        r"[A-Za-z0-9+/]{40,2000}={0,3}( [A-Za-z0-9_.@:+-]{1,64})?")
+      UNTIL = re.compile(ONE_TIME + r"[A-Za-z0-9_]{1,24}-until-(\d{8}T\d{6}Z)")
+      OPTION = re.compile(r'expiry-time="\d{14}Z" ')
+      def utcnow():
+          return datetime.datetime.now(datetime.timezone.utc)
+      def expiry(comment, now):
+          """None for an ordinary key, the expiry for a valid one-time key, False to refuse."""
+          if not comment.startswith(ONE_TIME):
+              return None
+          match = UNTIL.fullmatch(comment)
+          if not match:
+              return False
+          try:
+              until = datetime.datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(
+                  tzinfo=datetime.timezone.utc)
+          except ValueError:
+              return False
+          return until if now < until <= now + MAX_TTL else False
+      def checked(line, now):
+          """The line to store, or None to drop it. Only one-time keys are ever changed."""
+          bare = OPTION.sub("", line, count=1) if OPTION.match(line) else line
+          until = expiry(bare.split(" ")[-1], now)
+          if until is None:
+              return line
+          if until is False or not LINE.fullmatch(bare):
+              return None
+          return 'expiry-time="%s" %s' % (until.strftime("%Y%m%d%H%M%SZ"), bare)
+      def replace(path, text, mode, owner=None):
+          tmp = path + ".tmp"
+          with open(tmp, "w") as handle:
+              handle.write(text)
+              handle.flush()
+              os.fsync(handle.fileno())
+          os.chmod(tmp, mode)
+          if owner is not None:
+              os.chown(tmp, *owner)
+          os.replace(tmp, path)
+      def prune(path, now):
+          """Drop expired or malformed one-time keys from an existing key file (no network needed)."""
+          if os.path.islink(path) or not os.path.isfile(path):
+              return 0
+          with open(path) as handle:
+              lines = handle.read().splitlines()
+          kept = [new for new in (checked(line, now) for line in lines) if new is not None]
+          if kept != lines:
+              info = os.stat(path)
+              replace(path, "".join(line + "\n" for line in kept), info.st_mode & 0o777,
+                      (info.st_uid, info.st_gid))
+          return len(lines) - len(kept)
+      def main(url=URL, dest=DEST, opener=urllib.request.urlopen, home=HOME, now=None):
+          now = now or utcnow()
+          removed = prune(dest, now) + prune(home, now)
+          if removed:
+              print(f"expired or invalid one-time keys removed: {removed}")
+          request = urllib.request.Request(url, headers={"Authorization": "Bearer Oracle"})
+          try:
+              with opener(request, timeout=5) as response:
+                  data = json.loads(response.read(65536))
+          except Exception:
+              print("metadata unavailable; keeping current keys")
+              return 1
+          value = data.get(KEY, "") if isinstance(data, dict) else ""
+          keys = [line.strip() for line in str(value).splitlines() if LINE.fullmatch(line.strip())]
+          keys = [new for new in (checked(key, now) for key in keys) if new is not None][:5]
+          text = "".join(key + "\n" for key in keys)
+          os.makedirs(os.path.dirname(dest), mode=0o755, exist_ok=True)
+          try:
+              with open(dest) as current:
+                  if current.read() == text:
+                      return 0
+          except FileNotFoundError:
+              pass
+          replace(dest, text, 0o644)
+          print(f"authorized keys: {len(keys)}")
+          return 0
+      def selftest():
+          """Run on the server right after installation: expiry rules with the real interpreter."""
+          import contextlib, io
+          now = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
+          blob = "ssh-ed25519 " + "A" * 68
+          cases = {"good": ONE_TIME + "1-until-20260101T130000Z", "past": ONE_TIME + "1-until-20260101T115959Z",
+                   "far": ONE_TIME + "1-until-20260102T120000Z", "none": ONE_TIME + "1",
+                   "bad": ONE_TIME + "1-until-20261399T000000Z", "plain": "phone"}
+          value = "\n".join(f"{blob} {comment}" for comment in cases.values())
+          with tempfile.TemporaryDirectory() as tmp:
+              dest, home = os.path.join(tmp, "keys", "ubuntu"), os.path.join(tmp, "authorized_keys")
+              with open(home, "w") as handle:
+                  handle.write(f"{blob} {cases['past']}\n{blob} {cases['none']}\n{blob} {cases['plain']}\n")
+              opener = lambda request, timeout: contextlib.nullcontext(io.BytesIO(json.dumps({KEY: value}).encode()))
+              with contextlib.redirect_stdout(io.StringIO()):
+                  main(dest=dest, opener=opener, home=home, now=now)
+              with open(dest) as handle:
+                  stored = handle.read().splitlines()
+              with open(home) as handle:
+                  left = handle.read().splitlines()
+              want = [f'expiry-time="20260101130000Z" {blob} {cases["good"]}', f"{blob} phone"]
+              if stored != want or left != [f"{blob} phone"]:
+                  print("KEYSYNC_SELFTEST_FAILED")
+                  return 1
+              with contextlib.redirect_stdout(io.StringIO()):
+                  main(dest=dest, opener=opener, home=home, now=now + datetime.timedelta(hours=1))
+              with open(dest) as handle:
+                  if handle.read().splitlines() != [f"{blob} phone"]:
+                      print("KEYSYNC_SELFTEST_FAILED")
+                      return 1
+          print("KEYSYNC_SELFTEST_OK")
+          return 0
+      if __name__ == "__main__":
+          sys.exit(selftest() if sys.argv[1:] == ["--selftest"] else main())
+  - path: /etc/systemd/system/oci-retry-keysync.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Sync recovery SSH keys from instance metadata
+      Wants=network-online.target
+      After=network-online.target
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/oci-retry-keysync
+  - path: /etc/systemd/system/oci-retry-keysync.timer
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Sync recovery SSH keys every 5 minutes
+      [Timer]
+      OnBootSec=1min
+      OnUnitActiveSec=5min
+      [Install]
+      WantedBy=timers.target
+  # Only root and the oci-retry service account may reach the metadata HTTP endpoint, which
+  # serves the Instance Principal certificate. DNS (53) and NTP (123) are not affected.
+  - path: /usr/local/sbin/oci-retry-imds-guard
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      chain=OCI_RETRY_IMDS
+      iptables -N "$chain" 2>/dev/null || iptables -F "$chain"
+      iptables -A "$chain" -m owner --uid-owner 0 -j RETURN
+      if id -u oci-retry >/dev/null 2>&1; then
+        iptables -A "$chain" -m owner --uid-owner oci-retry -j RETURN
+      fi
+      iptables -A "$chain" -p tcp -j REJECT --reject-with tcp-reset
+      if ! iptables -C OUTPUT -d 169.254.169.254/32 -p tcp --dport 80 -j "$chain" 2>/dev/null; then
+        iptables -I OUTPUT 1 -d 169.254.169.254/32 -p tcp --dport 80 -j "$chain"
+      fi
+  - path: /etc/systemd/system/oci-retry-imds-guard.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Restrict instance metadata HTTP access to root and oci-retry
+      After=netfilter-persistent.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/oci-retry-imds-guard
+      [Install]
+      WantedBy=multi-user.target
+
+  # SSH host public keys on the serial console, read back by the deployment over the
+  # authenticated OCI console-history API so the first SSH connection is verified, not trusted.
+  - path: /usr/local/sbin/oci-retry-hostkeys
+    owner: root:root
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      {
+        echo "-----BEGIN OCI-RETRY SSH HOST KEYS-----"
+        for key in /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ecdsa_key.pub; do
+          if [ -r "$key" ]; then cut -d' ' -f1,2 "$key"; fi
+        done
+        echo "-----END OCI-RETRY SSH HOST KEYS-----"
+      } > /dev/ttyS0
+  - path: /etc/systemd/system/oci-retry-hostkeys.service
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Print SSH host public keys to the serial console
+      # Not After=cloud-final.service: runcmd runs inside cloud-final, so that ordering made
+      # the start below wait for itself and blocked cloud-init for good (Step B-2).
+      After=cloud-init.service
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/local/sbin/oci-retry-hostkeys
+  - path: /etc/systemd/system/oci-retry-hostkeys.timer
+    owner: root:root
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Print SSH host public keys to the serial console every 30 minutes
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec=30min
+      [Install]
+      WantedBy=timers.target
+
+# runcmd runs inside cloud-final.service: services are started with --no-block so no start can
+# wait on cloud-final itself. journald is not restarted here (that cut the console output of
+# cloud-init in Step B-2); its size limit applies from the next journald start.
+runcmd:
+  - [sysctl, --system]
+  - [systemctl, daemon-reload]
+  - [systemctl, enable, --now, oci-retry-imds-guard.service]
+  - [systemctl, enable, --now, oci-retry-keysync.timer]
+  - [systemctl, start, --no-block, oci-retry-keysync.service]
+  - [systemctl, enable, --now, oci-retry-hostkeys.timer]
+  - [systemctl, start, --no-block, oci-retry-hostkeys.service]
+  - [systemctl, try-restart, --no-block, ssh.service]
+  - [systemctl, enable, --now, --no-block, unattended-upgrades.service]
+
+final_message: "oci-retry bootstrap done after $UPTIME s. Next: deploy/README.md 4.3"

@@ -23,6 +23,8 @@ from cost_guard import (DEFAULT_LIMIT, STOP_JOB_MINUTES, approvals, approved_lim
 
 REGION = "ap-osaka-1"
 STACK = "ai-media-group"
+# The 1/6 fallback stack (deploy/small-stack/main.tf), found by this exact name.
+SMALL_STACK = "ai-media-a1-small"
 SHAPE = "VM.Standard.A1.Flex"
 STATE_BRANCH = "oci-auto-retry-state"
 STATE_PATH = "state.json"
@@ -33,7 +35,13 @@ NETWORK_TYPES = {"oci_core_vcn", "oci_core_subnet", "oci_core_internet_gateway",
 ACTIVE = {"ACCEPTED", "IN_PROGRESS", "CANCELING"}
 REPLAN_SECONDS = 30
 TERMINAL = {"SUCCESS", "AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR",
-            "PLAN_VALIDATION_FAILED", "UNKNOWN_ERROR", "ALREADY_EXISTS"}
+            "PLAN_VALIDATION_FAILED", "UNKNOWN_ERROR", "ALREADY_EXISTS", "MODE_CONFLICT",
+            "SUBMIT_INVALID"}
+# Resource Manager job display-name prefixes. Each operating mode refuses to submit while it
+# sees jobs of the other mode, so GitHub Actions and the AMD Micro runner never both Apply.
+GITHUB_PREFIX = "oci-retry-"
+MICRO_PREFIX = "oci-micro-"
+FOREIGN_WINDOW = timedelta(hours=24)
 SECRETS = ("OCI_USER", "OCI_FINGERPRINT", "OCI_TENANCY", "OCI_REGION",
            "OCI_PRIVATE_KEY", "OCI_STACK_ID")
 
@@ -55,8 +63,43 @@ class Ambiguous(Exception):
     pass
 
 
+class Throttled(Ambiguous):
+    """A Plan or Apply request answered with HTTP 429. Its record stays, marked, so a later run
+    sends the same request again (same name, same retry token) instead of waiting it out."""
+
+
+class Rejected(Ambiguous):
+    """OCI refused a job request outright (HTTP 400 or 409), so no job was made. Only an Apply
+    for a Plan that is being applied again acts on this, after the job list confirms that no
+    job of that name exists; every other caller treats it as Ambiguous, exactly as before."""
+
+    def __init__(self, status, code=None):
+        super().__init__(status)
+        self.status = status
+        self.code = code if isinstance(code, str) and re.fullmatch(r"[A-Za-z]{1,40}", code) else None
+
+
+# Answers that mean OCI did not take the request. 429 is handled on its own, 401/403/404 halt.
+REJECTED_STATUSES = (400, 409)
+
+
+# A throttled Plan request is only sent again while its retry token is far from its documented
+# 24-hour life; past this it is released like any other unseen Plan request.
+THROTTLED_KEEP = timedelta(hours=2)
+# A validated Plan may be applied again while capacity is short: for at most this long after it
+# was made and for at most this many Apply requests in all. Two failed reuses in a row turn the
+# reuse off until an operator turns it back on.
+PLAN_REUSE_AGE = timedelta(minutes=60)
+PLAN_REUSE_APPLIES = 3
+REUSE_FAILURES_OFF = 2
+
+
 class StateUnwritable(Exception):
     """The ledger could not be written, so this run must not reach OCI or record a halt."""
+
+
+class AuthUnavailable(Exception):
+    """Instance Principal credentials could not be obtained; nothing was sent to OCI APIs."""
 
 
 def require(condition, status="PLAN_VALIDATION_FAILED"):
@@ -87,6 +130,19 @@ def archived_digest(blob):
             digest.update(json.dumps(name, ensure_ascii=True).encode() + b"\n")
             digest.update(hashlib.sha256(archive.read(entry)).digest())
     return digest.hexdigest()
+
+
+def single_main_tf(blob):
+    """sha256 of the only file of a configuration ZIP, which must be named main.tf (in any
+    folder: the console stores an uploaded folder with its name)."""
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+        require(len(entries) == 1 and entries[0].file_size <= 1024 * 1024)
+        name = entries[0].filename
+        require(name.split("/")[-1] == "main.tf" and not name.startswith("/")
+                and ".." not in name.split("/"))
+        require((entries[0].external_attr >> 16) & 0o170000 != 0o120000)
+        return hashlib.sha256(archive.read(entries[0])).hexdigest()
 
 
 def read_payload(response):
@@ -144,6 +200,20 @@ def unset_in_config(expressions, field, block=None):
             and field not in blocks[0])
 
 
+def size(target):
+    """(OCPU, GB) of the target: 2/12 unless the target is the 1/6 fallback."""
+    return (1, 6) if target.get("small") else (2, 12)
+
+
+def plan_image(plan):
+    """The image OCID of the one instance the Plan creates."""
+    for resource in plan.get("resource_changes", []):
+        if resource.get("change", {}).get("actions") == ["create"]:
+            source, = resource["change"]["after"]["source_details"]
+            return source["source_id"]
+    raise Halt("PLAN_VALIDATION_FAILED")
+
+
 def validate_plan(plan, target):
     require(str(plan.get("format_version", "")).split(".")[0] == "1")
     require(plan.get("errored", False) is False and plan.get("complete", True) is True)
@@ -168,12 +238,19 @@ def validate_plan(plan, target):
     # A configuration without required_providers resolves `oci` to the legacy hashicorp/oci
     # address of Oracle's provider; Resource Manager supplies the provider binary either way.
     require(resource.get("provider_name") in OCI_PROVIDERS)
-    before = list(rows(plan["prior_state"]["values"]["root_module"]))
-    require(NETWORK_TYPES <= {row["type"] for row in before if row.get("mode") == "managed"})
-    require(not any(row["type"] == "oci_core_instance" and row.get("mode") == "managed"
-                    for row in before))
-    subnets = {row["values"]["id"] for row in before
-               if row["type"] == "oci_core_subnet" and row.get("mode") == "managed"}
+    if target.get("standalone"):
+        # The 1/6 fallback stack owns nothing yet: its subnet is the main stack's, checked by
+        # OCID here and through the network API before any Apply.
+        prior = ((plan.get("prior_state") or {}).get("values") or {}).get("root_module") or {}
+        require(not any(row.get("mode", "managed") == "managed" for row in rows(prior)))
+        subnets = {target["subnet"]}
+    else:
+        before = list(rows(plan["prior_state"]["values"]["root_module"]))
+        require(NETWORK_TYPES <= {row["type"] for row in before if row.get("mode") == "managed"})
+        require(not any(row["type"] == "oci_core_instance" and row.get("mode") == "managed"
+                        for row in before))
+        subnets = {row["values"]["id"] for row in before
+                   if row["type"] == "oci_core_subnet" and row.get("mode") == "managed"}
     change = resource["change"]
     require(change.get("before") is None)
     after = change["after"]
@@ -182,9 +259,15 @@ def validate_plan(plan, target):
                          ("availability_domain", target["ad"])):
         require(after.get(field) == value)
     shape, = after["shape_config"]
-    require(shape.get("ocpus") == 2 and shape.get("memory_in_gbs") == 12)
+    require(shape.get("ocpus") == size(target)[0] and shape.get("memory_in_gbs") == size(target)[1])
     source, = after["source_details"]
-    require(source.get("source_type") == "image" and source.get("source_id") == target["image"])
+    require(source.get("source_type") == "image")
+    if target.get("image_from_plan"):
+        # The fallback stack takes the newest Ubuntu image; its name and state are checked
+        # through the compute API (check_image) before the Apply.
+        require(str(source.get("source_id", "")).startswith("ocid1.image.oc1.ap-osaka-1."))
+    else:
+        require(source.get("source_id") == target["image"])
     require(source.get("boot_volume_size_in_gbs") in (100, "100"))
     require(source.get("boot_volume_vpus_per_gb") in (None, 0, 10, "0", "10"))
     require(not source.get("kms_key_id"))
@@ -217,6 +300,7 @@ def validate_plan(plan, target):
             require(not any(values[0].get(field) for field in known))
             require(all(not values[0].get(field) or unset_in_config(expressions, field, block)
                         for field in computed))
+    return len(creates)
 
 
 def api_status(error):
@@ -231,6 +315,22 @@ def api_status(error):
     return "UNKNOWN_ERROR"
 
 
+def describe_error(error):
+    """What failed and where, safe to log: the exception type, the HTTP status and OCI error
+    code when there are any, and the file and line that raised it. Never the message, which
+    can quote identifiers and request values."""
+    status = getattr(error, "status", None)
+    code = getattr(error, "code", None)
+    code = code if isinstance(code, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", code) else "-"
+    frame = error.__traceback__
+    while frame is not None and frame.tb_next is not None:
+        frame = frame.tb_next
+    where = "-" if frame is None else \
+        f"{os.path.basename(frame.tb_frame.f_code.co_filename)}:{frame.tb_lineno}"
+    return (f"type={type(error).__name__} status={status if isinstance(status, int) else '-'} "
+            f"code={code} at={where}")
+
+
 def can_wait_for_existing_job(error):
     if isinstance(error, (TimeoutError, ConnectionError, URLError)):
         return True
@@ -238,6 +338,49 @@ def can_wait_for_existing_job(error):
         return False
     return (type(error).__name__ == "RequestException"
             or getattr(error, "status", None) in {409, 429, 502, 503, 504})
+
+
+WAIT_HEADERS = ("retry-after", "opc-retry-after", "x-ratelimit-reset", "ratelimit-reset")
+
+
+def response_trace(error):
+    """What OCI's answer says about itself, safe to log: its request number and any header
+    that states how long to wait. Values are cut to plain characters and a fixed length, and
+    anything that looks like an OCID is dropped, so no identifier or credential gets through."""
+    def plain(value, limit):
+        text = str(value)
+        if "ocid1." in text or not re.fullmatch(r"[A-Za-z0-9/_:., -]{1,%d}" % limit, text):
+            return "-"
+        return text.replace(" ", "_")
+    headers = getattr(error, "headers", None)
+    try:
+        headers = {str(key).lower(): value for key, value in dict(headers or {}).items()}
+    except (TypeError, ValueError):
+        headers = {}
+    request = getattr(error, "request_id", None) or headers.get("opc-request-id")
+    parts = [f"request_id={plain(request, 160) if request else '-'}"]
+    waits = [f"{name}={plain(headers[name], 40)}" for name in WAIT_HEADERS if name in headers]
+    parts.append(" ".join(waits) if waits else "wait_headers=none")
+    return " ".join(parts)
+
+
+def first_error_line(log, limit=200):
+    """The first error line of a Terraform job log, safe to log and to send: colour codes
+    dropped, OCIDs and IPv4 addresses cut to a tail, fixed length."""
+    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    found = re.search(r"(?im)error:\s*([^\r\n]+)", log)
+    if not found:
+        return "오류 줄 없음"
+    line = re.sub(r"ocid1\.[A-Za-z0-9._-]+", lambda m: "…" + m.group(0)[-6:], found.group(1))
+    line = re.sub(r"\b(\d+\.\d+)\.\d+\.\d+\b", r"\1.x.x", line)
+    line = re.sub(r"\s+", " ", line).strip()
+    return line if len(line) <= limit else line[:limit] + "…"
+
+
+def tail(identifier):
+    """An identifier as its last six characters, for log lines."""
+    text = str(identifier or "")
+    return "…" + text[-6:] if text else "-"
 
 
 def job_failure(log):
@@ -254,7 +397,60 @@ def job_failure(log):
     return "UNKNOWN_ERROR"
 
 
+def failure_kind(error):
+    """Where a failed call broke, as a category and exception type. Never the message."""
+    name = type(error).__name__
+    status, code = getattr(error, "status", None), getattr(error, "code", None)
+    if isinstance(error, AuthUnavailable):
+        return f"AUTH_INIT({error.args[0]})" if error.args else "AUTH_INIT"
+    if isinstance(error, Halt):
+        return str(error.args[0])
+    if status == 401 or code in {"NotAuthenticated", "InvalidSecurityToken"}:
+        return f"AUTH(HTTP {status} {code})"
+    if status in (403, 404):
+        return f"PERMISSION(HTTP {status} {code})"
+    if status == 429:
+        return "RATE_LIMIT(HTTP 429)"
+    if isinstance(status, int) and status >= 500:
+        return f"OCI_SERVER(HTTP {status})"
+    bases = {base.__name__ for base in type(error).__mro__}
+    if isinstance(error, (TimeoutError, ConnectionError, URLError, OSError)) or \
+            bases & {"RequestException", "ConnectTimeout", "ReadTimeout", "HTTPError"}:
+        timed_out = "Timeout" in name or isinstance(error, TimeoutError)
+        return f"NETWORK_{'TIMEOUT' if timed_out else 'ERROR'}({name})"
+    if isinstance(error, MemoryError):
+        return "OUT_OF_MEMORY"
+    return f"UNEXPECTED({name})"
+
+
+def instance_principal_config(oci, env):
+    """Instance Principal signer for the AMD Micro runner: no API key is stored on the host."""
+    require(env.get("OCI_STACK_ID"), "AUTH_ERROR")
+    options = {}
+    if env.get("OCI_AUTH_BOUNDED"):
+        # The read-only check must answer quickly: the SDK's defaults retry the metadata
+        # endpoint for up to 180 s per stage and the federation call for up to 100 s.
+        bounded = oci.retry.RetryStrategyBuilder().add_max_attempts(max_attempts=2) \
+            .add_total_elapsed_time(total_elapsed_time_seconds=20) \
+            .add_service_error_check(service_error_retry_config={-1: []},
+                                     service_error_retry_on_any_5xx=True).get_retry_strategy()
+        options = {"retry_strategy": bounded, "federation_client_retry_strategy": bounded}
+    try:
+        signer = oci.auth.signers.InstancePrincipalsSecurityTokenSigner(log_requests=False,
+                                                                        **options)
+        region, tenancy = signer.region, signer.tenancy_id
+    except Exception as error:
+        # The metadata or federation endpoint was unreachable: no Resource Manager request was
+        # made, so the caller may count this and try again on a later run.
+        raise AuthUnavailable(failure_kind(error)) from None
+    require(region == REGION, "PLAN_VALIDATION_FAILED")
+    require(isinstance(tenancy, str) and tenancy.startswith("ocid1.tenancy."), "AUTH_ERROR")
+    return {"region": region, "tenancy": tenancy, "log_requests": False}, signer
+
+
 def auth_config(oci, env):
+    if env.get("OCI_AUTH") == "instance_principal":
+        return instance_principal_config(oci, env)
     require(all(env.get(key) for key in SECRETS), "AUTH_ERROR")
     require(env["OCI_REGION"] == REGION, "PLAN_VALIDATION_FAILED")
     config = {"user": env["OCI_USER"], "fingerprint": env["OCI_FINGERPRINT"],
@@ -299,7 +495,8 @@ class OCI:
 
     def inspect(self, target):
         stack = self.rm.get_stack(self.stack_id).data
-        require(stack.id == self.stack_id and stack.display_name == STACK
+        require(stack.id == self.stack_id
+                and stack.display_name == (SMALL_STACK if target.get("small") else STACK)
                 and stack.lifecycle_state == "ACTIVE")
         subscriptions = list(self.pages(self.identity.list_region_subscriptions, self.tenancy))
         require(any(s.is_home_region and s.region_name == REGION and s.status == "READY"
@@ -326,9 +523,10 @@ class OCI:
 
     def check_cost(self, target, approval, inventory, now):
         a1 = inventory[1]
-        require(oci_headroom(approval, a1, 0, now), "COST_LIMIT_REACHED")
+        cpu, ram = size(target)
+        require(oci_headroom(approval, a1, 0, now, cpu, ram), "COST_LIMIT_REACHED")
         total = self.storage_total(inventory)
-        require(oci_headroom(approval, a1, total, now), "COST_LIMIT_REACHED")
+        require(oci_headroom(approval, a1, total, now, cpu, ram), "COST_LIMIT_REACHED")
         self.check_network_image(target)
         return total
 
@@ -349,7 +547,11 @@ class OCI:
     def check_network_image(self, target):
         subnet = self.network.get_subnet(target["subnet"]).data
         require(subnet.lifecycle_state == "AVAILABLE" and subnet.prohibit_public_ip_on_vnic is False)
-        image = self.compute.get_image(target["image"]).data
+        if not target.get("image_from_plan"):
+            self.check_image(target["image"])
+
+    def check_image(self, image_id):
+        image = self.compute.get_image(image_id).data
         require(image.lifecycle_state == "AVAILABLE" and image.compartment_id is None
                 and re.fullmatch(r"Canonical-Ubuntu-24\.04-Minimal-aarch64-[0-9.]+-\d+",
                                  image.display_name))
@@ -361,35 +563,68 @@ class OCI:
     def job(self, job_id):
         return self.rm.get_job(job_id).data
 
+    def job_request(self, operation, name, plan_id=None):
+        """The request model. The Create* classes are the request side of the SDK; the classes
+        without that prefix describe what OCI returns and are refused by its serializer."""
+        models = self.oci.resource_manager.models
+        if operation == "PLAN":
+            details = models.CreatePlanJobOperationDetails()
+        else:
+            details = models.CreateApplyJobOperationDetails(
+                execution_plan_strategy="FROM_PLAN_JOB_ID", execution_plan_job_id=plan_id)
+        return models.CreateJobDetails(stack_id=self.stack_id, display_name=name,
+                                       job_operation_details=details)
+
+    def prepare(self, operation, name, plan_id=None):
+        """Proves, without sending anything, that the SDK can serialize the job request and
+        that the body is exactly the intended one. A failure here means nothing was sent."""
+        require(not self.read_only, "UNKNOWN_ERROR")
+        expected = {"operation": "PLAN"} if operation == "PLAN" else {
+            "operation": "APPLY", "executionPlanStrategy": "FROM_PLAN_JOB_ID",
+            "executionPlanJobId": plan_id}
+        if operation not in ("PLAN", "APPLY") or (operation == "APPLY" and not plan_id):
+            raise ValueError("job operation")
+        body = self.rm.base_client.sanitize_for_serialization(
+            self.job_request(operation, name, plan_id))
+        if body != {"stackId": self.stack_id, "displayName": name, "jobOperationDetails": expected}:
+            raise ValueError("job request body")
+
     def submit(self, operation, name, plan_id=None):
         # The read-only check mode must never be able to create a Resource Manager job.
         require(not self.read_only, "UNKNOWN_ERROR")
-        models = self.oci.resource_manager.models
-        if operation == "PLAN":
-            details = models.PlanJobOperationDetails()
-        else:
-            details = models.ApplyJobOperationDetails(
-                execution_plan_strategy="FROM_PLAN_JOB_ID", execution_plan_job_id=plan_id)
-        request = models.CreateJobDetails(stack_id=self.stack_id, display_name=name,
-                                          job_operation_details=details)
-        return self.rm.create_job(request, opc_retry_token=name).data
+        return self.rm.create_job(self.job_request(operation, name, plan_id),
+                                  opc_retry_token=name).data
 
     def reviewed_archive(self, target, job_id=None):
         response = (self.rm.get_job_tf_config(job_id) if job_id
                     else self.rm.get_stack_tf_config(self.stack_id))
-        require(archived_digest(read_payload(response)) == target["config_sha256"])
+        blob = read_payload(response)
+        if target.get("main_tf_sha256"):
+            require(single_main_tf(blob) == target["main_tf_sha256"])
+        else:
+            require(archived_digest(blob) == target["config_sha256"])
 
     def validate(self, job_id, target):
         self.reviewed_archive(target, job_id)
         payload = read_payload(self.rm.get_job_tf_plan(job_id, tf_plan_format="JSON"))
         try:
-            validate_plan(json.loads(payload), target)
+            plan = json.loads(payload)
+            creates = validate_plan(plan, target)
+            image = plan_image(plan) if target.get("image_from_plan") else None
         except (KeyError, TypeError, ValueError, AttributeError):
             raise Halt("PLAN_VALIDATION_FAILED") from None
+        if image:
+            self.check_image(image)
+        return creates
 
     def failure(self, job_id):
         return job_failure(read_payload(self.rm.get_job_logs_content(job_id))
                            .decode("utf-8", errors="replace"))
+
+    def failure_detail(self, job_id):
+        """The failure category and the masked first error line, from one read of the log."""
+        log = read_payload(self.rm.get_job_logs_content(job_id)).decode("utf-8", errors="replace")
+        return job_failure(log), first_error_line(log)
 
     def inspect_instance(self, instance, target):
         state = json.loads(read_payload(self.rm.get_stack_tf_state(self.stack_id)))
@@ -409,9 +644,10 @@ class OCI:
         require(bindings == [instance.id], "ALREADY_EXISTS")
         require(instance.compartment_id == target["compartment"]
                 and instance.availability_domain == target["ad"]
-                and instance.image_id == target["image"] and instance.shape == SHAPE
-                and instance.shape_config.ocpus == 2 and instance.shape_config.memory_in_gbs == 12,
-                "ALREADY_EXISTS")
+                and (target.get("image_from_plan") or instance.image_id == target["image"])
+                and instance.shape == SHAPE
+                and (instance.shape_config.ocpus, instance.shape_config.memory_in_gbs)
+                == size(target), "ALREADY_EXISTS")
         volumes = [v for v in self.pages(self.compute.list_boot_volume_attachments,
                                           target["ad"], target["compartment"], instance_id=instance.id)
                    if v.lifecycle_state == "ATTACHED"]
@@ -426,7 +662,8 @@ class OCI:
                 if vnic.is_primary and vnic.subnet_id == target["subnet"]:
                     addresses.append(vnic.public_ip)
         require(len(addresses) == 1, "ALREADY_EXISTS")
-        return {"name": instance.display_name, "region": REGION, "ocpus": 2, "ram_gb": 12,
+        return {"name": instance.display_name, "region": REGION, "ocpus": size(target)[0],
+                "ram_gb": size(target)[1],
                 "boot_gb": 100, "ip": addresses[0], "state": "RUNNING",
                 "created_at": instance.time_created.isoformat(), "confirmed_at": timestamp()}
 
@@ -487,7 +724,18 @@ def validate_target(target):
 
 
 class Retry:
-    def __init__(self, store, api, target, approval, deadline, work_deadline=None):
+    job_prefix = GITHUB_PREFIX
+    # Jobs whose names start with this prefix belong to the other operating mode.
+    foreign_prefix = None
+    foreign_since = None
+    poll_seconds = 7
+
+    def __init__(self, store, api, target, approval, deadline, work_deadline=None,
+                 plan_reuse=False):
+        # Off unless the caller turns it on: without it nothing below keeps or reads a Plan
+        # record and every run makes its own Plan, as before.
+        self.plan_reuse = plan_reuse
+        self.plan_kept = False
         self.store = store
         self.state = store.data
         self.api = api
@@ -502,33 +750,150 @@ class Retry:
         limit = self.work_deadline if work else self.deadline
         return time.monotonic() + seconds < limit
 
-    def submit(self, operation, plan_id=None):
-        name = "oci-retry-" + str(uuid.uuid4())
+    def submit(self, operation, plan_id=None, resend=None):
+        # A throttled Plan request is sent again under its own name, which is also its retry
+        # token, so OCI can recognise it if the first one was accepted after all.
+        name = resend["name"] if resend else self.job_prefix + str(uuid.uuid4())
+        if resend:
+            print(f"resend operation={operation} name={tail(name)} found_in_list=no action=send")
+        # Stage 1, local: the request is built and serialized before anything is recorded. A
+        # failure here is a program error and nothing has been sent, so no pending record is
+        # written (an earlier one is left alone) and the run halts instead of trying again.
+        try:
+            self.api.prepare(operation, name, plan_id)
+        except Halt:
+            raise
+        except Exception as error:
+            print(f"submit_error stage=prepare operation={operation} {describe_error(error)}")
+            raise Halt("SUBMIT_INVALID") from None
         pending = {"name": name, "operation": operation, "time": timestamp()}
         if plan_id:
             pending["plan_id"] = plan_id
             self.state["attempts"] = self.state.get("attempts", 0) + 1
+        else:
+            self.state["plans"] = self.state.get("plans", 0) + 1
         self.state["pending"] = pending
         self.store.save()
+        # Stage 2, the request itself. Whatever is raised from here on, of whatever type, may
+        # have happened after OCI accepted the job, so the pending record always stays.
         try:
             job = self.api.submit(operation, name, plan_id)
         except Exception as error:
+            print(f"submit_error stage=send operation={operation} {describe_error(error)} "
+                  f"{response_trace(error)}")
             status = api_status(error)
             if status in {"AUTH_ERROR", "PERMISSION_ERROR", "QUOTA_ERROR"}:
                 raise Halt(status) from None
-            # A timeout, 409, 429 or 5xx can leave the submission outcome unknown.
+            # What kind of answer left this request unclear, for the operator and the
+            # one-use release: the HTTP status, or the exception type when there is none.
+            http = getattr(error, "status", None)
+            pending["error"] = str(http) if isinstance(http, int) else type(error).__name__[:40]
+            if getattr(error, "status", None) == 429:
+                self.state["submit_429"] = self.state.get("submit_429", 0) + 1
+                pending["throttled"] = (resend or {}).get("throttled", 0) + 1
+                self.store.save()
+                raise Throttled from None
+            if http in REJECTED_STATUSES:
+                raise Rejected(http, getattr(error, "code", None)) from None
+            # A timeout or 5xx can leave the submission outcome unknown.
             raise Ambiguous from None
         require(job.stack_id == self.api.stack_id and job.display_name == name
                 and job.operation == operation and job.id, "UNKNOWN_ERROR")
         pending["id"] = job.id
+        self.state["created"] = self.state.get("created", 0) + 1
         self.store.save()
         return job
 
+    def kept_plan(self, jobs):
+        """The Plan job that may be applied once more, or None. The record of a Plan that may
+        not is dropped, so the caller makes a new Plan. It may be applied again only when it is
+        this program's own succeeded Plan for the same Stack and target, still young, not used
+        up, and nothing but this program's own failed Apply requests for it came after it."""
+        record = self.state.get("plan")
+        if record is None:
+            return None
+        job = self.plan_still_good(record, jobs) if self.plan_reuse else None
+        if job is None:
+            self.state.pop("plan")
+        return job
+
+    def plan_still_good(self, record, jobs):
+        if (not isinstance(record, dict) or not isinstance(record.get("applies"), list)
+                or not isinstance(record.get("uses"), int)
+                or record["uses"] >= PLAN_REUSE_APPLIES
+                or record.get("binding") != self.state.get("binding")
+                or any(not getattr(job, "time_created", None) for job in jobs)):
+            return None
+        plan = next((job for job in jobs if job.id == record.get("id")), None)
+        if (plan is None or plan.operation != "PLAN" or plan.lifecycle_state != "SUCCEEDED"
+                or plan.stack_id != self.api.stack_id
+                or not str(plan.display_name or "").startswith(self.job_prefix)
+                or utcnow() - plan.time_created > PLAN_REUSE_AGE):
+            return None
+        later = [job for job in jobs if job.time_created > plan.time_created]
+        if any(job.operation != "APPLY" or job.lifecycle_state != "FAILED"
+               or job.display_name not in record["applies"] for job in later):
+            return None
+        return plan
+
+    def note_apply(self, plan, name):
+        """After an Apply request for `plan` was accepted: how often the Plan has been used."""
+        if not self.plan_reuse:
+            return
+        record = self.state.get("plan")
+        if not isinstance(record, dict) or record.get("id") != plan.id:
+            record = {"id": plan.id, "time": plan.time_created.isoformat(), "uses": 0,
+                      "applies": [], "binding": self.state.get("binding")}
+        record["uses"] += 1
+        if name not in record["applies"]:
+            record["applies"].append(name)
+        self.state["plan"] = record
+        if record["uses"] > 1:
+            self.state["pending"]["reuse"] = record["uses"] - 1
+            self.state["reuses"] = self.state.get("reuses", 0) + 1
+        self.store.save()
+
+    def resendable_plan(self, pending, jobs):
+        """The Plan a throttled Apply request was made for, when sending that request again is
+        still right: it is this program's own succeeded Plan, the newest job of the Stack, and
+        not older than the limit a Plan is trusted for. None otherwise."""
+        record = self.state.get("plan")
+        if (self.plan_reuse and isinstance(record, dict) and pending.get("plan_id")
+                and record.get("id") == pending["plan_id"]
+                and utcnow() - datetime.fromisoformat(pending["time"]) <= THROTTLED_KEEP):
+            kept = self.plan_still_good(record, jobs)
+            if kept is not None:
+                return kept
+        dated = [job for job in jobs if getattr(job, "time_created", None)]
+        newest = max(dated, key=lambda job: job.time_created, default=None)
+        if (newest is None or len(dated) != len(jobs) or not pending.get("plan_id")
+                or newest.id != pending["plan_id"] or newest.operation != "PLAN"
+                or newest.lifecycle_state != "SUCCEEDED"
+                or newest.stack_id != self.api.stack_id
+                or not str(newest.display_name or "").startswith(self.job_prefix)):
+            return None
+        now = utcnow()
+        if (now - newest.time_created > THROTTLED_KEEP
+                or now - datetime.fromisoformat(pending["time"]) > THROTTLED_KEEP):
+            return None
+        return newest
+
     def poll(self, job):
-        while job.lifecycle_state in ACTIVE and self.available(18):
-            time.sleep(7)
+        while job.lifecycle_state in ACTIVE and self.available(self.poll_seconds + 11):
+            time.sleep(self.poll_seconds)
             job = self.api.job(job.id)
         return job
+
+    def check_foreign(self, jobs):
+        """Stop when the other operating mode created Stack jobs inside the guarded window."""
+        if not self.foreign_prefix:
+            return
+        for job in jobs:
+            if not str(getattr(job, "display_name", "") or "").startswith(self.foreign_prefix):
+                continue
+            created = getattr(job, "time_created", None)
+            if self.foreign_since is None or created is None or created >= self.foreign_since:
+                raise Halt("MODE_CONFLICT")
 
     def finish_instance(self, instances):
         require(len(instances) == 1, "ALREADY_EXISTS")
@@ -548,7 +913,8 @@ class Retry:
             self.state["binding"] = binding
             self.store.save()
         result = self.attempt()
-        if result != "CAPACITY_UNAVAILABLE" or not self.available(REPLAN_SECONDS, work=True):
+        if (result != "CAPACITY_UNAVAILABLE" or self.plan_kept
+                or not self.available(REPLAN_SECONDS, work=True)):
             return result
         # Exactly one more pass, never a loop: the released Apply record is gone, so the pass
         # repeats every pre-submit check (inventory, active jobs, cost, reviewed config) and
@@ -566,6 +932,7 @@ class Retry:
         inventory = self.api.inspect(self.target)
         instances = inventory[0]
         jobs = self.api.jobs()
+        self.check_foreign(jobs)
         pending = self.state.get("pending")
         active = [job for job in jobs if job.lifecycle_state in ACTIVE]
         # Observe previously unknown (including manually launched) jobs, without submitting.
@@ -578,7 +945,34 @@ class Retry:
                                          "operation": "APPLY", "time": timestamp(),
                                          "external": True}
             return "JOB_IN_PROGRESS"
-        if pending:
+        resend = None
+        if (pending and not pending.get("id") and pending["operation"] == "PLAN"
+                and pending.get("throttled") and not instances
+                and not any(job.display_name == pending["name"] for job in jobs)):
+            # OCI answered this Plan request with 429 and no job of that name exists. It is
+            # sent again below, after every pre-submit check, as this run's one Plan request.
+            if utcnow() - datetime.fromisoformat(pending["time"]) > THROTTLED_KEEP:
+                self.state.pop("pending")
+                return "JOB_IN_PROGRESS"
+            resend, pending = pending, None
+        resend_apply = None
+        if (pending and not pending.get("id") and pending["operation"] == "APPLY"
+                and pending.get("throttled") and not pending.get("external") and not instances
+                and not any(job.display_name == pending["name"] for job in jobs)):
+            # OCI answered this Apply request with 429 and no job of that name exists. It is
+            # sent again only for the very Plan it was made for, and only while that Plan is
+            # still the newest job of the Stack and fresh; the checks below run again first.
+            # Otherwise the record is released and the next run starts from a new Plan.
+            job = self.resendable_plan(pending, jobs)
+            if job is None:
+                print(f"resend operation=APPLY name={tail(pending['name'])} found_in_list=no "
+                      "action=release")
+                self.state.pop("pending")
+                return "JOB_IN_PROGRESS"
+            resend_apply, pending = pending, {"time": job.time_created.isoformat()}
+        if resend_apply:
+            pass
+        elif pending:
             if pending.get("id"):
                 job = self.api.job(pending["id"])
             else:
@@ -600,6 +994,9 @@ class Retry:
                     return "JOB_IN_PROGRESS"
                 job = matches[0]
                 pending["id"] = job.id
+                if pending.get("throttled"):
+                    print(f"resend operation={pending['operation']} name={tail(pending['name'])} "
+                          "found_in_list=yes action=adopt")
             require(job.stack_id == self.api.stack_id and job.operation == pending["operation"]
                     and job.display_name == pending["name"], "UNKNOWN_ERROR")
             if job.operation == "APPLY":
@@ -617,8 +1014,17 @@ class Retry:
             self.api.reviewed_archive(self.target)
             if not self.available(12, work=True):
                 return "JOB_IN_PROGRESS"
-            job = self.submit("PLAN")
-            pending = self.state["pending"]
+            kept = None if resend else self.kept_plan(jobs)
+            if kept is not None:
+                # No new Plan: the kept one goes through every check below again.
+                record = self.state["plan"]
+                age = int((utcnow() - kept.time_created).total_seconds() // 60)
+                print(f"plan_reuse use={record['uses'] + 1}/{PLAN_REUSE_APPLIES} "
+                      f"age_min={age} plan={tail(kept.id)}")
+                job, pending = kept, {"time": kept.time_created.isoformat()}
+            else:
+                job = self.submit("PLAN", resend=resend)
+                pending = self.state["pending"]
         job = self.poll(job)
         if job.lifecycle_state in ACTIVE:
             return "JOB_IN_PROGRESS"
@@ -630,17 +1036,33 @@ class Retry:
             raise Halt("PLAN_VALIDATION_FAILED")
         if not self.available(40, work=True):
             return "JOB_IN_PROGRESS"
-        self.api.validate(job.id, self.target)
+        creates = self.api.validate(job.id, self.target)
+        # One line for the journal: what was validated. Identifiers are cut to their tail.
+        print(f"plan_validated creates={creates} plan={tail(job.id)}")
         self.api.reviewed_archive(self.target)
         inventory = self.api.inspect(self.target)
         if inventory[0]:
             return self.finish_instance(inventory[0])
-        if any(current.lifecycle_state in ACTIVE for current in self.api.jobs()):
+        current_jobs = self.api.jobs()
+        self.check_foreign(current_jobs)
+        if any(current.lifecycle_state in ACTIVE for current in current_jobs):
             return "JOB_IN_PROGRESS"
         self.api.check_cost(self.target, self.approval, inventory, utcnow())
         if not self.available(20, work=True):
             return "JOB_IN_PROGRESS"
-        apply = self.submit("APPLY", job.id)
+        record = self.state.get("plan")
+        reusing = (self.plan_reuse and isinstance(record, dict) and record.get("id") == job.id
+                   and isinstance(record.get("uses"), int) and record["uses"] >= 1)
+        try:
+            apply = self.submit("APPLY", job.id, resend=resend_apply)
+        except Rejected as refused:
+            if not reusing:
+                raise
+            return self.reuse_rejected(refused, record["uses"])
+        self.note_apply(job, apply.display_name)
+        sent = self.state["pending"].get("plan_id")
+        print(f"apply_submitted plan={tail(sent)} "
+              f"plan_id_match={'yes' if sent == job.id else 'no'}")
         return self.finish_apply(apply, [], self.state["pending"])
 
     def finish_apply(self, job, instances, pending):
@@ -658,23 +1080,96 @@ class Retry:
                 return "INSTANCE_PROVISIONING"
             return self.finish_instance(instances)
         if job.lifecycle_state == "FAILED":
-            failure = self.api.failure(job.id)
+            # One read of the job log gives the category and its first error line; an API
+            # object without that method gives the category alone.
+            if callable(getattr(type(self.api), "failure_detail", None)):
+                failure, line = self.api.failure_detail(job.id)
+            else:
+                failure, line = self.api.failure(job.id), "-"
             if failure == "CAPACITY_UNAVAILABLE" and not pending.get("external"):
                 if instances:
                     return self.finish_instance(instances)
                 self.state.pop("pending")
+                self.after_capacity(pending)
                 return failure
+            if (self.plan_reuse and pending.get("reuse") and failure == "UNKNOWN_ERROR"
+                    and not instances and not pending.get("external")):
+                # Only a Plan that was applied again gets this second chance, and only for a
+                # failure that is neither capacity nor a named terminal one (authentication,
+                # permission, quota): the Plan is dropped and the next run makes a new one.
+                return self.reuse_failed(pending, line)
             raise Halt(failure if failure != "CAPACITY_UNAVAILABLE" else "UNKNOWN_ERROR")
         raise Halt("UNKNOWN_ERROR")
 
 
+def _reuse_methods():
+    def after_capacity(self, pending):
+        """A capacity failure is the normal end of an Apply. A reused Plan that reached it has
+        worked; a Plan that is used up or too old is dropped so a new one is made."""
+        if not self.plan_reuse:
+            return
+        if pending.get("reuse"):
+            (self.state.get("reuse") or {}).pop("failures", None)
+        record = self.state.get("plan")
+        if not isinstance(record, dict):
+            return
+        age = utcnow() - datetime.fromisoformat(record["time"])
+        if record.get("uses", PLAN_REUSE_APPLIES) >= PLAN_REUSE_APPLIES or age > PLAN_REUSE_AGE:
+            self.state.pop("plan")
+        else:
+            self.plan_kept = True
+
+    def reuse_failed(self, pending, line):
+        reuse = self.state.get("reuse") if isinstance(self.state.get("reuse"), dict) else {}
+        reuse["failures"] = reuse.get("failures", 0) + 1
+        reuse["last_error"] = line
+        reuse["last_failed_at"] = timestamp()
+        if reuse["failures"] >= REUSE_FAILURES_OFF:
+            reuse["off"] = timestamp()
+        self.state["reuse"] = reuse
+        self.state["reuse_failed"] = self.state.get("reuse_failed", 0) + 1
+        print(f"reuse_failed use={pending['reuse'] + 1}/{PLAN_REUSE_APPLIES} "
+              f"plan={tail(pending.get('plan_id'))} failures={reuse['failures']} "
+              f"off={'yes' if reuse.get('off') else 'no'} error={line}")
+        self.state.pop("pending")
+        self.state.pop("plan", None)
+        return "REUSE_FAILED"
+
+    def reuse_rejected(self, refused, uses):
+        """OCI refused the Apply request for a Plan that was being applied again. When the job
+        list confirms that no job of that name exists, this ends like a failed reuse: the Plan
+        and the request record are dropped and the next run makes a new Plan. Anything less
+        certain keeps the request record, as for every other unclear submission."""
+        pending = self.state["pending"]
+        if not self.available(10, work=True):
+            raise Ambiguous from None
+        try:
+            jobs = self.api.jobs()
+        except Exception:
+            raise Ambiguous from None
+        if any(job.display_name == pending["name"] for job in jobs):
+            raise Ambiguous from None
+        print(f"apply_rejected status={refused.status} code={refused.code or '-'} "
+              f"name={tail(pending['name'])} found_in_list=no reuse=yes")
+        line = f"접수 거절 HTTP {refused.status}" + (f" {refused.code}" if refused.code else "")
+        return self.reuse_failed(dict(pending, reuse=uses), line)
+
+    Retry.after_capacity = after_capacity
+    Retry.reuse_failed = reuse_failed
+    Retry.reuse_rejected = reuse_rejected
+
+
+_reuse_methods()
+
+
 def notify(env, text):
+    """Send a Telegram message. Returns None when not configured, else whether it was sent."""
     token = env.get("TELEGRAM_BOT_TOKEN")
     chat = env.get("TELEGRAM_CHAT_ID")
     if not token or not chat:
-        return
+        return None
     if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
-        return
+        return None
     payload = json.dumps({"chat_id": chat, "text": f"OCI auto retry: {text}"}).encode()
     try:
         request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload,
@@ -683,6 +1178,8 @@ def notify(env, text):
             pass
     except Exception:
         print("Telegram delivery could not be confirmed.")
+        return False
+    return True
 
 
 def time_pair(moment):
@@ -705,6 +1202,11 @@ REASONS = {
     "CHECK_PASSED": "읽기 전용 점검 항목을 모두 통과했습니다. OCI Job은 만들지 않았습니다.",
     "CHECK_FAILED": "읽기 전용 점검에서 실패한 항목이 있습니다. OCI Job은 만들지 않았습니다.",
     "UNKNOWN_ERROR": "예상치 못한 오류입니다. 원본 응답은 출력하지 않습니다.",
+    "MODE_CONFLICT": "다른 운영 방식(GitHub Actions/AMD Micro)의 Stack Job이 확인되어 중단했습니다.",
+    "REUSE_FAILED": "다시 쓴 Plan의 Apply가 용량 부족이 아닌 이유로 실패하거나 접수 단계에서 거절돼 "
+                    "그 Plan을 버렸습니다. "
+                    "다음 실행이 새 Plan부터 시작합니다.",
+    "SUBMIT_INVALID": "Job 요청을 만들지 못했습니다(프로그램 오류). OCI로 보낸 요청은 없습니다.",
 }
 
 
@@ -742,12 +1244,16 @@ class Check:
         self.approval = approval
         self.now = now
         self.items = []
+        self.api = None
 
     def step(self, name, action):
         try:
             value = action()
         except Halt as error:
             self.items.append((name, error.args[0], False))
+            return None
+        except AuthUnavailable:
+            self.items.append((name, "AUTH_UNAVAILABLE", False))
             return None
         except Exception as error:
             self.items.append((name, api_status(error), False))
@@ -763,7 +1269,7 @@ class Check:
         if self.step("OCI_TARGET 형식", lambda: validate_target(target)) is None and \
                 self.items[-1][2] is False:
             return self.result()
-        api = self.step("OCI 인증 정보와 서명 키", lambda: OCI(self.env, read_only=True))
+        api = self.api = self.step("OCI 인증 정보와 서명 키", lambda: OCI(self.env, read_only=True))
         if api is None:
             return self.result()
         inventory = self.step("Stack·홈 리전·AD·구획·인스턴스 조회", lambda: api.inspect(target))
@@ -945,7 +1451,10 @@ def main(env=None, phase="all"):
             wait, work = script_budgets(env.get("JOB_STARTED_AT"), int(time.time()))
             api = OCI(env)
             clock = time.monotonic()
-            result = Retry(store, api, target, approval, clock + wait, clock + work).run()
+            runner = Retry(store, api, target, approval, clock + wait, clock + work)
+            # Mode interlock: AMD Micro jobs from the last day block GitHub Actions submissions.
+            runner.foreign_prefix, runner.foreign_since = MICRO_PREFIX, now - FOREIGN_WINDOW
+            result = runner.run()
             terminal_now = result in TERMINAL
     except StateUnwritable:
         result = "UNKNOWN_ERROR"

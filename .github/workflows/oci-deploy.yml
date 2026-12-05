@@ -1,0 +1,115 @@
+name: OCI Micro deploy
+
+# Runs only when .github/oci-deploy/request changes on this development branch.
+#   mode=dry-run (or no mode): read-only; every OCI request is GET/HEAD plus the usage query.
+#   mode=apply + plan_sha256=<approved hash>: Step B for a tenancy without our Micro.
+#   mode=resume + plan_sha256=<approved hash>: Step B continued on the existing Micro; no
+#   LaunchInstance is possible. Both recompute the plan hash, including every deployment
+#   file, and refuse unless it equals the approved hash; writes outside the plan's allowlist
+#   are blocked before they are sent.
+#   mode=verify + plan_sha256=<approved hash>: on the installed Micro, program update and the
+#   read-only check only (dry-run for it: mode=dry-run with plan=verify). No reboot, no IAM
+#   write, no configuration change.
+#   mode=telegram-test + plan_sha256: verify, then Telegram settings to the Micro and one
+#   test message. mode=activate + plan_sha256: verify, every activation gate, then
+#   PENDING_ACTIVATION and, once checked, ACTIVE. The receipt code comes from the secret
+#   TELEGRAM_CODE. Neither starts a Plan or an Apply.
+#   mode=approve + plan_sha256 + approve_month=YYYY-MM: one month's usage approval.
+#   mode=deactivate + plan_sha256: emergency stop of the retry timer; never cancels a job.
+#   mode=update + plan_sha256: program update on a Micro that may be ACTIVE (idle retry, run lock,
+#   records and timer kept; previous release restored or the retry stopped on failure).
+#   mode=fix-policy + plan_sha256: one use; replaces the two job statements of the policy
+#   oci-retry-micro with the planned ones. Using it again needs a new approval.
+#   mode=clear-halt + plan_sha256: releases a PERMISSION_ERROR halt only; starts and submits nothing.
+#   mode=release-pending + plan_sha256: one use; on a DISABLED Micro removes one Apply request that
+#   OCI never accepted (checked in OCI first). Changes nothing else; starts and submits nothing.
+#   mode=diagnose + plan_sha256: read-only diagnosis of the scheduled retry runs (timer, service
+#   results, journal, records). Installs nothing, starts no unit, changes no setting or state.
+#   mode=inspect: read-only console/boot state. mode=console-cleanup: Step B-2's own console
+#   histories only.
+#   mode=revoke-key: removes the one-time SSH key from the Micro's metadata after a run that
+#   was killed before its own cleanup; that metadata update is the only write.
+# No schedule: nothing runs unless a request is committed.
+on:
+  push:
+    branches:
+      - ccr-cbbe6fa3-q0s5xt
+    paths:
+      - .github/oci-deploy/request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ github.repository == 'lsyzxc123-tech/oci-auto-retry' }}
+    runs-on: ubuntu-24.04
+    # The deployment stops itself after 70 minutes and cleans up; this is the hard limit.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install pinned OCI SDK
+        run: python -m pip install --disable-pip-version-check --quiet -r requirements.txt
+      - name: Read the requested mode
+        id: request
+        run: |
+          mode="$(sed -n 's/^mode=\([a-z-]*\)[[:space:]]*$/\1/p' .github/oci-deploy/request | tail -n 1)"
+          echo "mode=${mode:-dry-run}" >> "$GITHUB_OUTPUT"
+      - name: Deployment request (dry-run, inspect, or approved apply/resume)
+        if: ${{ !runner.debug && steps.request.outputs.mode != 'telegram-test' && steps.request.outputs.mode != 'activate' }}
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          OCI_RETRY_ENABLED: ${{ vars.OCI_RETRY_ENABLED }}
+          # Presence flags only: the Telegram values never reach the dry-run.
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && 'set' || '' }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID != '' && 'set' || '' }}
+        run: python -I -B scripts/oci_deploy.py request .github/oci-deploy/request
+      # Only this mode receives the Telegram values. They go to the Micro over SSH stdin and
+      # are never printed; every other mode sees presence flags only.
+      - name: Telegram settings and test message (approved telegram-test)
+        if: ${{ !runner.debug && steps.request.outputs.mode == 'telegram-test' }}
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          OCI_RETRY_ENABLED: ${{ vars.OCI_RETRY_ENABLED }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && 'set' || '' }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID != '' && 'set' || '' }}
+          OCI_DEPLOY_TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          OCI_DEPLOY_TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -I -B scripts/oci_deploy.py request .github/oci-deploy/request
+      # Only this mode receives the receipt code from the Telegram test message. It is read
+      # from a secret so that it appears neither in a commit nor in a log.
+      - name: Activation (approved activate)
+        if: ${{ !runner.debug && steps.request.outputs.mode == 'activate' }}
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          OCI_RETRY_ENABLED: ${{ vars.OCI_RETRY_ENABLED }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN != '' && 'set' || '' }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID != '' && 'set' || '' }}
+          OCI_DEPLOY_TELEGRAM_CODE: ${{ secrets.TELEGRAM_CODE }}
+        run: python -I -B scripts/oci_deploy.py request .github/oci-deploy/request

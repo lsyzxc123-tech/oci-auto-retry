@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Operator command for the OCI ARM retry runner on the AMD Micro server.
+# Every subcommand needs sudo. Only `enable` turns on automatic retries.
+set -euo pipefail
+
+PY=/opt/oci-retry/venv/bin/python
+APP=/opt/oci-retry/current/scripts/micro_retry.py
+ETC=/etc/oci-retry
+SVC=oci-retry
+SAFE_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+die() { printf '오류: %s\n' "$*" >&2; exit 1; }
+[[ "$(id -u)" -eq 0 ]] || die "sudo oci-retryctl ${1:-help} 로 실행하세요"
+[[ -x "$PY" && -f "$APP" ]] || die "설치되지 않았습니다: sudo ./deploy/install.sh"
+
+stack_id() { sed -n 's/^OCI_STACK_ID=//p' "$ETC/env" | tail -n 1; }
+# Runs the Python helper as the service account with a minimal environment, so files it
+# writes keep the service ownership and no root environment leaks into it.
+as_service() { runuser -u "$SVC" -- env -i PATH="$SAFE_PATH" OCI_STACK_ID="$(stack_id)" "$PY" -I -B "$APP" "$@"; }
+# Root-only helper commands (activation records, Telegram settings): minimal environment.
+as_root() { env -i PATH="$SAFE_PATH" OCI_RETRY_GROUP="$SVC" "$PY" -I -B "$APP" "$@"; }
+GUARD=oci-retry-pending-guard
+SELF="$(readlink -f "$0")"
+
+# Starts a oneshot unit and prints what that run logged. Returns the unit's own result.
+#
+# The journal position is taken before the start. A unit that finishes successfully and is
+# referenced by nothing is unloaded at once, so its InvocationID cannot be asked for afterwards;
+# doing that made a passing check print nothing and exit 1 (an empty id failed the function and
+# `set -e` ended the script).
+# BEGIN run_unit
+run_unit() {
+  local unit="$1" cursor="" rc=0
+  cursor="$(journalctl -n 0 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p')" || cursor=""
+  systemctl start "$unit" || rc=$?
+  journalctl --sync >/dev/null 2>&1 || true
+  if [[ -n "$cursor" ]]; then
+    journalctl --no-pager -o cat -u "$unit" --after-cursor="$cursor" || true
+  else
+    journalctl --no-pager -o cat -u "$unit" -n 80 || true
+  fi
+  echo "UNIT_RESULT · $unit · exit $rc"
+  return "$rc"
+}
+# END run_unit
+
+usage() {
+  cat <<'EOF'
+sudo oci-retryctl <명령>
+  status                 상태 요약(로컬만, OCI 호출 없음)
+  check                  읽기 전용 OCI 점검(Job 생성·상태 변경 없음)
+  logs [N]               최근 재시도 로그 N줄(기본 40)
+  edit env|target        설정 편집 후 형식 확인
+  approve YYYY-MM <OCPU시간> <GB시간> --reviewed
+                         OCI Billing 확인 후 이번 달/다음 달 무료 사용량 승인 기록
+  validate               설정 형식만 확인
+  enable --github-disabled
+                         GitHub Actions 방식이 꺼진 것을 확인한 뒤 20분 타이머 시작(미확정 상태)
+  confirm-activation     미확정 활성화를 확정(10분 안에 하지 않으면 서버가 스스로 끕니다)
+  activation-state       DISABLED / PENDING_ACTIVATION / ACTIVE / HALTED
+  disable                타이머 비활성화(진행 중 실행은 최대 15분 안에 종료)
+  stop-now               진행 중 실행 즉시 종료(사전 기록으로 다음 실행이 복구)
+  clear-halt --yes [--force]
+                         HALT 해제(SUCCESS는 --force 필요)
+  release-pending --yes --name <Job 이름>
+                         DISABLED일 때만: Job ID가 없는 APPLY 대기 요청 1건 해제(다른 상태는 그대로)
+  plan-reuse-on --yes    재사용 실패 2회 연속으로 꺼진 Plan 재사용을 다시 켬
+  stall-test             멈춤 알림 문구를 시험으로 1회 전송(상태는 바꾸지 않음)
+  heartbeat              생존 알림 즉시 1회 전송
+  telegram-set           표준 입력 2줄(봇 토큰, 채팅 ID)을 env에 기록(값은 출력하지 않음)
+  telegram-test          확인 코드가 든 시험 메시지 1건 전송
+  telegram-verify        받은 코드(표준 입력)로 수신 확인
+  telegram-status        Telegram 설정·수신 확인 상태
+  security               읽기 전용 보안 점검
+  probe-stack <OCID>     다른 Stack 읽기가 거부되는지 확인(IAM 범위 검증, 읽기 전용)
+EOF
+}
+
+command="${1:-help}"
+shift || true
+case "$command" in
+  status)
+    as_service status
+    echo
+    systemctl list-timers 'oci-retry*' --all --no-pager || true
+    ;;
+  check)
+    rc=0
+    run_unit oci-retry-check.service || rc=$?
+    exit "$rc"
+    ;;
+  logs)
+    lines="${1:-40}"
+    [[ "$lines" =~ ^[0-9]{1,4}$ ]] || die "logs [숫자]"
+    journalctl -u oci-retry.service -n "$lines" --no-pager -o short-iso --utc
+    ;;
+  edit)
+    case "${1:-}" in
+      env) file="$ETC/env" ;;
+      target) file="$ETC/target.json" ;;
+      *) die "edit env|target (승인은 approve 명령 사용)" ;;
+    esac
+    "${EDITOR:-nano}" "$file"
+    chown root:root "$ETC/env" && chmod 0600 "$ETC/env"
+    [[ -e "$ETC/target.json" ]] && chown "root:$SVC" "$ETC/target.json" && chmod 0640 "$ETC/target.json"
+    as_service validate-config || true
+    ;;
+  approve)
+    env -i PATH="$SAFE_PATH" OCI_RETRY_GROUP="$SVC" "$PY" -I -B "$APP" approve "$@"
+    ;;
+  validate)
+    as_service validate-config
+    ;;
+  enable)
+    if [[ "${1:-}" != "--github-disabled" ]]; then
+      cat <<'EOF'
+먼저 GitHub Actions 방식을 끄세요(두 방식이 동시에 Apply하지 않도록):
+  1) 저장소 Settings → Secrets and variables → Actions → Variables: OCI_RETRY_ENABLED 삭제 또는 false
+  2) Actions → OCI ARM retry → ⋯ → Disable workflow
+확인했으면: sudo oci-retryctl enable --github-disabled
+EOF
+      exit 2
+    fi
+    as_service validate-config || die "설정을 먼저 고치세요"
+    # DISABLED -> PENDING_ACTIVATION. The record is written atomically; any other state is
+    # refused unchanged. No run calls OCI until confirm-activation.
+    as_root activation-pending
+    # Started for this boot only. confirm-activation makes it persistent, so a reboot while
+    # pending leaves the timer off.
+    systemctl start oci-retry.timer
+    # The server ends an unconfirmed activation by itself, one minute after it expires.
+    systemctl stop "$GUARD.timer" "$GUARD.service" 2>/dev/null || true
+    systemctl reset-failed "$GUARD.service" 2>/dev/null || true
+    if ! systemd-run --quiet --collect --on-active=11min --unit="$GUARD" "$SELF" guard; then
+      systemctl stop oci-retry.timer || true
+      as_root activation-disable
+      die "만료 감시를 걸지 못해 활성화를 취소했습니다"
+    fi
+    systemctl list-timers oci-retry.timer --no-pager
+    echo "PENDING_ACTIVATION · 10분 안에 확정: sudo oci-retryctl confirm-activation"
+    ;;
+  confirm-activation)
+    systemctl is-active --quiet oci-retry.timer || die "타이머가 실행 중이 아닙니다 · enable부터 다시 하세요"
+    systemctl enable oci-retry.timer
+    rc=0
+    as_root activation-confirm || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      "$SELF" guard || true   # an expired or damaged record: turn the timer off now
+      exit "$rc"
+    fi
+    systemctl stop "$GUARD.timer" 2>/dev/null || true
+    echo "활성화 확정 · 이 시각 이후 GitHub Actions Job이 보이면 MODE_CONFLICT로 중단합니다"
+    ;;
+  guard)
+    verdict="$(as_root activation-guard)" || verdict="GUARD_ERROR"
+    echo "$verdict"
+    if [[ "$verdict" != GUARD_OK* ]]; then
+      systemctl disable --now oci-retry.timer || true
+      echo "타이머 비활성화 · 확정되지 않았거나 읽을 수 없는 활성화 기록"
+    fi
+    ;;
+  activation-state)
+    as_root activation-state
+    ;;
+  disable)
+    # Any state -> DISABLED. Safe to repeat. Jobs already submitted to OCI are not cancelled.
+    systemctl disable --now oci-retry.timer
+    systemctl stop "$GUARD.timer" "$GUARD.service" 2>/dev/null || true
+    as_root activation-disable
+    if systemctl is-active --quiet oci-retry.service; then
+      echo "진행 중 실행은 최대 15분 안에 끝납니다. 즉시 종료: sudo oci-retryctl stop-now"
+    fi
+    echo "비활성화됨 · 생존 알림은 계속됩니다"
+    ;;
+  stop-now)
+    systemctl stop oci-retry.service
+    echo "종료됨 · 이미 OCI에 접수된 Job은 OCI 콘솔 Resource Manager에서 확인하세요"
+    ;;
+  telegram-set|telegram-test|telegram-verify|telegram-status|stall-test)
+    # Root only: the env file with the token is 0600 root. Values never appear in arguments.
+    env -i PATH="$SAFE_PATH" "$PY" -I -B "$APP" "$command"
+    ;;
+  clear-halt)
+    as_service clear-halt "$@"
+    ;;
+  release-pending)
+    as_service release-pending "$@"
+    ;;
+  plan-reuse-on)
+    as_service plan-reuse-on "$@"
+    ;;
+  probe-stack)
+    as_service probe-stack "$@"
+    ;;
+  heartbeat)
+    rc=0
+    run_unit oci-retry-heartbeat.service || rc=$?
+    exit "$rc"
+    ;;
+  security)
+    echo "## SSH (sshd -T)"
+    sshd -T 2>/dev/null | grep -Ei '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication|maxauthtries) ' || echo "sshd -T 실패"
+    echo "## 파일 권한"
+    stat -c '%a %U:%G %n' "$ETC" "$ETC"/* /var/lib/oci-retry /var/lib/oci-retry/state.json 2>/dev/null || true
+    echo "## 다른 로컬 사용자의 인스턴스 메타데이터 접근(nobody)"
+    if runuser -u nobody -- "$PY" -I -c 'import urllib.request as u; u.urlopen(u.Request("http://169.254.169.254/opc/v2/instance/region", headers={"Authorization": "Bearer Oracle"}), timeout=3)' 2>/dev/null; then
+      echo "가능 · 이 서버의 모든 프로세스가 Instance Principal 토큰을 받을 수 있습니다(deploy/README.md 메타데이터 보호 참고)"
+    else
+      echo "차단됨 또는 응답 없음"
+    fi
+    echo "## 공개 키 이외 비밀 파일 권한"
+    find /home -path '*/.ssh/*' -type f ! -name '*.pub' ! -name 'known_hosts*' ! -name 'config' ! -name 'authorized_keys' -perm /077 -printf '권한 과다: %m %p\n' 2>/dev/null || true
+    echo "## 수신 대기 포트"
+    ss -tlnH 2>/dev/null | awk '{print $4}' | sort -u
+    echo "## systemd 격리 점수(낮을수록 안전)"
+    systemd-analyze security oci-retry.service --no-pager 2>/dev/null | tail -n 1 || true
+    ;;
+  help|-h|--help)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
