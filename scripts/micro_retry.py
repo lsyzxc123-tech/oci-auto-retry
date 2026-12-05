@@ -59,7 +59,7 @@ SMALL_MIN_SECONDS = 4 * 60
 # A new 1/6 pass starts at most every this many runs (2026-12-04: one pass per run sent 25
 # Apply requests in a day, most of them refused with 429). An unclear 1/6 Apply is always
 # followed up at once.
-SMALL_EVERY = 2
+SMALL_EVERY = 3
 STALL_AFTER = timedelta(hours=3)
 # An Apply request without a job id is the one record that can hold every later attempt back.
 STALL_AFTER_UNSEEN_APPLY = timedelta(hours=1)
