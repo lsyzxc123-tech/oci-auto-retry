@@ -9,6 +9,8 @@
 - Fault Domain: 지정하지 않습니다. Plan 에 `fault_domain` 이 들어 있으면 거부하고, OCI 가 용량 있는 FD 에 자동 배치합니다. 성공 요약에 실제 FD 를 표시합니다.
 - 서버 하나 확보되면(SUCCESS) 중단값이 저장되어 이후 OCI 를 호출하지 않습니다. 이미 다른 A1 인스턴스가 있으면 모든 크기에서 새 생성을 차단합니다.
 - 무료 초과 차단: 어떤 크기도 2 OCPU·12 GB 를 넘을 수 없고, 선택한 크기 기준으로 월 1,500 OCPU시간·9,000 GB시간·볼륨 200 GB 안인지 매번 확인합니다. 같은 이름·같은 Terraform 주소라 중복 생성은 불가합니다.
+- 용량 보고서(선택, 기본 꺼짐): `OCI_MONTHLY_APPROVAL` 에 `"capacity_report": true` 를 넣으면 매 시도 전에 `CreateComputeCapacityReport` 로 4개 크기의 가용 여부를 한 번에 조회해 우선순위가 가장 높은 `AVAILABLE` 크기를 고릅니다. 권한(`COMPUTE_CAPACITY_REPORT_CREATE`)이 없거나 오류·무료 계정 미지원이면 조용히 건너뛰고 기존 순환을 씁니다. 보고서는 순간 스냅샷이며 생성을 보장하지 않습니다. 이 조회는 인스턴스를 만들지 않습니다. 요금 문서는 확인하지 못했습니다(미확인).
+- Plan~Apply 사이 보호: Apply 직전에 Stack 구성 해시와 Stack 변수(계획한 크기)를 다시 확인하고, 달라졌으면 중단합니다. Apply 는 검증한 Plan ID 만 씁니다. 변수 변경 직후에도 읽어 확인합니다.
 - 추가 권한: Stack 변수 변경에 `manage orm-stacks`(update) 권한이 필요합니다. 계정 소유자 승인 항목입니다.
 - Terraform 쪽 예시:
 

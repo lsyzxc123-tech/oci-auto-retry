@@ -292,6 +292,35 @@ class OCI:
         details = self.oci.resource_manager.models.UpdateStackDetails(
             variables=dict(current, **want))
         self.rm.update_stack(self.stack_id, details)
+        self.require_stack_tier(tier)
+
+    def require_stack_tier(self, tier):
+        """Stack 변수가 계획한 크기 그대로인지 다시 읽어 확인 (Plan~Apply 사이 변경 감지)."""
+        current = dict(getattr(self.rm.get_stack(self.stack_id).data, "variables", None) or {})
+        require(str(current.get(VAR_OCPUS)) == str(tier[0])
+                and str(current.get(VAR_MEMORY)) == str(tier[1]))
+
+    def capacity(self, target):
+        """선택 기능. 크기별 가용 용량 보고서. 실패·미지원이면 None (순환으로 되돌아감)."""
+        try:
+            models = self.oci.core.models
+            details = models.CreateComputeCapacityReportDetails(
+                compartment_id=self.tenancy, availability_domain=target["ad"],
+                shape_availabilities=[models.CreateCapacityReportShapeAvailabilityDetails(
+                    instance_shape=SHAPE,
+                    instance_shape_config=models.CapacityReportInstanceShapeConfig(
+                        ocpus=o, memory_in_gbs=m)) for o, m in TIERS])
+            report = self.compute.create_compute_capacity_report(details).data
+            result = {}
+            for item in report.shape_availabilities:
+                config = item.instance_shape_config
+                key = (int(config.ocpus), int(config.memory_in_gbs))
+                if key in TIERS and item.availability_status == "AVAILABLE" \
+                        and (item.available_count or 0) >= 1:
+                    result[key] = result.get(key, 0) + item.available_count
+            return result
+        except Exception:
+            return None
 
     def check_cost(self, target, approval, inventory, now, tier=TIERS[0]):
         _, a1, compartments, domains = inventory
@@ -440,7 +469,17 @@ class Retry:
         self.deadline = deadline
 
     def current_tier(self):
-        return TIERS[self.state.get("tier_index", 0) % len(TIERS)]
+        rotation = TIERS[self.state.get("tier_index", 0) % len(TIERS)]
+        if self.approval.get("capacity_report") is not True:
+            return rotation
+        available = self.api.capacity(self.target)
+        self.state["capacity_report"] = "OK" if available is not None else "UNAVAILABLE"
+        if not available:
+            return rotation  # 조회 불가이거나 가용 없음 → 기존 순환 유지
+        for tier in TIERS:  # 우선순위 순서로 가용한 첫 크기
+            if tier in available:
+                return tier
+        return rotation
 
     @staticmethod
     def pending_tier(pending):
@@ -568,6 +607,7 @@ class Retry:
             return self.finish_instance(inventory[0])
         if any(current.lifecycle_state in ACTIVE for current in self.api.jobs()):
             return "JOB_IN_PROGRESS"
+        self.api.require_stack_tier(tier)
         self.api.check_cost(self.target, self.approval, inventory, utcnow(), tier)
         if not self.available(20):
             return "JOB_IN_PROGRESS"

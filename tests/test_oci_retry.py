@@ -461,13 +461,15 @@ class TierTests(unittest.TestCase):
         with self.assertRaises(retry.Halt):
             api.set_tier((2, 8))
         api.rm.update_stack.assert_not_called()
-        api.rm.get_stack.return_value.data = NS(variables={
-            "other": "x", retry.VAR_OCPUS: "2", retry.VAR_MEMORY: "12"})
+        api.rm.get_stack.side_effect = [
+            NS(data=NS(variables={"other": "x", retry.VAR_OCPUS: "2", retry.VAR_MEMORY: "12"})),
+            NS(data=NS(variables={"other": "x", retry.VAR_OCPUS: "2", retry.VAR_MEMORY: "8"}))]
         api.set_tier((2, 8))
         details = api.rm.update_stack.call_args.args[1]
         self.assertEqual(details.variables, {"other": "x", retry.VAR_OCPUS: "2",
                                              retry.VAR_MEMORY: "8"})
         api.rm.update_stack.reset_mock()
+        api.rm.get_stack.side_effect = None
         api.rm.get_stack.return_value.data = NS(variables={
             retry.VAR_OCPUS: "2", retry.VAR_MEMORY: "8"})
         api.set_tier((2, 8))
@@ -499,6 +501,78 @@ class TierTests(unittest.TestCase):
                          (1, 6, "FAULT-DOMAIN-2"))
         with self.assertRaisesRegex(retry.Halt, "ALREADY_EXISTS"):
             api.inspect_instance(inst(3, 12), TARGET)
+
+
+class CapacityTests(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock(stack_id="stack")
+        self.store = Mock(data={})
+
+    def runner(self, approval):
+        return retry.Retry(self.store, self.api, TARGET, approval, time.monotonic() + 100)
+
+    def test_off_by_default_never_calls_report(self):
+        self.assertEqual(self.runner({}).current_tier(), (2, 12))
+        self.api.capacity.assert_not_called()
+
+    def test_picks_highest_priority_available(self):
+        self.api.capacity.return_value = {(1, 6): 2, (1, 4): 3}
+        self.assertEqual(self.runner({"capacity_report": True}).current_tier(), (1, 6))
+        self.assertEqual(self.store.data["capacity_report"], "OK")
+
+    def test_unsupported_falls_back_to_rotation(self):
+        self.api.capacity.return_value = None
+        self.store.data["tier_index"] = 2
+        self.assertEqual(self.runner({"capacity_report": True}).current_tier(), (1, 6))
+        self.assertEqual(self.store.data["capacity_report"], "UNAVAILABLE")
+
+    def test_nothing_available_keeps_rotation(self):
+        self.api.capacity.return_value = {}
+        self.store.data["tier_index"] = 1
+        self.assertEqual(self.runner({"capacity_report": True}).current_tier(), (2, 8))
+
+    def test_report_failure_is_swallowed(self):
+        import oci
+        api = object.__new__(retry.OCI)
+        api.oci, api.tenancy, api.compute = oci, "tenancy", Mock()
+        api.compute.create_compute_capacity_report.side_effect = FakeServiceError(404, "x")
+        self.assertIsNone(api.capacity(TARGET))
+
+    def test_report_parsing_and_request_shape(self):
+        import oci
+        api = object.__new__(retry.OCI)
+        api.oci, api.tenancy, api.compute = oci, "tenancy", Mock()
+        cfg = lambda o, m: NS(ocpus=o, memory_in_gbs=m)
+        api.compute.create_compute_capacity_report.return_value.data = NS(shape_availabilities=[
+            NS(instance_shape_config=cfg(2, 12), availability_status="OUT_OF_HOST_CAPACITY", available_count=0),
+            NS(instance_shape_config=cfg(1, 4), availability_status="AVAILABLE", available_count=1),
+            NS(instance_shape_config=cfg(4, 24), availability_status="AVAILABLE", available_count=9)])
+        self.assertEqual(api.capacity(TARGET), {(1, 4): 1})
+        details = api.compute.create_compute_capacity_report.call_args.args[0]
+        self.assertEqual(details.compartment_id, "tenancy")
+        self.assertEqual(len(details.shape_availabilities), 4)
+
+    def test_apply_blocked_if_stack_variables_changed_after_plan(self):
+        self.api.inspect.return_value = ([], False, [], [])
+        self.api.jobs.return_value = []
+        self.store.data["pending"] = {"name": "ours", "operation": "PLAN", "id": "job-id",
+                                      "time": retry.timestamp(), "tier": [2, 12]}
+        self.api.job.return_value = job("PLAN")
+        self.api.require_stack_tier.side_effect = retry.Halt("PLAN_VALIDATION_FAILED")
+        r = self.runner({})
+        r.poll = lambda item: item
+        with self.assertRaises(retry.Halt):
+            r.run()
+        self.api.submit.assert_not_called()
+
+    def test_set_tier_read_back_detects_mismatch(self):
+        import oci
+        api = object.__new__(retry.OCI)
+        api.stack_id, api.oci, api.rm = "stack", oci, Mock()
+        api.rm.get_stack.return_value.data = NS(variables={retry.VAR_OCPUS: "2",
+                                                           retry.VAR_MEMORY: "12"})
+        with self.assertRaises(retry.Halt):  # update 후에도 값이 안 바뀌면 중단
+            api.set_tier((2, 8))
 
 
 class FakeServiceError(Exception):
