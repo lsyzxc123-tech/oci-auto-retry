@@ -575,6 +575,22 @@ class CapacityTests(unittest.TestCase):
             api.set_tier((2, 8))
 
 
+class EtagTests(unittest.TestCase):
+    def test_update_sends_if_match_and_conflict_stops(self):
+        import oci
+        api = object.__new__(retry.OCI)
+        api.stack_id, api.oci, api.rm = "stack", oci, Mock()
+        current = NS(variables={retry.VAR_OCPUS: "2", retry.VAR_MEMORY: "12"})
+        after = NS(variables={retry.VAR_OCPUS: "2", retry.VAR_MEMORY: "8"})
+        api.rm.get_stack.side_effect = [NS(data=current, headers={"etag": "abc"}), NS(data=after)]
+        api.set_tier((2, 8))
+        self.assertEqual(api.rm.update_stack.call_args.kwargs, {"if_match": "abc"})
+        api.rm.get_stack.side_effect = [NS(data=current, headers={"etag": "abc"})]
+        api.rm.update_stack.side_effect = FakeServiceError(412, "NoEtagMatch")
+        with self.assertRaises(FakeServiceError):
+            api.set_tier((2, 8))
+
+
 class FakeServiceError(Exception):
     def __init__(self, status, code):
         self.status = status
