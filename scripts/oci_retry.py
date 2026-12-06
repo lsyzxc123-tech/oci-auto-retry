@@ -20,6 +20,10 @@ from cost_guard import oci_headroom, reserve
 REGION = "ap-osaka-1"
 STACK = "ai-media-group"
 SHAPE = "VM.Standard.A1.Flex"
+# 크기 우선순위 (OCPU, GB). 무료 합계(2 OCPU·12 GB)를 넘는 값은 어디서도 허용하지 않는다.
+TIERS = ((2, 12), (2, 8), (1, 6), (1, 4))
+MAX_OCPUS, MAX_GB = 2, 12
+VAR_OCPUS, VAR_MEMORY = "instance_ocpus", "instance_memory_gbs"
 STATE_BRANCH = "oci-auto-retry-state"
 STATE_PATH = "state.json"
 NETWORK_TYPES = {"oci_core_vcn", "oci_core_subnet", "oci_core_internet_gateway",
@@ -99,7 +103,8 @@ def rows(module):
         yield from rows(child)
 
 
-def validate_plan(plan, target):
+def validate_plan(plan, target, tier=TIERS[0]):
+    require(tier in TIERS and tier[0] <= MAX_OCPUS and tier[1] <= MAX_GB)
     require(str(plan.get("format_version", "")).split(".")[0] == "1")
     require(plan.get("errored", False) is False and plan.get("complete", True) is True)
     require(not any(plan.get(key) for key in
@@ -134,7 +139,9 @@ def validate_plan(plan, target):
                          ("availability_domain", target["ad"])):
         require(after.get(field) == value)
     shape, = after["shape_config"]
-    require(shape.get("ocpus") == 2 and shape.get("memory_in_gbs") == 12)
+    require(shape.get("ocpus") == tier[0] and shape.get("memory_in_gbs") == tier[1])
+    # Fault Domain 은 지정하지 않고 OCI 가 자동 배치하게 둔다.
+    require(not after.get("fault_domain"))
     source, = after["source_details"]
     require(source.get("source_type") == "image" and source.get("source_id") == target["image"])
     require(source.get("boot_volume_size_in_gbs") in (100, "100"))
@@ -273,9 +280,23 @@ class OCI:
                     matches.append(instance)
         return matches, a1, compartments, domains
 
-    def check_cost(self, target, approval, inventory, now):
+    def set_tier(self, tier):
+        """Stack 변수만 바꾼다 (이미 선언된 변수여야 함). 진행 중 Job 이 없을 때만 호출."""
+        require(tier in TIERS)
+        stack = self.rm.get_stack(self.stack_id).data
+        current = dict(getattr(stack, "variables", None) or {})
+        require(VAR_OCPUS in current and VAR_MEMORY in current)
+        want = {VAR_OCPUS: str(tier[0]), VAR_MEMORY: str(tier[1])}
+        if all(str(current[key]) == value for key, value in want.items()):
+            return
+        details = self.oci.resource_manager.models.UpdateStackDetails(
+            variables=dict(current, **want))
+        self.rm.update_stack(self.stack_id, details)
+
+    def check_cost(self, target, approval, inventory, now, tier=TIERS[0]):
         _, a1, compartments, domains = inventory
-        require(oci_headroom(approval, a1, 0, now), "COST_LIMIT_REACHED")
+        require(tier in TIERS)
+        require(oci_headroom(approval, a1, 0, now, *tier), "COST_LIMIT_REACHED")
         total = 0
         for compartment in compartments:
             for volume in self.pages(self.storage.list_volumes, compartment_id=compartment):
@@ -286,7 +307,7 @@ class OCI:
                                          availability_domain=domain.name, compartment_id=compartment):
                     if volume.lifecycle_state != "TERMINATED":
                         total += volume.size_in_gbs
-        require(oci_headroom(approval, a1, total, now), "COST_LIMIT_REACHED")
+        require(oci_headroom(approval, a1, total, now, *tier), "COST_LIMIT_REACHED")
         subnet = self.network.get_subnet(target["subnet"]).data
         require(subnet.lifecycle_state == "AVAILABLE" and subnet.prohibit_public_ip_on_vnic is False)
         image = self.compute.get_image(target["image"]).data
@@ -317,11 +338,11 @@ class OCI:
                     else self.rm.get_stack_tf_config(self.stack_id))
         require(archived_digest(read_payload(response)) == target["config_sha256"])
 
-    def validate(self, job_id, target):
+    def validate(self, job_id, target, tier=TIERS[0]):
         self.reviewed_archive(target, job_id)
         payload = read_payload(self.rm.get_job_tf_plan(job_id, tf_plan_format="JSON"))
         try:
-            validate_plan(json.loads(payload), target)
+            validate_plan(json.loads(payload), target, tier)
         except (KeyError, TypeError, ValueError, AttributeError):
             raise Halt("PLAN_VALIDATION_FAILED") from None
 
@@ -348,7 +369,7 @@ class OCI:
         require(instance.compartment_id == target["compartment"]
                 and instance.availability_domain == target["ad"]
                 and instance.image_id == target["image"] and instance.shape == SHAPE
-                and instance.shape_config.ocpus == 2 and instance.shape_config.memory_in_gbs == 12,
+                and (instance.shape_config.ocpus, instance.shape_config.memory_in_gbs) in TIERS,
                 "ALREADY_EXISTS")
         volumes = [v for v in self.pages(self.compute.list_boot_volume_attachments,
                                           target["ad"], target["compartment"], instance_id=instance.id)
@@ -364,8 +385,9 @@ class OCI:
                 if vnic.is_primary and vnic.subnet_id == target["subnet"]:
                     addresses.append(vnic.public_ip)
         require(len(addresses) == 1, "ALREADY_EXISTS")
-        return {"name": instance.display_name, "region": REGION, "ocpus": 2, "ram_gb": 12,
-                "boot_gb": 100, "ip": "할당됨" if addresses[0] else None, "state": "RUNNING",  # 실제 주소는 공개 저장소에 남기지 않는다
+        return {"name": instance.display_name, "region": REGION, "ocpus": instance.shape_config.ocpus,
+                "ram_gb": instance.shape_config.memory_in_gbs,
+                "fault_domain": getattr(instance, "fault_domain", None), "boot_gb": 100, "ip": "할당됨" if addresses[0] else None, "state": "RUNNING",  # 실제 주소는 공개 저장소에 남기지 않는다
                 "created_at": instance.time_created.isoformat(), "confirmed_at": timestamp()}
 
 
@@ -417,15 +439,28 @@ class Retry:
         self.approval = approval
         self.deadline = deadline
 
+    def current_tier(self):
+        return TIERS[self.state.get("tier_index", 0) % len(TIERS)]
+
+    @staticmethod
+    def pending_tier(pending):
+        tier = tuple(pending.get("tier") or TIERS[0])
+        require(tier in TIERS)
+        return tier
+
     def available(self, seconds):
         return time.monotonic() + seconds < self.deadline
 
-    def submit(self, operation, plan_id=None):
+    def submit(self, operation, plan_id=None, tier=TIERS[0]):
         name = "oci-retry-" + str(uuid.uuid4())
-        pending = {"name": name, "operation": operation, "time": timestamp()}
+        pending = {"name": name, "operation": operation, "time": timestamp(),
+                   "tier": list(tier)}
         if plan_id:
             pending["plan_id"] = plan_id
             self.state["attempts"] = self.state.get("attempts", 0) + 1
+            tries = self.state.setdefault("tier_attempts", {})
+            key = f"{tier[0]}/{tier[1]}"
+            tries[key] = tries.get(key, 0) + 1
         self.state["pending"] = pending
         self.store.save()
         try:
@@ -506,11 +541,13 @@ class Retry:
                 seen = datetime.fromisoformat(self.state["instance_seen_at"])
                 require(utcnow() - seen < timedelta(hours=24), "UNKNOWN_ERROR")
                 return "INSTANCE_PROVISIONING"
-            self.api.check_cost(self.target, self.approval, inventory, utcnow())
+            tier = self.current_tier()
+            self.api.check_cost(self.target, self.approval, inventory, utcnow(), tier)
             self.api.reviewed_archive(self.target)
             if not self.available(12):
                 return "JOB_IN_PROGRESS"
-            job = self.submit("PLAN")
+            self.api.set_tier(tier)
+            job = self.submit("PLAN", tier=tier)
             pending = self.state["pending"]
         job = self.poll(job)
         if job.lifecycle_state in ACTIVE:
@@ -523,17 +560,18 @@ class Retry:
             raise Halt("PLAN_VALIDATION_FAILED")
         if not self.available(40):
             return "JOB_IN_PROGRESS"
-        self.api.validate(job.id, self.target)
+        tier = self.pending_tier(pending)
+        self.api.validate(job.id, self.target, tier)
         self.api.reviewed_archive(self.target)
         inventory = self.api.inspect(self.target)
         if inventory[0]:
             return self.finish_instance(inventory[0])
         if any(current.lifecycle_state in ACTIVE for current in self.api.jobs()):
             return "JOB_IN_PROGRESS"
-        self.api.check_cost(self.target, self.approval, inventory, utcnow())
+        self.api.check_cost(self.target, self.approval, inventory, utcnow(), tier)
         if not self.available(20):
             return "JOB_IN_PROGRESS"
-        apply = self.submit("APPLY", job.id)
+        apply = self.submit("APPLY", job.id, tier)
         return self.finish_apply(apply, [], self.state["pending"])
 
     def finish_apply(self, job, instances, pending):
@@ -556,6 +594,8 @@ class Retry:
                 if instances:
                     return self.finish_instance(instances)
                 self.state.pop("pending")
+                # 용량 부족: 다음 실행은 다음 크기로 (끝까지 가면 처음으로)
+                self.state["tier_index"] = (self.state.get("tier_index", 0) + 1) % len(TIERS)
                 return failure
             raise Halt(failure if failure != "CAPACITY_UNAVAILABLE" else "UNKNOWN_ERROR")
         raise Halt("UNKNOWN_ERROR")
@@ -610,6 +650,7 @@ def summary(env, state, result, remaining, now):
              f"- 누적 Apply 시도 · {state.get('attempts', 0)}",
              f"- 다음 예약 예정 · {time_pair(next_run)}",
              f"- 서버 · {'RUNNING 확인' if server else 'RUNNING 확인 전'}",
+             f"- 크기별 Apply 시도 · {state.get('tier_attempts', {})} · 다음 시도 {TIERS[state.get('tier_index', 0) % len(TIERS)]}",
              f"- 월간 저장소 예약 시간 · {state.get('usage', {}).get('minutes', 0)}분",
              f"- 월간 완료된 스크립트 시간 합계 · {state.get('usage', {}).get('script_seconds', 0)}초",
              f"- 저장소 예산 잔여 추정 · {remaining}분" if remaining is not None
@@ -617,7 +658,7 @@ def summary(env, state, result, remaining, now):
              f"- 중단 · {stopped or '아니오'}"]
     if server:
         lines += [f"- 서버 · {server['name']} · {server['region']} · {server['state']}",
-                  f"- 사양 · {server['ocpus']} OCPU / {server['ram_gb']} GB / {server['boot_gb']} GB",
+                  f"- 사양 · {server['ocpus']} OCPU / {server['ram_gb']} GB / {server['boot_gb']} GB · FD {server.get('fault_domain') or '미확인'}",
                   f"- 공인 IP · {server['ip'] or '미할당'} (주소는 OCI 콘솔에서 확인)",
                   f"- 인스턴스 생성 시각 · {time_pair(datetime.fromisoformat(server['created_at']))}",
                   f"- RUNNING 확인 시각 · {time_pair(datetime.fromisoformat(server['confirmed_at']))}"]

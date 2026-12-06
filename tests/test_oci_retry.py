@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -295,7 +296,7 @@ class OrchestrationTests(unittest.TestCase):
         self.api.submit.return_value = job(state="ACCEPTED")
 
         def apply(operation, name, plan_id):
-            self.api.validate.assert_called_once_with("job-id", TARGET)
+            self.api.validate.assert_called_once_with("job-id", TARGET, retry.TIERS[0])
             self.assertEqual((operation, plan_id), ("APPLY", "job-id"))
             return job(state="ACCEPTED", name=name)
 
@@ -356,6 +357,148 @@ class OrchestrationTests(unittest.TestCase):
         server = api.inspect_instance(instance, TARGET)
         self.assertNotIn("203.0.113.7", json.dumps(server))
         self.assertEqual(server["ip"], "할당됨")
+
+
+class TierTests(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock(stack_id="stack")
+        self.api.inspect.return_value = ([], False, [], [])
+        self.api.jobs.return_value = []
+        self.store = Mock(data={})
+        self.runner = retry.Retry(self.store, self.api, TARGET, {}, time.monotonic() + 100)
+
+    def test_priority_order(self):
+        self.assertEqual(retry.TIERS, ((2, 12), (2, 8), (1, 6), (1, 4)))
+
+    def test_first_attempt_uses_top_tier_and_sets_stack_variables(self):
+        self.api.submit.side_effect = lambda op, name, plan_id=None: job(op, "ACCEPTED", name)
+        self.runner.poll = lambda item: item
+        self.runner.run()
+        self.api.set_tier.assert_called_once_with((2, 12))
+        self.assertEqual(self.store.data["pending"]["tier"], [2, 12])
+
+    def test_capacity_failure_moves_to_next_tier_and_wraps(self):
+        for expected in (1, 2, 3, 0):
+            self.store.data["pending"] = {"name": "ours", "operation": "APPLY", "id": "job-id",
+                                          "time": retry.timestamp()}
+            self.api.job.return_value = job(state="FAILED")
+            self.api.failure.return_value = "CAPACITY_UNAVAILABLE"
+            self.assertEqual(self.runner.run(), "CAPACITY_UNAVAILABLE")
+            self.assertEqual(self.store.data["tier_index"], expected)
+
+    def test_next_run_plans_the_next_tier(self):
+        self.store.data["tier_index"] = 2
+        self.api.submit.side_effect = lambda op, name, plan_id=None: job(op, "ACCEPTED", name)
+        self.runner.poll = lambda item: item
+        self.runner.run()
+        self.api.set_tier.assert_called_once_with((1, 6))
+        self.api.check_cost.assert_called_with(TARGET, {}, self.api.inspect.return_value,
+                                               unittest.mock.ANY, (1, 6))
+
+    def test_validation_uses_the_planned_tier(self):
+        self.store.data["pending"] = {"name": "ours", "operation": "PLAN", "id": "job-id",
+                                      "time": retry.timestamp(), "tier": [1, 4]}
+        self.api.job.return_value = job("PLAN")
+        self.api.submit.side_effect = lambda op, name, plan_id=None: job(op, "ACCEPTED", name)
+        self.runner.poll = lambda item: item
+        self.runner.run()
+        self.api.validate.assert_called_once_with("job-id", TARGET, (1, 4))
+        self.assertEqual(self.store.data["pending"]["tier"], [1, 4])
+
+    def test_unknown_tier_in_state_halts(self):
+        self.store.data["pending"] = {"name": "ours", "operation": "PLAN", "id": "job-id",
+                                      "time": retry.timestamp(), "tier": [4, 24]}
+        self.api.job.return_value = job("PLAN")
+        self.runner.poll = lambda item: item
+        with self.assertRaises(retry.Halt):
+            self.runner.run()
+        self.api.submit.assert_not_called()
+
+    def test_other_a1_instance_blocks_every_tier(self):
+        from cost_guard import oci_headroom
+        approval = {"month": "2026-12", "oci_free_reviewed": True, "oci_ocpu_hours": 0,
+                    "oci_gb_hours": 0}
+        now = retry.datetime(2026, 12, 1, tzinfo=retry.timezone.utc)
+        for tier in retry.TIERS:
+            self.assertTrue(oci_headroom(approval, False, 100, now, *tier))
+            self.assertFalse(oci_headroom(approval, True, 100, now, *tier))
+
+    def test_over_free_limit_never_allowed(self):
+        from cost_guard import oci_headroom
+        approval = {"month": "2026-12", "oci_free_reviewed": True, "oci_ocpu_hours": 0,
+                    "oci_gb_hours": 0}
+        now = retry.datetime(2026, 12, 1, tzinfo=retry.timezone.utc)
+        for tier in ((3, 12), (2, 13), (4, 24), (0, 0)):
+            self.assertFalse(oci_headroom(approval, False, 0, now, *tier))
+
+    def test_plan_for_each_tier_valid_and_mismatch_blocked(self):
+        for tier in retry.TIERS:
+            p = plan()
+            p["resource_changes"][0]["change"]["after"]["shape_config"] = [
+                {"ocpus": tier[0], "memory_in_gbs": tier[1]}]
+            retry.validate_plan(p, TARGET, tier)
+            with self.assertRaises(retry.Halt):
+                retry.validate_plan(p, TARGET, (2, 12) if tier != (2, 12) else (1, 4))
+
+    def test_plan_with_oversize_blocked_even_if_requested(self):
+        p = plan()
+        p["resource_changes"][0]["change"]["after"]["shape_config"] = [
+            {"ocpus": 4, "memory_in_gbs": 24}]
+        with self.assertRaises(retry.Halt):
+            retry.validate_plan(p, TARGET, (4, 24))
+
+    def test_fixed_fault_domain_blocked(self):
+        p = plan()
+        p["resource_changes"][0]["change"]["after"]["fault_domain"] = "FAULT-DOMAIN-1"
+        with self.assertRaises(retry.Halt):
+            retry.validate_plan(p, TARGET)
+
+    def test_set_tier_requires_declared_variables_and_only_changes_them(self):
+        import oci
+        api = object.__new__(retry.OCI)
+        api.stack_id, api.oci, api.rm = "stack", oci, Mock()
+        api.rm.get_stack.return_value.data = NS(variables={"other": "x"})
+        with self.assertRaises(retry.Halt):
+            api.set_tier((2, 8))
+        api.rm.update_stack.assert_not_called()
+        api.rm.get_stack.return_value.data = NS(variables={
+            "other": "x", retry.VAR_OCPUS: "2", retry.VAR_MEMORY: "12"})
+        api.set_tier((2, 8))
+        details = api.rm.update_stack.call_args.args[1]
+        self.assertEqual(details.variables, {"other": "x", retry.VAR_OCPUS: "2",
+                                             retry.VAR_MEMORY: "8"})
+        api.rm.update_stack.reset_mock()
+        api.rm.get_stack.return_value.data = NS(variables={
+            retry.VAR_OCPUS: "2", retry.VAR_MEMORY: "8"})
+        api.set_tier((2, 8))
+        api.rm.update_stack.assert_not_called()
+
+    def test_any_tier_instance_accepted_as_success(self):
+        api = object.__new__(retry.OCI)
+        api.stack_id, api.rm, api.compute, api.storage, api.network = (
+            "stack", Mock(), Mock(), Mock(), Mock())
+        state = {"version": 4, "resources": [
+            {"mode": "managed", "type": "oci_core_instance", "name": "arm",
+             "instances": [{"attributes": {"id": "instance"}}]}]}
+        api.rm.get_stack_tf_state.return_value.data = json.dumps(state)
+        api.compute.list_boot_volume_attachments.return_value = NS(
+            data=[NS(lifecycle_state="ATTACHED", boot_volume_id="boot")], next_page=None)
+        api.storage.get_boot_volume.return_value.data = NS(size_in_gbs=100)
+        api.compute.list_vnic_attachments.return_value = NS(
+            data=[NS(lifecycle_state="ATTACHED", vnic_id="vnic")], next_page=None)
+        api.network.get_vnic.return_value.data = NS(is_primary=True, subnet_id=TARGET["subnet"],
+                                                   public_ip=None)
+        def inst(o, m):
+            return NS(id="instance", compartment_id=TARGET["compartment"],
+                      availability_domain=TARGET["ad"], image_id=TARGET["image"],
+                      shape=retry.SHAPE, shape_config=NS(ocpus=o, memory_in_gbs=m),
+                      display_name="arm", time_created=retry.utcnow(),
+                      fault_domain="FAULT-DOMAIN-2")
+        server = api.inspect_instance(inst(1, 6), TARGET)
+        self.assertEqual((server["ocpus"], server["ram_gb"], server["fault_domain"]),
+                         (1, 6, "FAULT-DOMAIN-2"))
+        with self.assertRaisesRegex(retry.Halt, "ALREADY_EXISTS"):
+            api.inspect_instance(inst(3, 12), TARGET)
 
 
 class FakeServiceError(Exception):
