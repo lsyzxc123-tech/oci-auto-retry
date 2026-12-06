@@ -24,7 +24,7 @@ def reserve(state, approval, now: datetime):
     return True, limit - ledger["minutes"]
 
 
-def oci_headroom(approval, current_a1, storage_gb, now: datetime):
+def oci_headroom(approval, current_a1, storage_gb, now: datetime, ocpus=2, memory_gb=12):
     """Review prior usage plus a conservative full remaining calendar month."""
     from calendar import monthrange
 
@@ -36,6 +36,7 @@ def oci_headroom(approval, current_a1, storage_gb, now: datetime):
             or min(cpu, ram) < 0):
         return False
     hours = (monthrange(now.year, now.month)[1] - now.day + 1) * 24
-    # The target fills the conservative simultaneous A1 allowance.
+    # No other A1 may exist; the tier must fit inside the free allowance for the whole month.
     return (not current_a1 and storage_gb + 100 <= 200
-            and cpu + hours * 2 <= 1500 and ram + hours * 12 <= 9000)
+            and 0 < ocpus <= 2 and 0 < memory_gb <= 12
+            and cpu + hours * ocpus <= 1500 and ram + hours * memory_gb <= 9000)

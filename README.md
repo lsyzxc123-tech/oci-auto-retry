@@ -2,6 +2,23 @@
 
 기존 Resource Manager Stack `ai-media-group`의 상태를 사용합니다. GitHub Actions가 오사카 `ap-osaka-1` AD-1에서 `VM.Standard.A1.Flex` 2 OCPU, 12 GB RAM, 100 GB 부트 볼륨, Ubuntu 24.04 Minimal ARM64, 공인 IPv4와 기존 SSH 공개 키를 확인합니다. 배포 시 기본값은 비활성입니다. 승인 후에도 계정 검토나 JSON Plan 검증이 실패하면 Apply 전에 멈춥니다.
 
+## 크기 우선순위·Fault Domain·단일 확보 (12-07 개선)
+
+- 크기 순서: 2 OCPU/12 GB → 2/8 → 1/6 → 1/4 (`oci_retry.TIERS`). 한 실행에 한 크기만 Plan→Apply 하고, 용량 부족(`Out of host capacity`)이면 다음 실행은 다음 크기, 끝까지 가면 처음으로 돌아갑니다. 간격(매시 17분)·승인 규칙은 그대로입니다. 한 번 시도한 크기는 `state.json`의 `tier_index`·`tier_attempts`에 남습니다.
+- 크기 전달: Stack 변수 `instance_ocpus`·`instance_memory_gbs`만 바꿉니다(`update_stack`). Terraform 구성이 이 두 변수를 선언하고 `shape_config`에 쓰고 있어야 하며, 선언이 없으면 실행 전에 멈춥니다(구성 변경 뒤 `config_sha256` 재계산 필요).
+- Fault Domain: 지정하지 않습니다. Plan 에 `fault_domain` 이 들어 있으면 거부하고, OCI 가 용량 있는 FD 에 자동 배치합니다. 성공 요약에 실제 FD 를 표시합니다.
+- 서버 하나 확보되면(SUCCESS) 중단값이 저장되어 이후 OCI 를 호출하지 않습니다. 이미 다른 A1 인스턴스가 있으면 모든 크기에서 새 생성을 차단합니다.
+- 무료 초과 차단: 어떤 크기도 2 OCPU·12 GB 를 넘을 수 없고, 선택한 크기 기준으로 월 1,500 OCPU시간·9,000 GB시간·볼륨 200 GB 안인지 매번 확인합니다. 같은 이름·같은 Terraform 주소라 중복 생성은 불가합니다.
+- 추가 권한: Stack 변수 변경에 `manage orm-stacks`(update) 권한이 필요합니다. 계정 소유자 승인 항목입니다.
+- Terraform 쪽 예시:
+
+  ```hcl
+  variable "instance_ocpus"       { default = 2 }
+  variable "instance_memory_gbs"  { default = 12 }
+  # oci_core_instance.shape_config { ocpus = var.instance_ocpus  memory_in_gbs = var.instance_memory_gbs }
+  # fault_domain 은 쓰지 않는다
+  ```
+
 ## 동작
 
 - Linux 러너에서 매시간 17분 UTC에 예약되고 `workflow_dispatch`를 지원합니다. 예약은 기본 브랜치에서만 작동하며 지연 또는 누락될 수 있습니다. 하루 24회, 7일 168회, 30일 720회, 31일 744회는 예약 슬롯 수입니다. 수동 실행을 포함해 같은 concurrency 그룹에서 진행 중인 실행을 새 실행으로 취소하지 않습니다. GitHub는 대기 중인 실행을 교체할 수 있습니다. [스케줄 문서](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
