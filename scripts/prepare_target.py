@@ -36,14 +36,14 @@ def inspect_config(blob):
 
 
 def main(argv):
-    if len(argv) != 3:
-        print("사용: prepare_target.py <stack.zip> <ssh_public_key.pub>")
+    if len(argv) not in (2, 3):
+        print("사용: prepare_target.py <stack.zip> [ssh_public_key.pub]")
         return 2
     blob = Path(argv[1]).read_bytes()
-    key = Path(argv[2]).read_text().strip()
-    out = {"config_sha256": archived_digest(blob),
-           "ssh_sha256": hashlib.sha256(key.encode()).hexdigest(),
-           "config_problems": inspect_config(blob)}
+    out = {"config_sha256": archived_digest(blob), "config_problems": inspect_config(blob)}
+    if len(argv) == 3:
+        key = Path(argv[2]).read_text().strip()
+        out["ssh_sha256"] = hashlib.sha256(key.encode()).hexdigest()
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 1 if out["config_problems"] else 0
 
