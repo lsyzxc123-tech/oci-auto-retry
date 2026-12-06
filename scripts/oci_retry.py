@@ -283,7 +283,9 @@ class OCI:
     def set_tier(self, tier):
         """Stack 변수만 바꾼다 (이미 선언된 변수여야 함). 진행 중 Job 이 없을 때만 호출."""
         require(tier in TIERS)
-        stack = self.rm.get_stack(self.stack_id).data
+        response = self.rm.get_stack(self.stack_id)
+        stack = response.data
+        etag = (getattr(response, "headers", None) or {}).get("etag")
         current = dict(getattr(stack, "variables", None) or {})
         require(VAR_OCPUS in current and VAR_MEMORY in current)
         want = {VAR_OCPUS: str(tier[0]), VAR_MEMORY: str(tier[1])}
@@ -291,7 +293,11 @@ class OCI:
             return
         details = self.oci.resource_manager.models.UpdateStackDetails(
             variables=dict(current, **want))
-        self.rm.update_stack(self.stack_id, details)
+        # ETag 가 있으면 If-Match 로 보내, 읽은 뒤 누가 Stack 을 바꿨으면 거부(412)된다.
+        if etag:
+            self.rm.update_stack(self.stack_id, details, if_match=etag)
+        else:
+            self.rm.update_stack(self.stack_id, details)
         self.require_stack_tier(tier)
 
     def require_stack_tier(self, tier):
