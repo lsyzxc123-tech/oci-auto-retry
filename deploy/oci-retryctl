@@ -49,6 +49,7 @@ usage() {
 sudo oci-retryctl <명령>
   status                 상태 요약(로컬만, OCI 호출 없음)
   check                  읽기 전용 OCI 점검(Job 생성·상태 변경 없음)
+  throttle-log           최근 429 기록(코드·요청 ID·활성 Job 수·호출량 등, 로컬만)
   logs [N]               최근 재시도 로그 N줄(기본 40)
   edit env|target        설정 편집 후 형식 확인
   approve YYYY-MM <OCPU시간> <GB시간> --reviewed
@@ -88,6 +89,9 @@ case "$command" in
     rc=0
     run_unit oci-retry-check.service || rc=$?
     exit "$rc"
+    ;;
+  throttle-log)
+    as_service throttle-log
     ;;
   logs)
     lines="${1:-40}"

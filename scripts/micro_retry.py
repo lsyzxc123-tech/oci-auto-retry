@@ -329,6 +329,30 @@ def is_transient(error):
         409, 429, 500, 502, 503, 504}
 
 
+# 429 diagnostics (12-08): API calls made by this process (epoch seconds), those of the last hour
+# from earlier runs (loaded from the state file), and notes about this run. Nothing here sends a
+# request; it only records what the run already does.
+CALLS = []
+PRIOR_CALLS = []
+CTX = {"read_retries": 0}
+THROTTLE_LOG_KEPT = 60
+CALL_WINDOWS = (1, 5, 15, 60)
+
+
+def calls_in_windows(now=None):
+    now = time.time() if now is None else now
+    stamps = list(PRIOR_CALLS) + list(CALLS)
+    return {f"{minutes}m": sum(1 for stamp in stamps if now - stamp <= minutes * 60)
+            for minutes in CALL_WINDOWS}
+
+
+def clean_message(value, limit=120):
+    text = re.sub(r"ocid1\.[A-Za-z0-9._-]+", lambda m: "…" + m.group(0)[-6:], str(value or ""))
+    text = re.sub(r"\b(\d+\.\d+)\.\d+\.\d+\b", r"\1.x.x", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 class Backoff:
     """Proxy for an OCI SDK client that retries read calls (get_/list_) on HTTP 429 only.
 
@@ -344,16 +368,23 @@ class Backoff:
 
     def __getattr__(self, name):
         attribute = getattr(self._client, name)
-        if not callable(attribute) or not name.startswith(("get_", "list_")):
+        if not callable(attribute) or not name.startswith(("get_", "list_", "create_")):
             return attribute
+        if name.startswith("create_"):
+            def counted(*args, **kwargs):
+                CALLS.append(time.time())
+                return attribute(*args, **kwargs)
+            return counted
 
         def call(*args, **kwargs):
             for delay in (*self._delays, None):
+                CALLS.append(time.time())
                 try:
                     return attribute(*args, **kwargs)
                 except Exception as error:
                     if getattr(error, "status", None) != 429 or delay is None:
                         raise
+                    CTX["read_retries"] += 1
                     pause = delay + random.uniform(0, delay / 4)
                     if time.monotonic() + pause > self._deadline:
                         raise
@@ -381,6 +412,28 @@ class BoundedRetry(core.Retry):
         self.submitted = set()
         self.quick_resends = 0
         self._sleep = sleep
+
+    def on_throttle(self, operation, error, resend):
+        """Keep what OCI said about this 429 and how busy this process was (bounded list)."""
+        now = core.utcnow()
+        jobs = list(getattr(self.api, "last_jobs", None) or [])
+        active = sum(1 for job in jobs if job.lifecycle_state in core.ACTIVE)
+        ended = [job.time_finished for job in jobs if getattr(job, "time_finished", None)]
+        since_end = (round((now - max(ended)).total_seconds())
+                     if ended else None)
+        small = bool(self.target.get("small"))
+        entry = {"at": now.isoformat(), "op": operation, "stack": "1/6" if small else "2/12",
+                 "quick_resend": bool((resend or {}).get("throttled")) or self.quick_resends > 0,
+                 "code": clean_message(getattr(error, "code", None), 40),
+                 "message": clean_message(getattr(error, "message", None)),
+                 "trace": core.response_trace(error),
+                 "active_jobs": active, "since_last_job_end_s": since_end,
+                 "calls": calls_in_windows(), "sdk_retries": 0,
+                 "read_retries": CTX["read_retries"],
+                 "small_pause": CTX.get("small_pause", "none") if small else "none"}
+        log = self.state.get("throttle_log")
+        log = log if isinstance(log, list) else []
+        self.state["throttle_log"] = (log + [entry])[-THROTTLE_LOG_KEPT:]
 
     def submit(self, operation, plan_id=None, resend=None):
         # Checked before Retry.submit writes the pending record, so no phantom request remains.
@@ -517,7 +570,7 @@ def tally(state, now, before, result):
     after = counters(state)
     for name, key in (("plans", "plans"), ("applies", "attempts"), ("rate", "submit_429"),
                       ("reuses", "reuses"), ("reuse_failed", "reuse_failed"),
-                      ("quick", "quick_resends")):
+                      ("quick", "quick_resends"), ("accepted", "created")):
         row[name] = row.get(name, 0) + max(0, after[key] - before[key])
     sent = max(0, after["attempts"] - before["attempts"])
     if sent:
@@ -610,6 +663,8 @@ def summary_lines(state):
                f"1/6 용량 부족 {row.get('small_capacity', 0)} · "
                if "small_applies" in row else "")
             + f"마지막 결과 {row.get('last', '없음')}"
+            + f" · Job 정상 접수 {row.get('accepted', 0)}"
+            + (f" · 1/6 정상 접수 {row.get('small_accepted', 0)}" if "small_applies" in row else "")
             + (f"\n시간대별 Apply {day[5:]} · {by_hour}" if by_hour else ""))
     return lines
 
@@ -765,9 +820,11 @@ class Fallback:
             pause = random.uniform(*SMALL_PAUSE)
             if clock() + pause + SMALL_MIN_SECONDS <= started + WAIT_SECONDS:
                 print(f"small pause={round(pause)}s")
+                CTX["small_pause"] = "applied"
                 time.sleep(pause)
             else:
                 print("small pause skipped=time")
+                CTX["small_pause"] = "skipped"
         self.ran = True
         self.state["small_last_run"] = self.state.get("runs", 0)
         store = self.open()
@@ -782,7 +839,8 @@ class Fallback:
             self.state["small_off"] = {"code": result, "at": core.timestamp()}
         store.save()
         after = counters(data)
-        delta = {key: after[key] - before[key] for key in ("attempts", "submit_429", "plans")}
+        delta = {key: after[key] - before[key]
+                 for key in ("attempts", "submit_429", "plans", "created")}
         print(f"small result={result} applies={delta['attempts']} rate={delta['submit_429']} "
               f"pending={(data.get('pending') or {}).get('operation', '-')}")
         self.note(result, delta)
@@ -798,6 +856,7 @@ class Fallback:
         row["small_plans"] = row.get("small_plans", 0) + delta["plans"]
         row["small_applies"] = row.get("small_applies", 0) + delta["attempts"]
         row["small_rate"] = row.get("small_rate", 0) + delta["submit_429"]
+        row["small_accepted"] = row.get("small_accepted", 0) + delta["created"]
         row["small_capacity"] = row.get("small_capacity", 0) + (result in CAPACITY_RESULTS)
         daily[day] = row
         self.state["daily"] = {key: daily[key] for key in sorted(daily)[-DAILY_KEPT:]}
@@ -839,6 +898,13 @@ def locked_run(env, paths, now, started, clock):
     except StateError as error:
         return state_failure(env, paths, error.code, now)
     state = store.data
+    # 429 diagnostics: this run's call log starts empty; the last hour's calls come from the file.
+    CALLS.clear()
+    CTX.clear()
+    CTX["read_retries"] = 0
+    recent = state.get("api_calls") if isinstance(state.get("api_calls"), list) else []
+    PRIOR_CALLS[:] = [stamp for stamp in recent if isinstance(stamp, int)
+                      and time.time() - stamp <= 3600]
     if state.get("halt") or state.get("paused"):
         report("STOPPED", state)
         return 0
@@ -930,6 +996,9 @@ def locked_run(env, paths, now, started, clock):
         state["server"] = fallback.server()
     finished = core.utcnow()
     tally(state, now, before, result)
+    state["api_calls"] = [stamp for stamp in
+                          PRIOR_CALLS + [int(value) for value in CALLS]
+                          if time.time() - stamp <= 3600][-600:]
     stalled = stall(state, now, since, before)
 
     if kind != "auth":
@@ -1125,6 +1194,28 @@ def status_lines(env, paths, now):
 
 def command_status(env, paths):
     print("\n".join(status_lines(env, paths, core.utcnow())))
+    return 0
+
+
+def command_throttle_log(env, paths, count=20):
+    """The last 429 records of both stacks (2/12 and 1/6), newest last. Local files only."""
+    shown = 0
+    for label, directory in (("2/12", paths.state), ("1/6", paths.state / SMALL_DIR)):
+        try:
+            data = LocalState.read(directory)
+        except (StateError, OSError, ValueError):
+            continue
+        for entry in (data.get("throttle_log") or [])[-count:]:
+            shown += 1
+            print(f"[{label}] {entry.get('at', '')[:19]} {entry.get('op')} "
+                  f"resend={entry.get('quick_resend')} code={entry.get('code')} "
+                  f"msg={entry.get('message')} {entry.get('trace')} "
+                  f"활성Job={entry.get('active_jobs')} 직전종료후={entry.get('since_last_job_end_s')}s "
+                  f"호출(1/5/15/60분)={'/'.join(str(entry.get('calls', {}).get(k, '?')) for k in ('1m', '5m', '15m', '60m'))} "
+                  f"SDK재시도={entry.get('sdk_retries')} 읽기재시도={entry.get('read_retries')} "
+                  f"1/6쉼={entry.get('small_pause')}")
+    if not shown:
+        print("429 기록 없음")
     return 0
 
 
@@ -1782,7 +1873,8 @@ def command_probe_stack(env, paths, args):
 
 
 COMMANDS = {"run": "command_run", "check": "command_check", "heartbeat": "command_heartbeat",
-            "status": "command_status", "validate-config": "command_validate",
+            "status": "command_status", "throttle-log": "command_throttle_log",
+            "validate-config": "command_validate",
             "telegram-set": "command_telegram_set", "telegram-test": "command_telegram_test",
             "telegram-verify": "command_telegram_verify",
             "telegram-status": "command_telegram_status",

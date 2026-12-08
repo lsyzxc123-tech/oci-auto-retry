@@ -557,8 +557,10 @@ class OCI:
                                  image.display_name))
 
     def jobs(self):
-        return list(self.pages(self.rm.list_jobs, stack_id=self.stack_id,
-                               sort_by="TIMECREATED", sort_order="DESC"))
+        found = list(self.pages(self.rm.list_jobs, stack_id=self.stack_id,
+                                sort_by="TIMECREATED", sort_order="DESC"))
+        self.last_jobs = found  # for the 429 diagnostics only; no extra request is made
+        return found
 
     def job(self, job_id):
         return self.rm.get_job(job_id).data
@@ -791,6 +793,10 @@ class Retry:
             if getattr(error, "status", None) == 429:
                 self.state["submit_429"] = self.state.get("submit_429", 0) + 1
                 pending["throttled"] = (resend or {}).get("throttled", 0) + 1
+                try:
+                    self.on_throttle(operation, error, resend)
+                except Exception:  # diagnostics must never change what the run does
+                    pass
                 self.store.save()
                 raise Throttled from None
             if http in REJECTED_STATUSES:
@@ -803,6 +809,9 @@ class Retry:
         self.state["created"] = self.state.get("created", 0) + 1
         self.store.save()
         return job
+
+    def on_throttle(self, operation, error, resend):
+        """Hook for 429 diagnostics (no-op here)."""
 
     def kept_plan(self, jobs):
         """The Plan job that may be applied once more, or None. The record of a Plan that may
