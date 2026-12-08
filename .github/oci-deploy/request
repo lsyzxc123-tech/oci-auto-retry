@@ -1,3 +1,3 @@
-mode=dry-run
-plan=update
-approved=2026-12-08 KST read-only dry-run of the update plan (429 pauses + diagnostics, PRs #24 #25), hash only
+mode=update
+plan_sha256=ea17ce29ab5d8515a797b13546cfbabe2a80753d057da738be51f7089d737db5
+approved=2026-12-08 KST update for PRs #24 #25 (429 pauses, diagnostics), user approved 11:36 KST, one run
