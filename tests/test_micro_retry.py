@@ -1829,3 +1829,53 @@ class MemoryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ThrottleDiagnosticsTests(MicroCase):
+    """12-08: every 429 leaves a bounded, secret-free record, and the run notes its own calls."""
+
+    def setUp(self):
+        super().setUp()
+        quick = patch.object(micro, "QUICK_RESENDS", 0)
+        quick.start()
+        self.addCleanup(quick.stop)
+        self.api = RecordingOCI()
+        self.api.refuse_by = {"APPLY": [throttle()]}
+
+    def test_a_429_is_recorded_with_context(self):
+        self.assertEqual(self.go(), 0)
+        entry, = self.state()["throttle_log"]
+        for key in ("at", "op", "stack", "code", "message", "trace", "active_jobs",
+                    "since_last_job_end_s", "calls", "sdk_retries", "read_retries",
+                    "small_pause", "quick_resend"):
+            self.assertIn(key, entry)
+        self.assertEqual((entry["op"], entry["stack"], entry["sdk_retries"]), ("APPLY", "2/12", 0))
+        self.assertEqual(set(entry["calls"]), {"1m", "5m", "15m", "60m"})
+        self.assertNotIn("ocid1.", json.dumps(entry))
+
+    def test_log_is_bounded(self):
+        with patch.object(micro, "THROTTLE_LOG_KEPT", 1):
+            self.go()
+            self.api = RecordingOCI()
+            self.api.refuse_by = {"APPLY": [throttle()]}
+            self.go()
+        self.assertLessEqual(len(self.state()["throttle_log"]), 1)
+
+    def test_call_windows_count_only_recent_calls(self):
+        micro.PRIOR_CALLS[:] = [1000 - 30, 1000 - 400, 1000 - 4000]
+        micro.CALLS[:] = [1000 - 5.0]
+        try:
+            self.assertEqual(micro.calls_in_windows(now=1000),
+                             {"1m": 2, "5m": 2, "15m": 3, "60m": 3})
+        finally:
+            micro.PRIOR_CALLS.clear()
+            micro.CALLS.clear()
+
+    def test_summary_shows_accepted_requests_and_throttle_log_command_prints(self):
+        self.go()
+        self.assertIn("정상 접수", "\n".join(micro.status_lines(self.env, self.paths, NOW)))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(micro.command_throttle_log(self.env, self.paths), 0)
+        self.assertIn("APPLY", out.getvalue())
+        self.assertIn("활성Job=", out.getvalue())
