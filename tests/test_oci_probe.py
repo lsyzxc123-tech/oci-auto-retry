@@ -139,6 +139,7 @@ def fake_probe(**overrides):
     i.list_policies.return_value = page(NS(name="Tenant Admin Policy",
                                            statements=["ALLOW GROUP Administrators to manage all-resources IN TENANCY"]))
     p.limits.get_resource_availability.return_value.data = NS(used=0, available=2)
+    p.limits.list_quotas.return_value = page()
     c.list_shapes.return_value = page(NS(shape=probe.MICRO_SHAPE), NS(shape=probe.A1_SHAPE))
     c.list_images.return_value.data = [
         NS(display_name="Canonical-Ubuntu-24.04-Minimal-2026.10.01-0", id="ocid1.image.oc1.ap-osaka-1.img123456")]
@@ -174,6 +175,16 @@ def fake_probe(**overrides):
     for name, value in overrides.items():
         setattr(p, name, value)
     return p
+
+
+class QuotaAndRmLimitTests(unittest.TestCase):
+    def test_rm_concurrent_job_limit_and_quota_are_listed(self):
+        self.assertIn(("resource-manager", "concurrent-job-count", False), probe.LIMITS)
+        p = fake_probe()
+        p.limits.list_quotas.return_value = page(NS(name="q1", lifecycle_state="ACTIVE"))
+        text = p.run().text()
+        self.assertIn("resource-manager/concurrent-job-count", text)
+        self.assertIn("구획 quota 정책 수 · 1", text)
 
 
 class ProbeRunTests(unittest.TestCase):

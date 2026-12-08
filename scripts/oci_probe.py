@@ -34,6 +34,8 @@ LIMITS = (
     ("compute", "standard-e2-micro-core-count", True),
     ("compute", "standard-a1-core-count", True),
     ("compute", "standard-a1-memory-count", True),
+    # Resource Manager: tenancy-wide concurrent jobs (a 429 may come from this, 12-08 review).
+    ("resource-manager", "concurrent-job-count", False),
 )
 
 
@@ -239,6 +241,12 @@ class Probe:
             if got is not None:
                 r.row(f"{service}/{name}", f"사용 {got[0]} · 가용 {got[1]}")
                 self.facts[name] = got
+        quotas = self.step("구획 quota 정책", lambda: list(pages(
+            self.limits.list_quotas, self.tenancy)))
+        if quotas is not None:
+            r.row("구획 quota 정책 수", len(quotas))
+            for quota in quotas[:10]:
+                r.row("quota", f"{quota.name} · {quota.lifecycle_state}")
 
     def shapes_images(self):
         r = self.report
