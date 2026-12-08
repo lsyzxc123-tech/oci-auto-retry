@@ -23,6 +23,11 @@ oci search resource structured-search --query-text "query instance resources whe
   --query 'data.items[].{name:"display-name",state:"lifecycle-state"}' --output table || true
 oci search resource structured-search --query-text "query volume, bootvolume resources where lifecycleState != 'TERMINATED'" \
   --query 'data.items[].{type:"resource-type",name:"display-name"}' --output table || true
+echo "== Resource Manager 한도·quota (읽기 전용, 동시 Job 한도 확인)"
+oci limits value list -c "$T" --service-name resource-manager --all \
+  --query 'data[].{name:name,value:value,scope:"scope-type"}' --output table 2>&1 | head -20 || true
+oci limits quota list -c "$T" --all --query 'data[].{name:name,state:"lifecycle-state"}' --output table 2>&1 | head -20 || true
+oci resource-manager job list --stack-id "$STACK" --all --query 'data[?"lifecycle-state"==`IN_PROGRESS` || "lifecycle-state"==`ACCEPTED`].id' 2>&1 | head -5 || true
 echo "== 구성 점검·해시 (공개 저장소의 오프라인 도구)"
 git clone -q --depth 1 https://github.com/lsyzxc123-tech/oci-auto-retry.git repo
 python3 repo/scripts/prepare_target.py stack-config.zip || true  # ssh_sha256 은 인스턴스에 쓸 공개 키 파일로 따로 계산
