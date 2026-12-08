@@ -241,12 +241,16 @@ class Probe:
             if got is not None:
                 r.row(f"{service}/{name}", f"사용 {got[0]} · 가용 {got[1]}")
                 self.facts[name] = got
-        quotas = self.step("구획 quota 정책", lambda: list(pages(
-            self.limits.list_quotas, self.tenancy)))
-        if quotas is not None:
+        # Optional: the Quotas API may be unavailable for this account type, which is not a
+        # failure of the probe. Type and HTTP status only, no raw text.
+        try:
+            quotas = list(pages(self.limits.list_quotas, self.tenancy))
             r.row("구획 quota 정책 수", len(quotas))
             for quota in quotas[:10]:
                 r.row("quota", f"{quota.name} · {quota.lifecycle_state}")
+        except Exception as error:
+            r.row("구획 quota 정책", f"확인 불가 · {type(error).__name__} "
+                  f"HTTP {getattr(error, 'status', '-')} {str(getattr(error, 'code', '-'))[:40]}")
 
     def shapes_images(self):
         r = self.report
