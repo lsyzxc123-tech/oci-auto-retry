@@ -1,3 +1,3 @@
-mode=activate
-plan_sha256=88e077191a2788043cefa1cf75a9bbd07e63c25c908360bbb1cec6dd60ee371f
-approved=2026-12-06 KST activation of release 37740dd74b10 (PR #14), user approved 04:35 KST, pending record released 07:33 KST, one run
+mode=dry-run
+plan=update
+approved=2026-12-08 KST read-only dry-run of the update plan (429 pauses + diagnostics, PRs #24 #25), hash only
