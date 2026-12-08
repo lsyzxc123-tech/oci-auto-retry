@@ -26,6 +26,10 @@ oci search resource structured-search --query-text "query volume, bootvolume res
 echo "== Resource Manager 한도·quota (읽기 전용, 동시 Job 한도 확인)"
 oci limits value list -c "$T" --service-name resource-manager --all \
   --query 'data[].{name:name,value:value,scope:"scope-type"}' --output table 2>&1 | head -20 || true
+# 테넌시·리전 전체 동시 Job 한도와 잔여량(진단 로그의 active_jobs 는 Stack 별 값이라 이것과 다르다)
+oci limits resource-availability get --service-name resource-manager --limit-name concurrent-job-count \
+  -c "$T" --availability-domain "" 2>&1 | head -12 || oci limits resource-availability get \
+  --service-name resource-manager --limit-name concurrent-job-count -c "$T" 2>&1 | head -12 || true
 oci limits quota list -c "$T" --all --query 'data[].{name:name,state:"lifecycle-state"}' --output table 2>&1 | head -20 || true
 oci resource-manager job list --stack-id "$STACK" --all --query 'data[?"lifecycle-state"==`IN_PROGRESS` || "lifecycle-state"==`ACCEPTED`].id' 2>&1 | head -5 || true
 echo "== 구성 점검·해시 (공개 저장소의 오프라인 도구)"
