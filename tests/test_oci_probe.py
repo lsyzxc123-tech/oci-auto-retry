@@ -187,6 +187,20 @@ class QuotaAndRmLimitTests(unittest.TestCase):
         self.assertIn("구획 quota 정책 수 · 1", text)
 
 
+class QuotaUnavailableTests(unittest.TestCase):
+    def test_unavailable_quota_api_is_not_a_probe_failure(self):
+        p = fake_probe()
+        p.limits.list_quotas.side_effect = FakeStatus(404, "NotAuthorizedOrNotFound")
+        text = p.run().text()
+        self.assertIn("구획 quota 정책 · 확인 불가", text)
+        self.assertIn("확인 실패 항목 수 · 0", text)
+
+
+class FakeStatus(Exception):
+    def __init__(self, status, code):
+        self.status, self.code = status, code
+
+
 class ProbeRunTests(unittest.TestCase):
     def verdict(self, text):
         return text.split("### 판정", 1)[1]
