@@ -124,7 +124,7 @@ def fake_probe(**overrides):
     p.now, p.tenancy, p.config, p.options = NOW, TENANCY, {}, {}
     p.report, p.facts = probe.Report(), {}
     p.identity, p.compute, p.storage, p.network = Mock(), Mock(), Mock(), Mock()
-    p.limits, p.rm, p.usage = Mock(), Mock(), Mock()
+    p.limits, p.quotas, p.rm, p.usage = Mock(), Mock(), Mock(), Mock()
     i, c, s, n = p.identity, p.compute, p.storage, p.network
     i.get_tenancy.return_value.data = NS(home_region_key="KIX")
     i.list_region_subscriptions.return_value = page(NS(region_name=retry.REGION, is_home_region=True))
@@ -139,7 +139,7 @@ def fake_probe(**overrides):
     i.list_policies.return_value = page(NS(name="Tenant Admin Policy",
                                            statements=["ALLOW GROUP Administrators to manage all-resources IN TENANCY"]))
     p.limits.get_resource_availability.return_value.data = NS(used=0, available=2)
-    p.limits.list_quotas.return_value = page()
+    p.quotas.list_quotas.return_value = page()
     c.list_shapes.return_value = page(NS(shape=probe.MICRO_SHAPE), NS(shape=probe.A1_SHAPE))
     c.list_images.return_value.data = [
         NS(display_name="Canonical-Ubuntu-24.04-Minimal-2026.10.01-0", id="ocid1.image.oc1.ap-osaka-1.img123456")]
@@ -181,7 +181,7 @@ class QuotaAndRmLimitTests(unittest.TestCase):
     def test_rm_concurrent_job_limit_and_quota_are_listed(self):
         self.assertIn(("resource-manager", "concurrent-job-count", False), probe.LIMITS)
         p = fake_probe()
-        p.limits.list_quotas.return_value = page(NS(name="q1", lifecycle_state="ACTIVE"))
+        p.quotas.list_quotas.return_value = page(NS(name="q1", lifecycle_state="ACTIVE"))
         text = p.run().text()
         self.assertIn("resource-manager/concurrent-job-count", text)
         self.assertIn("구획 quota 정책 수 · 1", text)
@@ -190,7 +190,7 @@ class QuotaAndRmLimitTests(unittest.TestCase):
 class QuotaUnavailableTests(unittest.TestCase):
     def test_unavailable_quota_api_is_not_a_probe_failure(self):
         p = fake_probe()
-        p.limits.list_quotas.side_effect = FakeStatus(404, "NotAuthorizedOrNotFound")
+        p.quotas.list_quotas.side_effect = FakeStatus(404, "NotAuthorizedOrNotFound")
         text = p.run().text()
         self.assertIn("구획 quota 정책 · 확인 불가", text)
         self.assertIn("확인 실패 항목 수 · 0", text)
