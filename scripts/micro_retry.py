@@ -44,7 +44,9 @@ SUBMIT_COOLDOWN_MINUTES = (0, 0, 0, 0, 0, 50)
 # An Apply request refused with 429 is sent once more inside the same run, as the same request
 # (same name and retry token), after 60-120 seconds and every pre-submit check again.
 QUICK_RESENDS = 1
-QUICK_PAUSE = (60, 120)
+# 12-07: 32 quick resends a day after 60-120 s; most Apply answers were 429 anyway, so the pause
+# is longer (still inside the 11-minute wait; skipped when it does not fit).
+QUICK_PAUSE = (150, 240)
 # Time the resend pass needs after the pause: job list, validation, cost check and the request.
 QUICK_MARGIN = 60
 # 1 OCPU / 6 GB fallback: a second Resource Manager stack named core.SMALL_STACK whose only
@@ -56,6 +58,10 @@ SMALL_ADDRESS = "oci_core_instance.small"
 SMALL_DIR = "small"
 # Waiting time a run must still have to start the fallback (Plan, validation, Apply).
 SMALL_MIN_SECONDS = 4 * 60
+# The 1/6 Plan and Apply follow the 2/12 requests of the same run within seconds; 12-07 sent
+# 24 of them into 429. A pause before the 1/6 pass spreads the two request pairs apart. It is
+# skipped when it would leave less than SMALL_MIN_SECONDS of waiting time.
+SMALL_PAUSE = (90, 150)
 # A new 1/6 pass starts at most every this many runs (2026-12-04: one pass per run sent 25
 # Apply requests in a day, most of them refused with 429). An unclear 1/6 Apply is always
 # followed up at once.
@@ -739,8 +745,9 @@ class Fallback:
         store = self.existing()
         return bool(store and (store.data.get("pending") or store.data.get("instance_seen_at")))
 
-    def run(self, target, approval, since, started, clock):
-        """One bounded 1/6 pass. Returns its result, or None when it did not run."""
+    def run(self, target, approval, since, started, clock, stagger=False):
+        """One bounded 1/6 pass. Returns its result, or None when it did not run. With stagger
+        it first waits a while, so its requests are not sent right behind the 2/12 ones."""
         if self.ran or not self.allowed():
             return None
         if unsettled(self.state.get("pending") or {}) or self.state.get("instance_seen_at"):
@@ -754,6 +761,13 @@ class Fallback:
         self.stack_id = self.stack_id or find_small_stack(self.env, started, self.keep.get("api"))
         if not self.stack_id:
             return None
+        if stagger:
+            pause = random.uniform(*SMALL_PAUSE)
+            if clock() + pause + SMALL_MIN_SECONDS <= started + WAIT_SECONDS:
+                print(f"small pause={round(pause)}s")
+                time.sleep(pause)
+            else:
+                print("small pause skipped=time")
         self.ran = True
         self.state["small_last_run"] = self.state.get("runs", 0)
         store = self.open()
@@ -900,7 +914,7 @@ def locked_run(env, paths, now, started, clock):
             result, terminal, kind = execute(env, store, target, approval, since, started,
                                              keep=fallback.keep)
             if result in CAPACITY_RESULTS and fallback.allowed():
-                small = fallback.run(target, approval, since, started, clock)
+                small = fallback.run(target, approval, since, started, clock, stagger=True)
                 if small == "SUCCESS":
                     result, terminal, kind = "SUCCESS", True, None
     except StateError as error:

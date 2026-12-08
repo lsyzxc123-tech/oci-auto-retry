@@ -208,6 +208,19 @@ class FallbackTests(mr.MicroCase):
         self.assertEqual(self.small.sent_names, [])
         self.assertEqual(self.main.rm.lookups, 0)
 
+    def test_one_by_six_waits_before_its_requests(self):
+        self.run_once()
+        pauses = [c.args[0] for c in self.slept.call_args_list
+                  if micro.SMALL_PAUSE[0] <= c.args[0] <= micro.SMALL_PAUSE[1]]
+        self.assertEqual(len(pauses), 1)
+        self.assertIn("small pause=", self.output.getvalue())
+
+    def test_pause_is_skipped_when_it_does_not_fit_but_the_pass_still_runs(self):
+        with patch.object(micro, "SMALL_PAUSE", (10 * 60, 10 * 60)):
+            self.run_once()
+        self.assertIn("small pause skipped=time", self.output.getvalue())
+        self.assertEqual([op for op, _ in self.small.sent_names], ["PLAN", "APPLY"])
+
     def test_no_fallback_when_two_by_twelve_did_not_end_with_capacity(self):
         self.main.refuse_by = {"APPLY": [mr.throttle()]}
         self.run_once()
