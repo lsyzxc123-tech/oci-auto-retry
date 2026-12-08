@@ -757,7 +757,7 @@ class ThrottledApplyTests(MicroCase):
 
 
 class QuickResendTests(MicroCase):
-    """An Apply request refused with 429 is sent once more in the same run, 60-120 seconds
+    """An Apply request refused with 429 is sent once more in the same run, 150-240 seconds
     later, as the same request (same name = same retry token), after every check again."""
 
     def setUp(self):
@@ -785,7 +785,7 @@ class QuickResendTests(MicroCase):
         self.assertEqual(self.api.applied_plans, [plan, plan])
         self.assertEqual(self.api.validations.count(plan), 2)    # validated again before it
         pause, = self.pauses()
-        self.assertTrue(60 <= pause <= 120)
+        self.assertTrue(micro.QUICK_PAUSE[0] <= pause <= micro.QUICK_PAUSE[1])
         state = self.state()
         self.assertEqual(state["last"], "CAPACITY_UNAVAILABLE")
         self.assertNotIn("pending", state)
