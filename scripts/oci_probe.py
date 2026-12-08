@@ -141,6 +141,7 @@ class Probe:
         self.storage = oci.core.BlockstorageClient(config, **options)
         self.network = oci.core.VirtualNetworkClient(config, **options)
         self.limits = oci.limits.LimitsClient(config, **options)
+        self.quotas = oci.limits.QuotasClient(config, **options)
         self.rm = oci.resource_manager.ResourceManagerClient(config, **options)
         self.usage = oci.usage_api.UsageapiClient(config, **options)
         self.report = Report()
@@ -244,7 +245,7 @@ class Probe:
         # Optional: the Quotas API may be unavailable for this account type, which is not a
         # failure of the probe. Type and HTTP status only, no raw text.
         try:
-            quotas = list(pages(self.limits.list_quotas, self.tenancy))
+            quotas = list(pages(self.quotas.list_quotas, self.tenancy))
             r.row("구획 quota 정책 수", len(quotas))
             for quota in quotas[:10]:
                 r.row("quota", f"{quota.name} · {quota.lifecycle_state}")
