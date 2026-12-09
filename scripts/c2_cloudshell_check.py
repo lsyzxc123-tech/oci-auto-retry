@@ -130,7 +130,10 @@ dgs = oci("iam", "dynamic-group", "list", "--compartment-id", os.environ.get("OC
 if "_error" in dgs:
     show("Dynamic Group 조회", dgs["_error"])
 for g in dgs.get("data", []):
-    rule = g.get("matching-rule", "")
+    rule = g.get("matching-rule") or ""
+    if not rule:
+        show(f"  {g.get('name')}", "규칙 못 읽음 (콘솔 Identity → Domains → Dynamic groups 에서 확인)")
+        continue
     hits = []
     if iid in rule:
         hits.append("이 서버 OCID 포함")
@@ -147,15 +150,15 @@ for a in bva:
          f"{'고객 키' if bv.get('kms-key-id') else 'Oracle 관리'}")
     pol = oci("bv", "volume-backup-policy-assignment", "get-volume-backup-policy-asset-assignment",
               "--asset-id", a.get("boot-volume-id"))
-    show("자동 백업 정책", pol.get("_error") or (len(pol.get("data", [])) and "있음") or "없음")
+    show("자동 백업 정책", pol.get("_error") or (len(pol.get("data") or []) and "있음") or "없음")
     bks = oci("bv", "boot-volume-backup", "list", "--compartment-id", comp,
               "--boot-volume-id", a.get("boot-volume-id"), "--all")
-    show("이 부트 볼륨 백업 수", bks.get("_error") or len(bks.get("data", [])))
+    show("이 부트 볼륨 백업 수", bks.get("_error") or len(bks.get("data") or []))
 att = oci("compute", "volume-attachment", "list", "--compartment-id", comp, "--instance-id", iid).get("data", [])
 show("추가 블록 볼륨", len(att))
 allbk = oci("search", "resource", "structured-search", "--query-text",
             "query bootvolumebackup, volumebackup resources where lifecycleState != 'TERMINATED'")
-show("테넌시 전체 백업 수(무료 5개)", allbk.get("_error") or len(allbk.get("data", {}).get("items", [])))
+show("테넌시 전체 백업 수(무료 5개)", allbk.get("_error") or len((allbk.get("data") or {}).get("items") or []))
 
 print("== 감시용 Micro")
 micro = oci("search", "resource", "structured-search", "--query-text",

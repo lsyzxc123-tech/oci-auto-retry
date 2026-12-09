@@ -22,6 +22,10 @@ class C2CheckTests(unittest.TestCase):
                                 for v in verb), verb)
             self.assertFalse(any(WRITE.fullmatch(v) for v in verb), verb)
 
+    def test_dynamic_group_rule_may_be_missing(self):
+        text = (ROOT / "scripts/c2_cloudshell_check.py").read_text()
+        self.assertIn('g.get("matching-rule") or ""', text)
+
     def test_host_script_syntax_and_no_writes(self):
         path = ROOT / "scripts/c2_host_check.sh"
         subprocess.run(["bash", "-n", str(path)], check=True)
