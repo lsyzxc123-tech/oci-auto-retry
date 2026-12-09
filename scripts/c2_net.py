@@ -6,6 +6,8 @@
   python3 c2_net.py split            보안 목록 원본 저장 → Micro 전용 NSG(지금 22번 규칙 그대로 복사)를 Micro 에만 붙임
   python3 c2_net.py close22 FILE     (split 뒤) 공유 보안 목록에서 22번 규칙만 뺌. ICMP 등 다른 규칙은 그대로
   python3 c2_net.py rollback FILE    보안 목록 들어오는 규칙을 저장해 둔 원본으로 되돌림
+  python3 c2_net.py micro open       Micro 22번을 지금 Cloud Shell 공인 IP 하나(/32)에만 엶 (IP 가 바뀌면 다시 실행)
+  python3 c2_net.py micro close      Micro 22번을 닫음 (감시는 밖으로 나가는 연결만 써서 영향 없음)
 
 서버 재시작·중지·키·사양·IAM·Stack 은 건드리지 않는다. OCID 는 끝 6자만 출력한다.
 """
@@ -286,6 +288,46 @@ def cmd_rollback(path):
     print(f"보안 목록 원본으로 되돌림: {'일치' if ok else '불일치 — 콘솔에서 확인'} (Micro NSG 는 그대로 둠, 추가 허용만이라 영향 없음)")
 
 
+def micro_nsg():
+    mi = find(MICRO)
+    nsgs = [n for n in mi["vnic"].get("nsg-ids") or []
+            if data(oci("network", "nsg", "get", "--nsg-id", n)).get("display-name") == NSG_NAME]
+    if len(nsgs) != 1:
+        raise Stop(f"Micro 에 {NSG_NAME} 가 없음 — split 먼저")
+    return mi, nsgs[0]
+
+
+def my_ip():
+    out = subprocess.run(["curl", "-fsS", "-m", "10", "https://checkip.amazonaws.com"], capture_output=True, text=True)
+    ip = out.stdout.strip()
+    parts = ip.split(".")
+    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        raise Stop("Cloud Shell 공인 IP 를 못 알아냄")
+    return ip
+
+
+def cmd_micro(action):
+    mi, nsg = micro_nsg()
+    old = [r for r in nsg_rules(nsg) if r.get("direction") == "INGRESS" and covers22(r)]
+    add = []
+    if action == "open":
+        src = my_ip() + "/32"
+        if [r.get("source") for r in old] == [src]:
+            print(f"이미 {src} 에만 열려 있음")
+            return
+        add = [{"direction": "INGRESS", "protocol": "6", "source": src, "sourceType": "CIDR_BLOCK",
+                "isStateless": False, "tcpOptions": {"destinationPortRange": {"min": 22, "max": 22}},
+                "description": "Micro SSH from current Cloud Shell only"}]
+        oci("network", "nsg", "rules", "add", "--nsg-id", nsg, "--security-rules", json.dumps(add), write=True)
+    if old:
+        oci("network", "nsg", "rules", "remove", "--nsg-id", nsg,
+            "--security-rule-ids", json.dumps([r["id"] for r in old]), write=True)
+    now = [r.get("source") for r in nsg_rules(nsg) if r.get("direction") == "INGRESS" and covers22(r)]
+    print(f"Micro 22번 허용: {now or '없음(닫힘)'} (뺀 것 {[r.get('source') for r in old]})")
+    time.sleep(5)
+    print(f"Cloud Shell → Micro 22번 실제 접속: {probe(mi['vnic'].get('public-ip'))}")
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "check"
     try:
@@ -295,6 +337,8 @@ def main(argv):
             cmd_backup()
         elif cmd == "split":
             cmd_split()
+        elif cmd == "micro" and len(argv) == 3 and argv[2] in ("open", "close"):
+            cmd_micro(argv[2])
         elif cmd in ("close22", "rollback") and len(argv) == 3:
             (cmd_close22 if cmd == "close22" else cmd_rollback)(argv[2])
         else:
