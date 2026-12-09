@@ -110,6 +110,34 @@ class C2NetTests(unittest.TestCase):
             c2_net.cmd_split()
         self.assertEqual(fake.writes, [])
 
+    def test_micro_open_replaces_world_rule_with_32(self):
+        fake = Fake()
+        c2_net.oci = fake
+        c2_net.my_ip = lambda: "203.0.113.7"
+        orig_rules = c2_net.nsg_rules
+        c2_net.nsg_rules = lambda n: [dict(R22, direction="INGRESS", id="r1")]
+        try:
+            c2_net.cmd_micro("open")
+        finally:
+            c2_net.nsg_rules = orig_rules
+        adds = [w for w in fake.writes if w[:4] == ["network", "nsg", "rules", "add"]]
+        rems = [w for w in fake.writes if w[:4] == ["network", "nsg", "rules", "remove"]]
+        self.assertEqual(json.loads(adds[0][adds[0].index("--security-rules") + 1])[0]["source"], "203.0.113.7/32")
+        self.assertEqual(json.loads(rems[0][rems[0].index("--security-rule-ids") + 1]), ["r1"])
+        self.assertLess(fake.writes.index(adds[0]), fake.writes.index(rems[0]))
+
+    def test_micro_close_adds_nothing(self):
+        fake = Fake()
+        c2_net.oci = fake
+        orig_rules = c2_net.nsg_rules
+        c2_net.nsg_rules = lambda n: [dict(R22, direction="INGRESS", id="r1")]
+        try:
+            c2_net.cmd_micro("close")
+        finally:
+            c2_net.nsg_rules = orig_rules
+        self.assertFalse([w for w in fake.writes if w[:4] == ["network", "nsg", "rules", "add"]])
+        self.assertEqual(len([w for w in fake.writes if w[:4] == ["network", "nsg", "rules", "remove"]]), 1)
+
     def test_no_forbidden_operations(self):
         text = (Path(c2_net.__file__)).read_text()
         for bad in ('"terminate"', '"action"', "instance-action", '"stack"', "iam\", \"policy", "dynamic-group",
