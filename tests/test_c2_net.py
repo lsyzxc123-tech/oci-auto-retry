@@ -138,6 +138,34 @@ class C2NetTests(unittest.TestCase):
         self.assertFalse([w for w in fake.writes if w[:4] == ["network", "nsg", "rules", "add"]])
         self.assertEqual(len([w for w in fake.writes if w[:4] == ["network", "nsg", "rules", "remove"]]), 1)
 
+    def test_a1_open_rejects_private_or_bad_ip(self):
+        c2_net.oci = Fake()
+        for bad in ("10.0.0.5", "0.0.0.0", "abc", "192.168.1.2"):
+            with self.assertRaises(c2_net.Stop):
+                c2_net.cmd_a1("open", bad)
+
+    def test_a1_open_adds_single_32_and_removes_others(self):
+        fake = Fake()
+        c2_net.oci = fake
+        orig_rules = c2_net.nsg_rules
+        c2_net.nsg_rules = lambda n: [dict(R22, direction="INGRESS", id="old", source="198.51.100.1/32")]
+        try:
+            c2_net.cmd_a1("open", "8.8.4.4")
+        finally:
+            c2_net.nsg_rules = orig_rules
+        adds = [w for w in fake.writes if w[:4] == ["network", "nsg", "rules", "add"]]
+        self.assertEqual(json.loads(adds[0][adds[0].index("--security-rules") + 1])[0]["source"], "8.8.4.4/32")
+        rems = [w for w in fake.writes if w[:4] == ["network", "nsg", "rules", "remove"]]
+        self.assertEqual(json.loads(rems[0][rems[0].index("--security-rule-ids") + 1]), ["old"])
+        self.assertFalse([w for w in fake.writes if w[:3] == ["network", "security-list", "update"]])
+
+    def test_a1_close_without_nsg_stops_without_writes(self):
+        fake = Fake()
+        c2_net.oci = fake
+        with self.assertRaises(c2_net.Stop):
+            c2_net.cmd_a1("close")
+        self.assertEqual(fake.writes, [])
+
     def test_no_forbidden_operations(self):
         text = (Path(c2_net.__file__)).read_text()
         for bad in ('"terminate"', '"action"', "instance-action", '"stack"', "iam\", \"policy", "dynamic-group",
