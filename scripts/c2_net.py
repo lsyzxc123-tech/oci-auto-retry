@@ -8,6 +8,8 @@
   python3 c2_net.py rollback FILE    보안 목록 들어오는 규칙을 저장해 둔 원본으로 되돌림
   python3 c2_net.py micro open       Micro 22번을 지금 Cloud Shell 공인 IP 하나(/32)에만 엶 (IP 가 바뀌면 다시 실행)
   python3 c2_net.py micro close      Micro 22번을 닫음 (감시는 밖으로 나가는 연결만 써서 영향 없음)
+  python3 c2_net.py a1 open IP       A1 22번을 그 공인 IP 하나(/32)에만 엶 (A1 전용 NSG, 사용자 승인 때만)
+  python3 c2_net.py a1 close         A1 22번 규칙을 모두 뺌 (NSG 는 빈 채로 남김)
 
 서버 재시작·중지·키·사양·IAM·Stack 은 건드리지 않는다. OCID 는 끝 6자만 출력한다.
 """
@@ -19,6 +21,7 @@ import sys
 import time
 
 A1, MICRO, NSG_NAME = "ai-media-a1-small", "oci-retry-micro", "c2-micro-ssh"
+A1_NSG = "c2-a1-ssh"
 BACKUP_NAME = "a1-c2-before-1209"
 BACKUP_DIR = os.path.expanduser("~/c2-net-backup")
 
@@ -328,6 +331,60 @@ def cmd_micro(action):
     print(f"Cloud Shell → Micro 22번 실제 접속: {probe(mi['vnic'].get('public-ip'))}")
 
 
+def public_ipv4(ip):
+    import ipaddress
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        raise Stop(f"IPv4 주소가 아님: {ip}")
+    if not addr.is_global:
+        raise Stop(f"공인 IP 가 아님: {ip}")
+    return str(addr)
+
+
+def a1_nsg(create):
+    a1 = find(A1)
+    vcn, comp = a1["subnet"]["vcn-id"], a1["comp"]
+    found = [n for n in data(oci("network", "nsg", "list", "--compartment-id", comp, "--vcn-id", vcn,
+                                 "--display-name", A1_NSG, "--all")) or [] if n.get("lifecycle-state") == "AVAILABLE"]
+    if len(found) > 1:
+        raise Stop(f"{A1_NSG} 가 여러 개 — 손으로 봐야 함")
+    if found:
+        nsg = found[0]["id"]
+    elif create:
+        nsg = oci("network", "nsg", "create", "--compartment-id", comp, "--vcn-id", vcn, "--display-name", A1_NSG,
+                  "--wait-for-state", "AVAILABLE", write=True)["data"]["id"]
+        print(f"NSG {A1_NSG} {tail(nsg)} 생성")
+    else:
+        raise Stop(f"{A1_NSG} 없음 — 이미 닫혀 있음")
+    current = a1["vnic"].get("nsg-ids") or []
+    if create and nsg not in current:
+        oci("network", "vnic", "update", "--vnic-id", a1["vnic"]["id"], "--nsg-ids", json.dumps(current + [nsg]),
+            "--force", write=True)
+        print("A1 VNIC 에 NSG 연결 (Micro·공유 보안 목록은 그대로)")
+    return a1, nsg
+
+
+def cmd_a1(action, ip=None):
+    src = public_ipv4(ip) + "/32" if action == "open" else None
+    a1, nsg = a1_nsg(create=action == "open")
+    old = [r for r in nsg_rules(nsg) if r.get("direction") == "INGRESS" and covers22(r)]
+    if action == "open" and [r.get("source") for r in old] != [src]:
+        oci("network", "nsg", "rules", "add", "--nsg-id", nsg, "--security-rules", json.dumps([{
+            "direction": "INGRESS", "protocol": "6", "source": src, "sourceType": "CIDR_BLOCK", "isStateless": False,
+            "tcpOptions": {"destinationPortRange": {"min": 22, "max": 22}},
+            "description": "A1 SSH temporary, close after check (c2_net.py a1 close)"}]), write=True)
+    stale = [r for r in old if r.get("source") != src]
+    if stale:
+        oci("network", "nsg", "rules", "remove", "--nsg-id", nsg,
+            "--security-rule-ids", json.dumps([r["id"] for r in stale]), write=True)
+    now = [r.get("source") for r in nsg_rules(nsg) if r.get("direction") == "INGRESS" and covers22(r)]
+    print(f"A1 22번 허용: {now or '없음(닫힘)'}")
+    if action == "close":
+        time.sleep(5)
+        print(f"Cloud Shell → A1 22번 실제 접속: {probe(a1['vnic'].get('public-ip'))} (연결 안 됨이 정상)")
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "check"
     try:
@@ -337,6 +394,10 @@ def main(argv):
             cmd_backup()
         elif cmd == "split":
             cmd_split()
+        elif cmd == "a1" and len(argv) == 4 and argv[2] == "open":
+            cmd_a1("open", argv[3])
+        elif cmd == "a1" and len(argv) == 3 and argv[2] == "close":
+            cmd_a1("close")
         elif cmd == "micro" and len(argv) == 3 and argv[2] in ("open", "close"):
             cmd_micro(argv[2])
         elif cmd in ("close22", "rollback") and len(argv) == 3:
