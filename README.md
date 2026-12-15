@@ -105,7 +105,8 @@ Android에서 메뉴가 숨겨지면 Chrome의 **데스크톱 사이트**를 사
 ## 검증과 API
 
 ```bash
-python -m pip install -r requirements.txt PyYAML==6.0.3
+python -m pip install -r requirements.txt   # 해시까지 확인 (다르면 설치가 멈춤)
+python -m pip install PyYAML==6.0.3          # 시험 전용, 따로 설치
 python -m unittest discover -s tests -v
 actionlint
 ```
